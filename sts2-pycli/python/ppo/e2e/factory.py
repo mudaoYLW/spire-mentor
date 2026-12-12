@@ -145,7 +145,8 @@ def set_fill_deck_select(on: bool) -> None:
         os.environ.pop(DECK_SELECT_ENV, None)
 
 
-ASCENSION = 10
+ASCENSION_ENV = "STS2_E2E_ASCENSION"
+ASCENSION = int(os.environ.get(ASCENSION_ENV, "10"))
 MODE = "agent"
 ACT1 = "roll"
 # `RunManager` takes an i32 seed; campaign seeds are non-negative.

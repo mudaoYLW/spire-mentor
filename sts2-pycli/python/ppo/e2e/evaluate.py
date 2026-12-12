@@ -90,7 +90,7 @@ GAME_VERSION = _build.GAME_VERSION  # the lane build (GH #1535)
 # The process's campaign character (`ppo.e2e.factory.CHARACTER_ENV`; Ironclad
 # when unset). `factory` reads the same variable and checks its spelling.
 CHARACTER = os.environ.get("STS2_E2E_CHARACTER", "").strip().capitalize() or "Ironclad"
-ASCENSION = 10
+ASCENSION = int(os.environ.get("STS2_E2E_ASCENSION", "10"))
 # Caps (plan section 3.2, PREREG-0 "Reward"): a capped run is a loss.
 MAX_FIGHT_TURNS = 100
 MAX_FIGHT_DECISIONS = 1000
