@@ -1,41 +1,43 @@
-"""Practice on the student's own runs (plan §3.3, WP2). Switchable: practice is first in
-the cut order and may enter at a restart, so a worker with `enabled=False` plays full runs
-only and nothing else changes.
+"""基于 student 自身对局的练习机制（practice，plan §3.3，WP2）。支持开关控制：
+practice 在裁切顺序中排在最前，也可能在重启后才接入，因此当 worker 设置
+`enabled=False` 时只玩完整对局（full runs），其余行为保持不变。
 
-**Capture.** A full run hands `PracticeQueues.add` an `env.Capture` before every Move into
-an elite or boss room: `rm.clone()` taken just before the Move, plus the Move. Six cells,
-named as in `contracts.CELLS`: `ELITE_ACT1..3`, `BOSS_ACT1`, `BOSS_ACT2` and
-`BOSS_ACT3_DOUBLE` (captured before boss 1; boss 2 has no cell, a double-boss start that
-wins boss 1 trains it). Each worker keeps a first-in, first-out queue of 32 per cell; an
-entry expires 50M decisions after its capture or after 4 starts.
+**捕获（Capture）。** 完整对局在每次 Move 进入精英房或 Boss 房之前，会向
+`PracticeQueues.add` 递交一个 `env.Capture`：即 Move 之前拍下的 `rm.clone()`
+加上该 Move 本身。共有 6 个 cell，命名同 `contracts.CELLS`：`ELITE_ACT1..3`、
+`BOSS_ACT1`、`BOSS_ACT2` 以及 `BOSS_ACT3_DOUBLE`（在双 Boss 的第一个 Boss 前捕获；
+第二个 Boss 不单设 cell，打赢第一个 Boss 的双 Boss 练习段会自然继续训练第二个 Boss）。
+每个 worker 为每个 cell 维护一个长度为 32 的先进先出（FIFO）队列；每条记录在捕获后
+经过 50M 次决策或被启动 4 次后过期。
 
-**Start.** `clone`, `reseed_run(s)` (run RNG only, run_manager.rs:1955-1958), then the
-Move. `s` comes from 600,000,000-639,999,999 through a per-worker PCG64. The encounter is
-the same (rooms are generated up front); shuffles, AI and rewards change.
+**启动（Start）。** 执行 `clone`、`reseed_run(s)`（仅重置 run RNG，见
+run_manager.rs:1955-1958），随后执行该 Move。`s` 通过每个 worker 独立的 PCG64 从
+600,000,000-639,999,999 中抽取。遭遇的敌人组合不变（房间在前面已经生成），但抽牌
+顺序、敌人 AI 和战利品奖励会重新随机。
 
-**End.** A double-boss segment plays to the run's true outcome. Every other segment ends
-at its first OOC decision, which is yielded once as a value-only bootstrap row
-(`E2EDecision.bootstrap`).
+**结束（End）。** 双 Boss 练习段会一直玩到对局真正结束。其他所有练习段都在其首个
+OOC 决策处结束，并将该决策产出一次作为仅用于价值估计的 bootstrap 行
+（`E2EDecision.bootstrap`）。
 
-**Schedule** (linear over 0-2B decisions since T0): practice runs on 40% -> 25% of a
-worker's env slots; of practice starts, 40% -> 75% are bosses; bosses are 65% double, 20%
-act 2, 15% act 1; elites are 20/40/40 by act. A cell is active at >= 8 entries; an
-inactive cell falls back to the next lower cell of its kind (act-3 -> act-2 -> act-1),
-then to a full run. Every fallback is counted.
+**调度（Schedule）**（从 T0 起在 0-2B 次决策上线性插值）：worker 中有 40% -> 25%
+的 env slots 运行 practice；在 practice 启动中，40% -> 75% 为 Boss；Boss 内部分布
+为 65% 双 Boss、20% Act 2、15% Act 1；精英按 Act 分布为 20/40/40。某 cell 在队列
+条目数 >= 8 时视为激活（active）；未激活的 cell 会回退到同类型的低一阶 cell
+（Act 3 -> Act 2 -> Act 1），若仍不可用则回退为完整对局。每次回退都会计数。
 
-Interpretations, recorded: "40% of slots" is the share of env slots that run practice
-(AlphaDefect's "full runs 50% -> 75% of engines"), applied when a slot picks its next
-segment; "<= 4 reuses" is at most 4 starts per entry; an active cell's entry is drawn
-uniformly at random (the FIFO bounds the queue, it does not order draws).
+口径说明（已记录）：“40% of slots”指运行 practice 的 env slot 占比（对应
+AlphaDefect 的“full runs 50% -> 75% of engines”），在某个 slot 挑选下一个 segment
+时生效；“<= 4 reuses”指每条记录最多启动 4 次；从已激活 cell 中抽取记录采用均匀随机
+（FIFO 仅用于限制队列容量上限，不决定抽取顺序）。
 
-**Ids.** A practice segment's `run_uid` (row batch) is `practice_uid(worker, seed, n)`
-for the worker's n-th start: bit 62 set, so it never equals a run seed (< 2**31), and
-unique per worker and start. A start made outside the queues (`start_env` without a
-`uid`) gets `start_uid(capture, reseed)`, in the same space.
+**标识（Ids）。** worker 第 n 次 practice 启动的 `run_uid`（行批次标识）为
+`practice_uid(worker, seed, n)`：第 62 位置 1，因此绝不会与普通 run seed（< 2**31）
+冲突，且按 worker 与启动序号唯一。队列之外创建的启动（调用 `start_env` 且未传 `uid`）
+则在同一空间内分配 `start_uid(capture, reseed)`。
 
-**Per slot.** `SegmentSource.next(slot, t)` picks a slot's next segment: practice on the
-scheduled share of slots when a cell is active, else a full run whose captures feed the
-queues.
+**按 slot 调度（Per slot）。** `SegmentSource.next(slot, t)` 为 slot 选择下一个
+segment：当该 slot 属于当前调度比例下的 practice slot 且存在可用 cell 时运行
+practice，否则运行完整对局并将其捕获送入队列。
 """
 
 from __future__ import annotations
@@ -85,13 +87,13 @@ RESEED_HI = 639_999_999
 
 
 def practice_uid(worker: int, seed: int, n: int) -> int:
-    """The `run_uid` of a worker's n-th practice start: 62 hash bits plus bit 62."""
+    """worker 第 n 次 practice 启动的 `run_uid`：低 62 位为哈希，第 62 位置 1。"""
     return _uid(f"{int(worker)}:{int(seed)}:{int(n)}")
 
 
 def start_uid(cap: Capture, reseed: int) -> int:
-    """The `run_uid` of a practice start made outside the queues (`start_env` without a
-    `uid`): one per capture and reseed, in `practice_uid`'s space, never a run seed."""
+    """队列外创建的 practice 启动（未传 `uid` 的 `start_env`）的 `run_uid`：按捕获与
+    reseed 唯一，与 `practice_uid` 同空间，绝不与 run seed 冲突。"""
     return _uid(f"start:{int(cap.seed)}:{int(cap.steps)}:{int(reseed)}")
 
 
@@ -106,12 +108,12 @@ def _lerp(ab: tuple[float, float], t: float) -> float:
 
 
 def practice_share(t: float) -> float:
-    """Share of env slots that run practice at `t` decisions since T0."""
+    """自 T0 起累计 `t` 次决策时，运行 practice 的 env slot 占比。"""
     return _lerp(PRACTICE_SHARE, t)
 
 
 def boss_share(t: float) -> float:
-    """Share of practice starts that are bosses at `t` decisions since T0."""
+    """自 T0 起累计 `t` 次决策时，practice 启动中 Boss 房的占比。"""
     return _lerp(BOSS_SHARE, t)
 
 
@@ -121,9 +123,9 @@ def cell_probs(
     boss_mix: dict[str, float] | None = None,
     elite_mix: dict[str, float] | None = None,
 ) -> dict[str, float]:
-    """P(cell) for one practice start at `t`, before fallbacks (sums to 1). `boss`
-    replaces the scheduled boss share, `boss_mix` / `elite_mix` (normalized, every cell
-    of their kind) the default splits (a lane's `practice_mix`)."""
+    """在 `t` 时刻单次 practice 启动各 cell 的回退前概率 P(cell)（和为 1）。`boss`
+    覆盖调度给定的 Boss 占比，`boss_mix` / `elite_mix`（已归一化，包含该类所有 cell）
+    覆盖默认分配比例（对应 lane 的 `practice_mix`）。"""
     b = boss_share(t) if boss is None else float(boss)
     out = {c: b * p for c, p in (BOSS_MIX if boss_mix is None else boss_mix).items()}
     out.update(
@@ -133,13 +135,13 @@ def cell_probs(
 
 
 def practice_slots(n_slots: int, t: float, share: float | None = None) -> int:
-    """How many of a worker's `n_slots` env slots run practice at `t`. `share`
-    replaces the scheduled share (a lane's `practice_mix`)."""
+    """在 `t` 时刻，worker 的 `n_slots` 个 env slot 中有多少个用于运行 practice。`share`
+    覆盖调度占比（对应 lane 的 `practice_mix`）。"""
     return round((practice_share(t) if share is None else float(share)) * n_slots)
 
 
 def is_practice_slot(slot: int, n_slots: int, t: float, share: float | None = None) -> bool:
-    """Whether env slot `slot` (0-based) picks practice when it next starts a segment."""
+    """判断（从 0 开始编号的）env slot `slot` 下次启动 segment 时是否选择 practice。"""
     return int(slot) < practice_slots(n_slots, t, share)
 
 
@@ -147,8 +149,8 @@ PRACTICE_MIX_KEYS = ("share", "boss", "boss_mix", "elite_mix", "characters")
 
 
 def _check_split(key: str, split: Any, cells: dict[str, float]) -> dict[str, float]:
-    """A `boss_mix` / `elite_mix`: weights over `cells`' names (a cell left out weighs
-    0), each >= 0 and not all 0, normalized to sum 1, in `cells`' order."""
+    """校验并归一化 `boss_mix` / `elite_mix`：键为 `cells` 中的名称（未列出的 cell 权重
+    为 0），每项 >= 0 且不全为 0，归一化为和为 1，按 `cells` 顺序返回。"""
     if not isinstance(split, dict):
         raise ValueError(f"{key} {split!r} is not an object of cell weights")
     bad = sorted(set(split) - set(cells))
@@ -164,15 +166,14 @@ def _check_split(key: str, split: Any, cells: dict[str, float]) -> dict[str, flo
 
 
 def check_practice_mix(mix: dict[str, Any]) -> dict[str, Any]:
-    """A lane's `practice_mix`, checked and normalized; {} keeps the schedule.
+    """校验并归一化 lane 的 `practice_mix`；空字典 `{}` 表示保留默认调度。
 
-    * "share" (of env slots) and "boss" (of practice starts): each in [0, 1], replacing
-      the schedule's value.
-    * "boss_mix" / "elite_mix": weights over the `BOSS_MIX` / `ELITE_MIX` cells, which
-      replace that default split (normalized; a cell left out is never wanted, though
-      it still serves as a fallback).
-    * "characters": a non-empty list of `contracts.CHARACTERS`; the queues keep only
-      captures of those characters' runs, so practice starts only from them.
+    * "share"（env slot 占比）与 "boss"（practice 启动中 Boss 占比）：均在 [0, 1] 内，
+      用于覆盖默认调度值。
+    * "boss_mix" / "elite_mix"：针对 `BOSS_MIX` / `ELITE_MIX` 各 cell 的权重，用于替换
+      默认拆分比例（会自动归一化；未列出的 cell 不会被直接抽中，但仍可作为回退目标）。
+    * "characters"：`contracts.CHARACTERS` 的非空子集列表；队列只保留这些角色对局的
+      捕获，因此 practice 也仅从这些角色启动。
     """
     bad = sorted(set(mix) - set(PRACTICE_MIX_KEYS))
     if bad:
@@ -201,13 +202,13 @@ def check_practice_mix(mix: dict[str, Any]) -> dict[str, Any]:
 @dataclass
 class Entry:
     cap: Capture
-    born: int  # the decision clock at capture
+    born: int  # 捕获时的决策时钟
     uses: int = 0
 
 
 @dataclass
 class Start:
-    """A practice start: the env to walk, or None when every cell fell back."""
+    """一次 practice 启动结果：待推进的 env，若所有 cell 均回退则为 None。"""
 
     env: E2EEnv | None
     wanted: str
@@ -216,8 +217,8 @@ class Start:
 
 
 class PracticeQueues:
-    """One worker's six cells. `now` is the decision clock the caller keeps (decisions
-    since T0, as the learner broadcasts it); ages and the schedule both read it."""
+    """单个 worker 的六个 cell 队列。`now` 由调用方维护的决策时钟提供（自 T0 起的
+    决策数，由 learner 广播）；条目过期与调度曲线均读取该时钟。"""
 
     def __init__(
         self,
@@ -233,12 +234,12 @@ class PracticeQueues:
     ) -> None:
         self.worker = int(worker)
         self.seed = int(seed)
-        self.starts = 0  # practice starts so far (the uid counter)
+        self.starts = 0  # 截至目前的 practice 启动次数（uid 计数器）
         self.enabled = bool(enabled)
         m = check_practice_mix(dict(mix or {}))
-        self.share, self.boss = m.get("share"), m.get("boss")  # None: the schedule
-        self.boss_mix, self.elite_mix = m.get("boss_mix"), m.get("elite_mix")  # None: default
-        # The characters whose runs feed the queues; None: every character.
+        self.share, self.boss = m.get("share"), m.get("boss")  # None：采用默认调度
+        self.boss_mix, self.elite_mix = m.get("boss_mix"), m.get("elite_mix")  # None：采用默认拆分
+        # 允许向队列输送捕获的角色集合；None 表示所有角色。
         self.characters: frozenset[str] | None = (
             frozenset(m["characters"]) if "characters" in m else None
         )
@@ -253,7 +254,7 @@ class PracticeQueues:
         self.rng = np.random.Generator(np.random.PCG64(ss))
         self.stats: collections.Counter = collections.Counter()
 
-    # ── capture ─────────────────────────────────────────────────────────────
+    # ── 捕获 ───────────────────────────────────────────────────────────────
 
     def add(self, cap: Capture, now: int) -> None:
         if not self.enabled:
@@ -270,9 +271,9 @@ class PracticeQueues:
     def sink(
         self, clock: Callable[[], int], character: str | None = None
     ) -> Callable[[Capture], None] | None:
-        """An `EnvConfig.on_capture` that files captures at `clock()`; None (no capture,
-        no clones) when practice is off, or when the run's `character` is not one the
-        lane's `practice_mix` "characters" keeps."""
+        """返回一个 `EnvConfig.on_capture` 回调，在 `clock()` 时刻归档捕获；当 practice
+        关闭，或该局 `character` 不在 lane 的 `practice_mix` "characters" 集合中时，返回
+        None（不捕获也不 clone）。"""
         if not self.enabled:
             return None
         if self.characters is not None and character not in self.characters:
@@ -281,7 +282,7 @@ class PracticeQueues:
         return lambda cap: self.add(cap, clock())
 
     def wants_practice(self, slot: int, n_slots: int, t: float) -> bool:
-        """Whether env slot `slot` starts a practice segment next (False when off)."""
+        """判断 env slot `slot` 下次是否启动 practice segment（关闭时恒为 False）。"""
         return self.enabled and is_practice_slot(slot, n_slots, t, self.share)
 
     def expire(self, now: int) -> None:
@@ -296,7 +297,7 @@ class PracticeQueues:
     def active(self, cell: str) -> bool:
         return len(self.q[cell]) >= self.min_active
 
-    # ── starts ──────────────────────────────────────────────────────────────
+    # ── 启动 ───────────────────────────────────────────────────────────────
 
     def draw_cell(self, t: float) -> str:
         probs = cell_probs(t, self.boss, self.boss_mix, self.elite_mix)
@@ -318,11 +319,10 @@ class PracticeQueues:
         return e
 
     def start(self, now: int, t: float, cfg: EnvConfig | None = None) -> Start:
-        """Pick a cell for one practice start (with fallbacks) and build its env.
+        """为一次 practice 启动抽取 cell（含回退逻辑）并构建其 env。
 
-        `now` ages the queues; `t` (decisions since T0) sets the schedule. Returns
-        `Start(env=None, ...)` when the wanted cell and its fallbacks are all inactive:
-        the slot then plays a full run.
+        `now` 用于驱动队列过期；`t`（自 T0 起的决策数）决定调度比例。当目标 cell 及其
+        所有回退 cell 均未激活时返回 `Start(env=None, ...)`：此时该 slot 改为运行完整对局。
         """
         if not self.enabled:
             self.stats["disabled"] += 1
@@ -351,7 +351,7 @@ class PracticeQueues:
         return Start(env=None, wanted=wanted, cell=None, reseed=None)
 
     def fallback_rates(self) -> dict[str, float]:
-        """Per wanted cell: the share of its draws that fell back (to any cell or a run)."""
+        """按目标 cell 统计其抽取后发生回退（回退到其他 cell 或完整对局）的比例。"""
         out = {}
         for c in CELLS:
             n = self.stats[f"wanted/{c}"]
@@ -361,28 +361,27 @@ class PracticeQueues:
 
 
 class SegmentSource:
-    """A worker's next segment for each env slot: practice on the scheduled share of
-    slots (when a cell is active), else a full run whose captures feed the queues::
+    """为 worker 的每个 env slot 提供下一个 segment：在调度占比对应的 slot 上（且有
+    激活 cell 时）运行 practice，否则运行完整对局并将其捕获送入队列::
 
         src = SegmentSource(queues, seeds=iter(run_seeds), n_slots=64, cfg=EnvConfig())
-        env = src.next(slot, t)  # t: decisions since T0, the learner's clock
+        env = src.next(slot, t)  # t：自 T0 起的决策数，即 learner 的时钟
 
-    Captures are filed at `clock()`, the actor's live decision clock, when given (review
-    finding ENVR-7: a slot's own `t` is its run's start, a whole run of every slot's
-    decisions stale by capture time), else at the latest `t` this source was given.
+    若传入了 `clock()`（actor 的实时决策时钟），捕获将按 `clock()` 打时间戳（对应评审
+    发现 ENVR-7：slot 自身的 `t` 是本局开局时刻，到捕获时已经滞后了所有 slot 一整局的
+    决策数）；否则使用本 source 最近收到的 `t`。
 
-    With a `mix` (`ppo.e2e.mix.MixCfg`, an all-character lane) each full run plays
-    `draw_character(seed, t, mix)`, and every env's run check (practice starts included:
-    a capture keeps its run's character) accepts the mix's characters. Without one,
-    every run is the process's character, as before.
+    配置 `mix`（`ppo.e2e.mix.MixCfg`，全角色 lane）时，每局完整对局使用
+    `draw_character(seed, t, mix)` 抽取角色，且每个 env 的对局校验（包括 practice 启动：
+    捕获保留原对局的角色）都会接受 `mix` 中的角色集合。未配置时，所有对局照旧使用进程
+    默认角色。
 
-    With `forced` (`ppo.e2e.forced.ForcedCfg`, GH #1541) a full run whose seed draws a
-    card (`draw_forced`) starts with it in its deck and captures nothing: a practice
-    start replays its capture from the seed and the action log, which lack the card.
+    配置 `forced`（`ppo.e2e.forced.ForcedCfg`，GH #1541）时，若某局完整对局的 seed 抽中
+    了强制牌（`draw_forced`），则开局自带该牌且不做捕获：因为 practice 启动依赖 seed 和
+    动作日志重放，其中不包含额外塞入的牌。
 
-    With `human` (`ppo.e2e.human.HumanCfg`) a full run whose seed draws a human start
-    (`draw_start`) plays from it instead (no forced card then) and captures nothing,
-    for the same reason.
+    配置 `human`（`ppo.e2e.human.HumanCfg`）时，若某局完整对局的 seed 抽中了真人中途开局
+    （`draw_start`），则改为从该局状态开始（此时不再叠加强制牌）且同样不做捕获，原因相同。
     """
 
     def __init__(
@@ -455,25 +454,24 @@ def segment_for(cap: Capture, reseed: int, uid: int | None = None) -> Segment:
 def start_env(
     cap: Capture, reseed: int, *, cfg: EnvConfig | None = None, uid: int | None = None
 ) -> E2EEnv | None:
-    """The practice env for `cap` at `reseed`, or None if the Move does not enter the
-    cell's room (a guard; captures read the room after the Move, so expect none)."""
+    """在 `reseed` 下为 `cap` 构建 practice env；若执行 Move 后未进入该 cell 对应的
+    房间类型则返回 None（防御性检查；捕获时已校验过 Move 后的房间，正常不会触发）。"""
     from .actionlog import start_from_capture
 
     rm = start_from_capture(cap, reseed)
     room = (rm.current_room() or {}).get("room_type")
     if room != ROOM_OF[cap.cell]:
         return None
-    # Every setting carries over (caps, F9, the tokenizer) except capture: practice
-    # segments feed no queue.
+    # 继承其余所有配置（caps、F9、tokenizer），但关闭捕获：practice segment 不向队列回写。
     pcfg = dataclasses.replace(cfg or EnvConfig(), on_capture=None)
     return new_env(cap.seed, rm=rm, cfg=pcfg, segment=segment_for(cap, reseed, uid))
 
 
 def opening_key(env: E2EEnv) -> tuple[Any, ...]:
-    """The opening hand of a practice start (T13): its card instances in hand order.
+    """practice 启动的起手牌键（T13）：按手牌顺序记录每张牌的实例标识。
 
-    Instances, not content: a deck of five Strikes and four Defends has few distinct
-    5-card contents, so content-only keys collide by chance even when every deal differs.
+    按实例而非内容：包含五张 Strike 和四张 Defend 的牌组里，不同的 5 张牌面组合数量
+    很少，即便每次洗牌发牌都不同，仅按牌面内容也会偶发碰撞。
     """
     import sts2_rs
 

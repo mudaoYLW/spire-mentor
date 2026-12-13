@@ -1,97 +1,81 @@
-"""`E2ENet`: the end-to-end student network (plan §5; precision §6).
+"""`E2ENet`：端到端 student 网络（plan §5；精度设计见 §6）。
 
-One entity transformer plays every decision of an Ironclad run, combat and
-out of combat (OOC). Its input is the actor-to-learner row batch that
-`ppo.e2e.contracts` freezes (`ROW_FIELDS`): per row, a set of tokens with
-categorical columns `cat`, continuous columns `cont`, a section `sec` and
-flags `tok_flags`, plus the merged option classes, the summary pools and the
-privileged (PRIV) tokens. `to_batch` pads rows into a `TokenBatch`.
+单个实体 Transformer 负责 Ironclad 整局游戏中的所有决策，涵盖战斗内与战斗外（OOC）。
+其输入是由 `ppo.e2e.contracts` 冻结的 actor-to-learner 行批次（`ROW_FIELDS`）：每行包含
+一组带有类别列 `cat`、连续列 `cont`、分区 `sec` 与标志位 `tok_flags` 的 token，以及合并后
+的选项类别、摘要池（summary pools）和特权（PRIV）token。`to_batch` 会将这些行填充为
+`TokenBatch`。
 
-The student reads, per token, the sum of:
+对于每个 token，student 读取以下各项之和：
 
-* the content ids in the trailing `X_ID_MAIN`, `X_ID_MOD`, `X_ID_REL` and
-  `X_ID_AUX` columns, each looked up in ONE shared ID table (4,096 x 256,
-  row 0 = NONE, zero and never trained) and scaled by a per-column gain
-  vector. The gains tell the roles apart: two ids of one registry in one
-  token (PRIV_RUN's three bosses) would be order-ambiguous under a plain sum.
-  The honest path's `X_ID_AUX` gain starts at zero, because that column is
-  reserved there (RUNCTX's encounter id, WP-ENG-1), unless the launch fills
-  WP-ENG-1 (`filled`, below); PRIV tokens have their own gains, all at one,
-  since PRIV_ENEMY fills `X_ID_AUX` from the start.
-* for a pooled summary token, the weighted mean of the ID embeddings of its
-  pool entries (and of their content-prior rows), scaled by a gain vector.
-* one embedding per small categorical column: the S_ctx slots in
-  `contracts.SCTX_STUDENT_SLOTS` and the trailing non-ID columns (`X_DTYPE`,
-  `X_KIND`, `X_ROOM`, `X_POS` and the reserved ones). An absent value (S_ctx
-  PAD, trailing 0) adds nothing. The student never reads the S_ctx content
-  slots: they hold the combat teacher's RareMap'd rows (X-C).
-* a section embedding.
-* the lean numeric stem of `cont` plus the 48 content-prior columns
-  (`contracts.PRIOR_COLUMNS`, gathered from a frozen `[4096, 48]` buffer by
-  `X_ID_MAIN`): symlog, then Linear -> SiLU -> Linear. There is no
-  normalisation across columns first, so an all-zero column adds nothing.
+* 末尾 `X_ID_MAIN`、`X_ID_MOD`、`X_ID_REL` 与 `X_ID_AUX` 列中的内容 ID，每列都在
+  同一个共享 ID 表（4,096 x 256，第 0 行 = NONE，恒为零且永不训练）中查表，并乘以
+  按列划分的增益向量（gain vector）。增益用于区分不同角色：同一个 token 中若出现同
+  一注册表的两个 ID（例如 PRIV_RUN 中的三个 boss），直接相加会产生顺序歧义。honest
+  路径的 `X_ID_AUX` 增益初始化为零，因为该列在 honest 路径中处于预留状态（即 RUNCTX
+  的 encounter id，WP-ENG-1），除非本次启动已填充 WP-ENG-1（见下文 `filled`）；PRIV
+  token 拥有各自的增益并全部初始化为 1，因为 PRIV_ENEMY 从一开始就填充了 `X_ID_AUX`。
+* 对于池化摘要 token（pooled summary token），取其池内所有条目的 ID embedding（以及
+  对应 content-prior 行）的加权均值，并乘以增益向量。
+* 每个小类别列对应一个 embedding：`contracts.SCTX_STUDENT_SLOTS` 中的 S_ctx 槽位以及
+  末尾的非 ID 列（`X_DTYPE`、`X_KIND`、`X_ROOM`、`X_POS` 与预留列）。缺失值（S_ctx 的
+  PAD，末尾列的 0）不贡献任何值。student 从不读取 S_ctx 的内容槽位：它们存放的是战斗
+  teacher 经过 RareMap 映射后的行（X-C）。
+* 分区（section）embedding。
+* 由 `cont` 加上 48 个 content-prior 列（`contracts.PRIOR_COLUMNS`，按 `X_ID_MAIN` 从
+  冻结的 `[4096, 48]` buffer 中索引取出）组成的轻量数值 stem：先做 symlog，再经
+  Linear -> SiLU -> Linear。前置不做跨列归一化，因此全零列不产生任何贡献。
 
-Reserved inputs start inert (plan §4 "zero-init reserved slots", SCHEMA.md
-section 2.12, the identity rule): the first-layer stem weights of every
-reserved continuous column and of every prior column are zero, as are the
-embedding rows of reserved categorical columns, reserved sections, reserved
-and spare action kinds and decision types, the honest `X_ID_AUX` gain, and
-the ID-table rows of the registry blocks SCHEMA.md names (`ZERO_ID_REGISTRIES`:
-encounters, moves). Filling a reserved input later (a `contracts.FILL_EVENTS`
-event, or `E2ENet.set_prior`) leaves every output unchanged until training
-moves those weights. A fill event that the launch's rows already carry is not
-"later": `E2ENet(filled=...)` (the learner's `--filled`) inits that event's
-inputs like live ones, so the launch with `--filled '["WP-ENG-1"]'` starts
-with the telegraph and forecast stem weights and embedding rows, the honest
-`X_ID_AUX` gain at 1 and the encounter and move ID rows at normal init.
+预留输入初始时保持惰性（plan §4 "zero-init reserved slots"、SCHEMA.md section 2.12，
+恒等规则 / identity rule）：每个预留连续列与每个 prior 列的第一层 stem 权重均为零；
+预留类别列、预留分区、预留与备用 action kind 和 decision type 的 embedding 行、honest
+路径的 `X_ID_AUX` 增益，以及 SCHEMA.md 指定的注册表块（`ZERO_ID_REGISTRIES`：encounters、
+moves）对应的 ID 表行也都初始化为零。后续填充预留输入（通过 `contracts.FILL_EVENTS`
+事件或 `E2ENet.set_prior`）在训练更新这些权重之前不会改变任何网络输出。若本次启动的
+数据行已经携带某个 fill event，则不属于“后续填充”：`E2ENet(filled=...)`（对应 learner
+的 `--filled`）会像 live 输入一样初始化该事件的输入，因此使用 `--filled '["WP-ENG-1"]'`
+启动时，telegraph 与 forecast 的 stem 权重和 embedding 行、honest 路径的 `X_ID_AUX`
+增益（置为 1）以及 encounter 与 move 的 ID 行都会按正常方式初始化。
 
-Tokens flagged `TF_HIDDEN` (non-representative members of a merged combat
-class) are dropped: the student never sees them, only the combat teacher
-does. RUNCTX is token 0 of every row and is the state token.
+带有 `TF_HIDDEN` 标志的 token（合并后的战斗选项类别中的非代表成员）会被丢弃：student
+永远看不到它们，只有战斗 teacher 会读取。RUNCTX 是每行的第 0 个 token，充当状态 token。
 
-The trunk is `n_layers` pre-norm blocks (RMSNorm; 4 x 64 attention heads
-through `scaled_dot_product_attention` with a key-padding mask; SwiGLU 704;
-no biases), with no positional encoding: a token set is unordered.
+主干（trunk）由 `n_layers` 个 pre-norm block 组成（RMSNorm；4 x 64 注意力头，经带
+key-padding mask 的 `scaled_dot_product_attention`；SwiGLU 704；无偏置），且不使用
+位置编码：token 集合是无序的。
 
-Heads:
+输出头（Heads）：
 
-* Policy: a combat MLP and an OOC MLP over `[h_option; h_STATE; e_kind]`
-  (a class representative's and the RUNCTX token's trunk outputs and the
-  embedding of the option's action kind, `cls_kind`, 128 rows; SCHEMA.md
-  section 4) -> 256 -> 1, one logit per merged option class, masked, with an
-  fp32 output projection and log-softmax. The decision type picks the head
-  (`is_combat`) and reaches it through `h_STATE` (`X_DTYPE` on RUNCTX).
-* Value: one more block over `[trunk residual stream; PRIV tokens]`, then a
-  `V_combat` and a `V_run` head read at RUNCTX, zero-initialised and
-  projected in fp32.
+* Policy：一个战斗 MLP 和一个 OOC MLP，输入 `[h_option; h_STATE; e_kind]`（类别代表
+  token 与 RUNCTX token 的 trunk 输出，加上该选项 action kind 的 embedding，即 `cls_kind`，
+  共 128 行；SCHEMA.md section 4）-> 256 -> 1，为每个合并选项类别输出一个 logit，经
+  mask 后使用 fp32 输出投影与 log-softmax。decision type 决定选用哪个头（`is_combat`），
+  并通过 `h_STATE`（RUNCTX 上的 `X_DTYPE`）传入。
+* Value：在 `[trunk residual stream; PRIV tokens]` 上再叠加一个 block，然后在 RUNCTX
+  位置读取 `V_combat` 和 `V_run` 两个头；两头均零初始化并在 fp32 下完成投影。
 
-PRIV tokens enter only the value module. The policy path never receives
-them: `E2ENet.policy` reads the honest fields of a batch only, so changing
-PRIV cannot change a logit (T14 at the net level, plan §3.4).
+PRIV token 仅进入 value 模块，policy 路径绝不会接收它们：`E2ENet.policy` 只读取批次中
+的 honest 字段，因此修改 PRIV 不会改变任何 logit（网络层面的 T14，plan §3.4）。
 
-The valve (`NetConfig.valve`, plan §5): when set, the value module reads the
-trunk through a stop-gradient and the PRIV token embeddings are detached, so
-the value loss no longer trains the trunk, the ID table or the stems. It's a
-config flag, not a buffer: it changes only at a checkpoint, and a Python bool
-keeps the compiled graph static.
+阀门开关（`NetConfig.valve`，plan §5）：开启后，value 模块通过 stop-gradient 读取 trunk，
+同时 PRIV token embedding 也会被 detach，从而 value loss 不再训练 trunk、ID 表或各 stem。
+它是一个配置标志而非 buffer：仅在 checkpoint 处变更，使用 Python bool 可保持编译图静态。
 
-Precision (plan §6): weights stay fp32; `bf16=True` runs the trunk, the
-numeric stem and the head hidden layers under bf16 autocast, while the
-embedding lookups and pools, the policy output projection, the log-softmax,
-the value norm and the value projection run in fp32. `NetConfig.fp32_heads`
-also runs the policy heads' hidden layers in fp32 (X-B's fallback, plan §9).
+精度策略（plan §6）：权重始终保持 fp32；`bf16=True` 时，trunk、numeric stem 和各输出头
+的隐藏层在 bf16 autocast 下运行，而 embedding 查表与池化、policy 输出投影、log-softmax、
+value norm 和 value 投影则在 fp32 下运行。`NetConfig.fp32_heads` 还会让 policy heads 的
+隐藏层也在 fp32 下运行（X-B 的回退方案，plan §9）。
 
-Token, option, PRIV and pool counts pad to fixed buckets (`LEN_BUCKETS`,
-`OPT_BUCKETS`, `PRIV_BUCKETS`, `POOL_BUCKETS`), so `torch.compile` sees a
-small set of static shapes. `to_batch` itself is not meant to be compiled.
+token、option、PRIV 和 pool 的数量会填充到固定分桶（`LEN_BUCKETS`、`OPT_BUCKETS`、
+`PRIV_BUCKETS`、`POOL_BUCKETS`），以使 `torch.compile` 仅需面对少量静态形状。`to_batch`
+本身不用于编译。
 
-Serving can skip the padding (#1097 S1-pad, the learner's `--packed-serve`):
-`to_packed` lays the rows' visible tokens back to back (`PackedBatch`) and
-`E2ENet.forward_packed` runs the per-token layers on them alone, attention per
-row through `Varlen` (flash varlen under bf16 on CUDA; a padded
-`scaled_dot_product_attention` in fp32), the heads on the real options only,
-and the value block's query and MLP at RUNCTX only. Same outputs up to float
-rounding; eager, inference only. The update keeps the padded path.
+推理服务可以跳过填充（#1097 S1-pad，learner 的 `--packed-serve`）：`to_packed` 将各行
+的可见 token 紧挨排列成 `PackedBatch`，`E2ENet.forward_packed` 仅在这些真实 token 上
+运行逐 token 层，按行通过 `Varlen` 计算注意力（CUDA 上 bf16 使用 flash varlen；fp32
+使用填充版 `scaled_dot_product_attention`），仅在真实选项上运行输出头，且 value block
+仅在 RUNCTX 上计算 query 和 MLP。在浮点舍入误差范围内输出一致；采用 eager 模式，仅限
+推理。训练更新仍保留填充路径。
 """
 
 from __future__ import annotations
@@ -111,21 +95,21 @@ from torch import nn
 
 from . import contracts as C
 
-#: Checkpoint format tag (`save_checkpoint`).
+#: Checkpoint 格式标签（`save_checkpoint`）。
 FORMAT = "ppo.e2e.net/2"
-#: Token-count buckets (contracts: 32-256).
+#: Token 数量分桶（contracts 范围：32-256）。
 LEN_BUCKETS: tuple[int, ...] = tuple(C.TOKEN_BUCKETS)
-#: Merged-option buckets; contracts assert at most 64 options.
+#: 合并选项数量分桶；contracts 断言最多 64 个选项。
 OPT_BUCKETS: tuple[int, ...] = (8, 16, 32, 64)
 MAX_OPTIONS = C.MAX_OPTIONS
-#: PRIV-token buckets; contracts allow at most 16 PRIV tokens.
+#: PRIV token 数量分桶；contracts 允许最多 16 个 PRIV token。
 PRIV_BUCKETS: tuple[int, ...] = (C.MAX_PRIV,)
-#: Pooled tokens per row: honest rows carry the 5 summary tokens.
+#: 每行池化 token 数量分桶：honest 行携带 5 个 summary token。
 POOL_BUCKETS: tuple[int, ...] = (C.N_SUMMARY_TOKENS, 8, 16)
-#: Pooled PRIV tokens per row (0 when no PRIV token owns a pool).
+#: 每行池化 PRIV token 数量分桶（当没有 PRIV token 拥有池时为 0）。
 PPOOL_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16)
 
-#: Ragged axes of a row batch and their per-row count field.
+#: 行批次的不规则（ragged）轴及其对应的每行计数字段。
 AXES: dict[str, str] = {
     "tok": "n_tok",
     "mem": "n_mem",
@@ -135,32 +119,30 @@ AXES: dict[str, str] = {
     "ppool": "n_ppool",
 }
 _ID_NAMES = ("X_ID_MAIN", "X_ID_MOD", "X_ID_REL", "X_ID_AUX")
-#: ID-table registry blocks whose rows start at zero (SCHEMA.md section 2.12).
-#: Note: BOSS (`X_ID_MAIN`) and PRIV_RUN read encounter ids from launch, so
-#: those start uninformative and train from zero.
+#: ID 表中初始行置零的注册表块（SCHEMA.md section 2.12）。
+#: 注意：BOSS（`X_ID_MAIN`）与 PRIV_RUN 在启动时就会读取 encounter id，因此
+#: 它们起初不携带信息，从零开始训练。
 ZERO_ID_REGISTRIES: tuple[str, ...] = ("encounter", "move")
-#: The fill event that makes each zero block live: WP-ENG-1's encounter id (RUNCTX
-#: `X_ID_AUX`) and `peek_intents` move ids (PRIV_ENEMY). A net built for a launch whose
-#: rows already carry the event (`E2ENet(filled=...)`) inits the block like live rows.
+#: 使每个零初始化块变为 live 的 fill event：WP-ENG-1 的 encounter id（RUNCTX
+#: `X_ID_AUX`）与 `peek_intents` 的 move id（PRIV_ENEMY）。若启动数据行已携带
+#: 该事件（`E2ENet(filled=...)`），则按 live 行初始化对应块。
 ZERO_ID_FILL: Mapping[str, str] = {"encounter": "WP-ENG-1", "move": "WP-ENG-1"}
 
 
-# ── the input layout (from contracts) ─────────────────────────────────────
+# ── 输入布局（来自 contracts） ─────────────────────────────────────────────
 
 
 @dataclass(frozen=True)
 class Layout:
-    """Which `contracts` columns the student reads, and how.
+    """描述 student 读取哪些 `contracts` 列以及读取方式。
 
-    `small_*` describe the small categorical columns: their `cat` index,
-    table size, absent value and whether they are live (else reserved,
-    zero-initialised). The concatenated small table has a shared zero row 0,
-    then one block per column at `small_offsets`.
+    `small_*` 描述小类别列：它们在 `cat` 中的列索引、表大小、缺失值以及是否处于
+    live 状态（否则为预留列，零初始化）。拼接后的小类别表共享一个全零的第 0 行，
+    随后每列各占一块，起始位置由 `small_offsets` 给出。
 
-    `filled` are the fill events (`contracts.FILL_EVENTS`) this layout treats as
-    live: an input whose status is `reserved:<event>` for one of them counts as
-    live (`layout(filled)`), and `prior_live` says the same of the content-prior
-    columns ("content-prior"). Only a fresh net's init reads these flags.
+    `filled` 表示此布局视为 live 的 fill event（`contracts.FILL_EVENTS`）：若某个输入
+    的状态为 `reserved:<event>` 且该事件在 `filled` 中，则按 live 处理（`layout(filled)`）；
+    `prior_live` 对 content-prior 列（"content-prior"）含义相同。仅新建网络初始化时读取这些标志。
     """
 
     n_cat: int
@@ -199,15 +181,15 @@ class Layout:
 
     @property
     def zero_stem_cols(self) -> tuple[int, ...]:
-        """Stem inputs that start with zero weights: reserved `cont` columns
-        and the prior columns (the "content-prior" fill event) unless filled."""
+        """初始权重置零的 stem 输入列：预留的 `cont` 列，以及未填充时的
+        prior 列（"content-prior" fill event）。"""
         prior = () if self.prior_live else tuple(range(self.n_cont, self.n_cont + self.n_prior))
         return self.zero_cont + prior
 
 
 def fill_key(filled: Iterable[str] = ()) -> tuple[str, ...]:
-    """`filled` as a sorted tuple of fill events; `contracts.SchemaError` on an
-    event outside `contracts.FILL_EVENTS`."""
+    """将 `filled` 规范化为排序后的 fill event 元组；若包含 `contracts.FILL_EVENTS`
+    之外的事件则抛出 `contracts.SchemaError`。"""
     key = tuple(sorted({str(e) for e in filled}))
     bad = sorted(set(key) - set(C.FILL_EVENTS))
     if bad:
@@ -216,22 +198,21 @@ def fill_key(filled: Iterable[str] = ()) -> tuple[str, ...]:
 
 
 def _live(status: str, filled: tuple[str, ...]) -> bool:
-    """Live at init: live, or reserved for a fill event the launch's rows carry."""
+    """初始化时是否为 live：本身即为 live，或属于启动数据行已携带的 fill event 的预留项。"""
     return status == "live" or (
         status.startswith("reserved:") and status[len("reserved:") :] in filled
     )
 
 
 def _fill_slots(kind: str, filled: tuple[str, ...]) -> frozenset[int]:
-    """The spare inputs of `kind` ("sections", "cat", "cont") that the declared
-    fill events took (`contracts.FILL_SLOTS`: "chars" names its slots there,
-    because the frozen tables keep them as `reserved:spare`)."""
+    """已声明的 fill event 所占用的 `kind`（"sections"、"cat"、"cont"）备用槽位
+    （见 `contracts.FILL_SLOTS`："chars" 在此处指明其槽位，因为冻结表将其保留为 `reserved:spare`）。"""
     return frozenset(i for ev in filled for i in C.FILL_SLOTS.get(ev, {}).get(kind, ()))
 
 
 def layout(filled: Iterable[str] = ()) -> Layout:
-    """The `Layout` of this checkout's `contracts`; with `filled`, the layout of
-    a launch whose rows already carry those fill events (`E2ENet(filled=...)`)."""
+    """返回当前代码检出版本对应的 `contracts` `Layout`；指定 `filled` 时，返回
+    启动数据行已携带这些 fill event 时的布局（`E2ENet(filled=...)`）。"""
     return _layout(fill_key(filled))
 
 
@@ -257,8 +238,8 @@ def _layout(filled: tuple[str, ...]) -> Layout:
         n_section=C.N_SECTION,
         n_dtype=C.N_DTYPE,
         n_kind=C.N_ACTION_KIND,
-        # A fill event may also name the spare kinds and reserved types it plays
-        # (`FILL_SLOTS`, "#1069": the reward screen's).
+        # fill event 也可指明其启用的备用 action kind 与预留 decision type
+        # （`FILL_SLOTS`，"#1069"：奖励界面的相关类型）。
         live_kinds=tuple(
             sorted(
                 k.id
@@ -286,8 +267,7 @@ def _layout(filled: tuple[str, ...]) -> Layout:
             for c in C.X_CONT
             if not _live(c.status, filled) and C.XF[c.name] not in _fill_slots("cont", filled)
         ),
-        # Zero rows of the section table: the reserved sections, and those of a
-        # fill event the launch does not declare ("chars": ALLY and ORB).
+        # 分区表中置零的行：预留分区，以及本次启动未声明的 fill event 对应的分区（"chars"：ALLY 与 ORB）。
         reserved_sections=tuple(
             sorted(
                 (
@@ -303,9 +283,8 @@ def _layout(filled: tuple[str, ...]) -> Layout:
 
 
 def zero_id_rows(filled: Iterable[str] = ()) -> tuple[int, ...]:
-    """ID-table rows that start at zero: the `ZERO_ID_REGISTRIES` blocks of
-    this checkout's content-ID table (`ppo.e2e.vocab`), less those whose fill
-    event (`ZERO_ID_FILL`) is in `filled`."""
+    """初始置零的 ID 表行：当前检出版本内容 ID 表（`ppo.e2e.vocab`）中的
+    `ZERO_ID_REGISTRIES` 块，剔除其对应 fill event（`ZERO_ID_FILL`）已在 `filled` 中的块。"""
     return _zero_id_rows(fill_key(filled))
 
 
@@ -318,20 +297,20 @@ def _zero_id_rows(filled: tuple[str, ...]) -> tuple[int, ...]:
 
 
 def current_vocab_sha256() -> str:
-    """This checkout's content-ID table sha256 (the `vocab_sha256` stamp)."""
+    """当前检出版本内容 ID 表的 sha256（即 `vocab_sha256` 标记）。"""
     from . import vocab as V
 
     return V.load().sha256
 
 
-# ── configuration ─────────────────────────────────────────────────────────
+# ── 配置 ──────────────────────────────────────────────────────────────────
 
 
 @dataclass(frozen=True)
 class NetConfig:
-    """`E2ENet` sizes. The defaults are plan §5's 6 x 256 net; `n_layers=4`
-    is the B-T0 bench variant. Table sizes and column sets come from
-    `contracts` (`layout()`); a checkpoint records the schema sha256."""
+    """`E2ENet` 的尺寸配置。默认值为 plan §5 的 6 x 256 网络；`n_layers=4`
+    为 B-T0 基准变体。表尺寸与列集合由 `contracts`（`layout()`）决定；
+    checkpoint 会记录 schema sha256。"""
 
     dim: int = 256
     n_layers: int = 6
@@ -342,7 +321,7 @@ class NetConfig:
     value_layers: int = 1
     emb_std: float = 0.4
     valve: bool = False
-    #: Run the policy heads' hidden layers in fp32 too (X-B's fallback, plan §9).
+    #: 也使用 fp32 运行 policy heads 的隐藏层（X-B 的回退方案，plan §9）。
     fp32_heads: bool = False
 
     def __post_init__(self) -> None:
@@ -350,7 +329,7 @@ class NetConfig:
             raise ValueError(f"dim {self.dim} is not a multiple of n_heads {self.n_heads}")
 
     def to_dict(self) -> dict[str, Any]:
-        """Plain types only, so `torch.load(weights_only=True)` reads it back."""
+        """仅包含纯基础类型，便于 `torch.load(weights_only=True)` 读回。"""
         return dataclasses.asdict(self)
 
     @classmethod
@@ -362,7 +341,7 @@ class NetConfig:
         return cls(**dict(d))
 
 
-# ── row batches (numpy) ───────────────────────────────────────────────────
+# ── 行批次（numpy） ───────────────────────────────────────────────────────
 
 
 def _offsets(n: np.ndarray) -> np.ndarray:
@@ -372,7 +351,7 @@ def _offsets(n: np.ndarray) -> np.ndarray:
 
 
 def _ranges(starts: np.ndarray, lens: np.ndarray) -> np.ndarray:
-    """Flat indices of the concatenated ranges `[starts[i], starts[i] + lens[i])`."""
+    """将各区间 `[starts[i], starts[i] + lens[i])` 拼接后的扁平索引数组。"""
     lens = np.asarray(lens, np.int64)
     total = int(lens.sum())
     if total == 0:
@@ -384,10 +363,10 @@ def _ranges(starts: np.ndarray, lens: np.ndarray) -> np.ndarray:
 def select_rows(
     rb: Mapping[str, np.ndarray], idx: Sequence[int] | np.ndarray
 ) -> dict[str, np.ndarray]:
-    """The rows `idx` of a row batch, as a new row batch (copies).
+    """从行批次中抽取索引 `idx` 对应的行，构成一个新的行批次（副本）。
 
-    Within-row indices (`mem_tok`, `cls_tok`, `pool_tok`, `ppool_tok`,
-    `sctx_lo`) are relative to their row, so they carry over unchanged.
+    行内索引（`mem_tok`、`cls_tok`、`pool_tok`、`ppool_tok`、`sctx_lo`）均相对于
+    各自所在行，因此可直接保持不变。
     """
     idx = np.asarray(idx, np.int64)
     take = {}
@@ -400,30 +379,28 @@ def select_rows(
 
 
 def concat_rows(batches: Sequence[Mapping[str, np.ndarray]]) -> dict[str, np.ndarray]:
-    """Row batches back to back (the ragged layout concatenates field-wise)."""
+    """将多个行批次首尾拼接（不规则布局按字段逐一拼接）。"""
     if not batches:
         return C.empty_row_batch()
     return {f.name: np.concatenate([b[f.name] for b in batches]) for f in C.ROW_FIELDS}
 
 
-# ── padded batches (torch) ────────────────────────────────────────────────
+# ── 填充批次（torch） ─────────────────────────────────────────────────────
 
 
 @dataclass
 class TokenBatch:
-    """A padded batch of decisions (torch tensors on one device).
+    """经过填充的决策批次（位于同一设备上的 torch 张量）。
 
-    Honest fields (the policy reads only these): `cat` `[B, T, N_CAT]`
-    int64, `cont` `[B, T, N_CONT]` fp32, `sec` `[B, T]`, `pad` `[B, T]`
-    (True = padding), the pools `pool_t` `[B, J]` (token position of pooled
-    token j), `pool_ok` `[B, J]` and `pool_cnt` `[B, J, VOCAB_ROWS]` fp32
-    (entry weights by vocabulary id), the classes `cls_pos` `[B, A]` (token
-    position of each class representative), `cls_kind` `[B, A]` (its action
-    kind) and `opt_mask` `[B, A]`, `dtype` `[B]` and `is_combat` `[B]`.
-    Token 0 of a row is RUNCTX. Value-only fields: `pcat`, `pcont`, `psec`,
-    `ppad` `[B, P, ...]` and the PRIV pools `ppool_t`, `ppool_ok`,
-    `ppool_cnt`. `n_real` is the number of real rows; rows past it pad the
-    batch and have one token and one option, so nothing in them is NaN.
+    Honest 字段（policy 仅读取这些字段）：`cat` `[B, T, N_CAT]` int64、`cont`
+    `[B, T, N_CONT]` fp32、`sec` `[B, T]`、`pad` `[B, T]`（True 表示填充位）；
+    池化字段 `pool_t` `[B, J]`（第 j 个池化 token 的位置）、`pool_ok` `[B, J]`
+    与 `pool_cnt` `[B, J, VOCAB_ROWS]` fp32（按词表 ID 聚合的条目权重）；
+    选项类别字段 `cls_pos` `[B, A]`（各类别代表 token 的位置）、`cls_kind` `[B, A]`
+    （其 action kind）与 `opt_mask` `[B, A]`；以及 `dtype` `[B]` 和 `is_combat` `[B]`。
+    每行的第 0 个 token 是 RUNCTX。仅用于 value 的字段：`pcat`、`pcont`、`psec`、
+    `ppad` `[B, P, ...]` 以及 PRIV 池 `ppool_t`、`ppool_ok`、`ppool_cnt`。
+    `n_real` 是真实行数；其后的行用于批次填充，各含一个 token 与一个选项，以保证不产生 NaN。
     """
 
     cat: torch.Tensor
@@ -457,7 +434,7 @@ class TokenBatch:
 
     @property
     def shape(self) -> tuple[int, int, int, int, int, int]:
-        """`(B, T, A, P, J, Jp)`: the static shape `torch.compile` sees."""
+        """`(B, T, A, P, J, Jp)`：`torch.compile` 所见的静态形状。"""
         return (
             int(self.cat.shape[0]),
             int(self.cat.shape[1]),
@@ -469,8 +446,8 @@ class TokenBatch:
 
 
 def bucket(n: int, buckets: Sequence[int] | None) -> int:
-    """The smallest bucket >= `n`; past the last bucket (or without buckets),
-    `n` itself. Raise if `n` exceeds a bucketed axis's cap elsewhere."""
+    """返回大于等于 `n` 的最小分桶大小；若超过最大分桶（或未提供分桶），则返回 `n` 本身。
+    若 `n` 超过某分桶轴的上限，由其他位置负责抛出异常。"""
     if buckets:
         for b in buckets:
             if n <= b:
@@ -481,8 +458,8 @@ def bucket(n: int, buckets: Sequence[int] | None) -> int:
 def _pool_slots(
     owner: np.ndarray, row_of: np.ndarray, n_rows: int, buckets: Sequence[int] | None
 ) -> tuple[np.ndarray, np.ndarray, int]:
-    """Pool slots: `(slot of each entry, (row, j, owner) of each pooled
-    token, J)`. Pooled tokens of a row get slots 0.. in token order."""
+    """分配池化槽位：返回 `(每条目的槽位, 每个池化 token 的 (row, j, owner), J)`。
+    同一行内的池化 token 按 token 顺序依次分配槽位 0..。"""
     if len(owner) == 0:
         return np.zeros(0, np.int64), np.zeros((0, 3), np.int64), bucket(0, buckets)
     u, inv = np.unique(owner, return_inverse=True)
@@ -495,8 +472,8 @@ def _pool_slots(
 
 @lru_cache(maxsize=8)
 def _compact_tables(dev: str) -> tuple[torch.Tensor, ...]:
-    """`contracts`' compact-layout tables on device `dev`: the sections' live widths
-    and columns (cat, then cont) and the absent categorical row."""
+    """位于设备 `dev` 上的 `contracts` 紧凑布局辅助表：各分区的 live 宽度与列索引
+    （先 cat 后 cont），以及类别缺失值行。"""
     d = torch.device(dev)
     arrs = (
         np.asarray(C.COMPACT_AXES["ccat"][2], np.int64),
@@ -518,8 +495,8 @@ def _dense_on(
     live: torch.Tensor,
     out: torch.Tensor,
 ) -> torch.Tensor:
-    """Scatter compact `vals` (token by token, each token's live columns in order)
-    into the dense `[T, columns]` tensor `out`, on the device."""
+    """在设备上将紧凑数组 `vals`（逐 token 按序存放每个 token 的 live 列）
+    散射（scatter）到稠密 `[T, columns]` 张量 `out` 中。"""
     w = width[sec]
     tok = torch.repeat_interleave(w)
     if tok.shape[0] != vals.shape[0]:
@@ -532,11 +509,10 @@ def _dense_on(
 def dense_tokens(
     rb: Mapping[str, Any], device: str | torch.device, *, pin: bool = False
 ) -> Mapping[str, Any]:
-    """A compact row batch (`contracts.COMPACT_ROW_FIELDS`) with its `cat`, `cont`,
-    `pcat` and `pcont` as dense tensors on `device`, built there from the uploaded
-    compact arrays (a tenth of the dense upload); the same values as
-    `contracts.dense_rows`. A dense batch comes back as it is. `to_batch` and
-    `to_packed` call it, and skip their host-side id check for such tensors."""
+    """将紧凑行批次（`contracts.COMPACT_ROW_FIELDS`）的 `cat`、`cont`、`pcat` 和 `pcont`
+    转换为设备 `device` 上的稠密张量：先上传紧凑数组（传输量仅为稠密版的十分之一），再在
+    设备上展开，结果与 `contracts.dense_rows` 相同。稠密批次会原样返回。`to_batch` 和
+    `to_packed` 会调用此函数，并对这类设备张量跳过主机端 ID 越界检查。"""
     if not C.is_compact(rb):
         return rb
     L = layout()
@@ -549,9 +525,9 @@ def dense_tokens(
 
     w_cat, live_cat, w_cont, live_cont, absent = _compact_tables(str(dev))
     out = dict(rb)
-    # Two uploads (the sections, and the four compact arrays as one 16-bit block)
-    # and one scatter per matrix over the tokens and the PRIV tokens together: a
-    # serving round's host time is in the count of small device calls, not in bytes.
+    # 仅做两次上传（一次上传 sections，一次将四个紧凑数组合并为一个 16-bit 块上传），
+    # 并对普通 token 与 PRIV token 合并后每个矩阵只做一次 scatter：单轮推理服务的主机开销
+    # 主要来自细碎设备调用的次数，而非字节数。
     n_tok, n_cat, n_pcat = len(rb["sec"]), len(rb["ccat"]), len(rb["pccat"])
     secs = up(np.concatenate([rb["sec"], rb["psec"]]))
     vals = up(
@@ -582,7 +558,7 @@ def dense_tokens(
 
 @lru_cache(maxsize=1)
 def _read_cols() -> tuple[np.ndarray, np.ndarray]:
-    """The `cat` columns the net looks up, and each one's table size."""
+    """网络会查表读取的 `cat` 列索引以及各自对应的表大小。"""
     L = layout()
     cols = np.asarray(L.id_cols + L.small_cols, np.int64)
     hi = np.asarray((L.vocab_rows,) * len(L.id_cols) + L.small_sizes, np.int64)
@@ -590,9 +566,9 @@ def _read_cols() -> tuple[np.ndarray, np.ndarray]:
 
 
 def _check_lookups(cat: Any, sec: Any, what: str) -> None:
-    """Raise unless every id the net looks up in host arrays `cat` and `sec`
-    lies inside its table (an id past it would read another column's rows,
-    or fail as a device-side assert on CUDA). Device tensors are skipped."""
+    """检查主机端数组 `cat` 与 `sec` 中网络要查表的每个 ID 是否都在对应表范围内，
+    否则抛出异常（越界 ID 会读到其他列的行，或在 CUDA 上触发 device-side assert）。
+    设备张量会跳过此检查。"""
     L = layout()
     if isinstance(cat, np.ndarray) and len(cat):
         cols, hi = _read_cols()
@@ -607,31 +583,30 @@ def _check_lookups(cat: Any, sec: Any, what: str) -> None:
 
 @dataclass
 class _Ix:
-    """`_index`'s host index arrays of a row batch (numpy)."""
+    """`_index` 计算出的行批次主机端索引数组（numpy）。"""
 
     b0: int
-    flags: np.ndarray  # tok_flags of every token
-    vis: np.ndarray  # [n_tok total] student-visible
-    cv: np.ndarray  # cumsum(vis): the packed index of visible token g is cv[g] - 1
+    flags: np.ndarray  # 每个 token 的 tok_flags
+    vis: np.ndarray  # [n_tok total] student 可见掩码
+    cv: np.ndarray  # cumsum(vis)：可见 token g 的紧排索引为 cv[g] - 1
     row_of_tok: np.ndarray
-    newpos: np.ndarray  # each token's position among its row's visible tokens
-    n_vis: np.ndarray  # [B] visible tokens per row
-    nc: np.ndarray  # [B] merged classes per row
+    newpos: np.ndarray  # 每个 token 在其所在行可见 token 中的新位置
+    n_vis: np.ndarray  # [B] 每行的可见 token 数量
+    nc: np.ndarray  # [B] 每行的合并选项类别数量
     row_of_cls: np.ndarray
     col_of_cls: np.ndarray
-    g_cls: np.ndarray  # global token index of each class representative
-    ck: np.ndarray  # each class's action kind
-    g_pt: np.ndarray  # global token index of each pool entry's pooled token
-    npv: np.ndarray  # [B] PRIV tokens per row
+    g_cls: np.ndarray  # 每个类别代表 token 的全局 token 索引
+    ck: np.ndarray  # 每个类别的 action kind
+    g_pt: np.ndarray  # 每个池条目所属池化 token 的全局 token 索引
+    npv: np.ndarray  # [B] 每行的 PRIV token 数量
     pv_off: np.ndarray
     row_of_pv: np.ndarray
     col_of_pv: np.ndarray
-    g_ppt: np.ndarray  # global PRIV index of each PRIV pool entry's pooled token
+    g_ppt: np.ndarray  # 每个 PRIV 池条目所属池化 token 的全局 PRIV 索引
 
 
 def _index(rb: Mapping[str, np.ndarray]) -> _Ix:
-    """The host index arithmetic `to_batch` and `to_packed` share, with the
-    cheap structural checks (see `to_batch`)."""
+    """`to_batch` 与 `to_packed` 共用的主机端索引计算，附带轻量结构检查（见 `to_batch`）。"""
     L = layout()
     nt = np.asarray(rb["n_tok"], np.int64)
     b0 = len(nt)
@@ -642,7 +617,7 @@ def _index(rb: Mapping[str, np.ndarray]) -> _Ix:
     t_off = _offsets(nt)
     row_of_tok = np.repeat(np.arange(b0), nt)
     cv = np.cumsum(vis)
-    before = np.concatenate([[0], cv])[t_off[:-1]]  # visible tokens before each row
+    before = np.concatenate([[0], cv])[t_off[:-1]]  # 每行之前的可见 token 总数
     newpos = cv - 1 - before[row_of_tok]
     n_vis = np.concatenate([[0], cv])[t_off[1:]] - before
     if not vis[t_off[:-1]].all():
@@ -723,24 +698,19 @@ def to_batch(
     check: bool = False,
     pin: bool = False,
 ) -> TokenBatch:
-    """A row batch (`contracts.ROW_FIELDS`, numpy) as a padded `TokenBatch`.
+    """将行批次（`contracts.ROW_FIELDS`，numpy）转换为填充后的 `TokenBatch`。
 
-    The index arithmetic runs in numpy on the host; the flat token arrays
-    are uploaded once and their student-visible tokens scattered into the
-    padded tensors on `device` (every write has its own destination, so the
-    result is deterministic). `cat`, `cont`, `sec`, `pcat`, `pcont` and
-    `psec` may already be torch tensors on `device` (a server that decodes
-    rows there); every other field must be numpy. Hidden tokens are dropped
-    and the class and pool token indices remapped. Each axis pads to its
-    bucket (`None` = the batch maximum). With `n_rows`, the batch pads to that many rows with inert
-    rows. `check=True` runs `contracts.validate_row_batch` first (a per-row
-    Python loop). `pin=True` stages host arrays in pinned memory on a CUDA
-    device, so an upload never waits for the kernels already queued (a
-    pageable copy of more than a few MB does; same values either way). The
-    cheap structural checks always run: token, class and
-    pool indices inside their rows, RUNCTX and class representatives
-    visible, pooled tokens flagged, and every id the net looks up (host
-    arrays only) inside its table.
+    索引计算在主机端用 numpy 完成；扁平 token 数组仅上传一次，并在 `device` 上
+    将 student 可见 token 散射到填充张量中（每次写入目标位置唯一，因此结果确定）。
+    `cat`、`cont`、`sec`、`pcat`、`pcont` 与 `psec` 可以已是 `device` 上的 torch
+    张量（例如在设备端解码行的服务端）；其余字段必须为 numpy。隐藏 token 会被丢弃，
+    选项类别与池化 token 的索引也会随之重映射。每个轴按各自的分桶填充（`None` 表示
+    取当前批次最大值）。若指定 `n_rows`，则用惰性行填充至该行数。`check=True` 会先
+    运行 `contracts.validate_row_batch`（逐行 Python 循环）。`pin=True` 会在 CUDA
+    设备上将主机数组暂存至锁页内存（pinned memory），避免上传等待已排队的 kernel
+    （超过几 MB 的分页拷贝会产生同步等待；两种方式数值完全一致）。轻量结构检查始终
+    会执行：token、选项类别和池索引位于所属行内，RUNCTX 和类别代表 token 均可见，
+    池化 token 已打标，且网络需查表的所有主机端 ID 均位于对应表范围内。
     """
     if check:
         C.validate_row_batch(rb)
@@ -778,9 +748,9 @@ def to_batch(
         return y if dtype is None else y.to(dtype)
 
     long = torch.int64
-    absent = torch.tensor(L.cat_absent, dtype=long).to(dev, non_blocking=True)  # no stream sync
+    absent = torch.tensor(L.cat_absent, dtype=long).to(dev, non_blocking=True)  # 避免流同步
 
-    # Honest tokens: upload whole, select the visible ones on the device.
+    # Honest token：整块上传，在设备端筛选可见 token。
     dst = up(row_of_tok[vis] * t + newpos[vis])
     src = slice(None) if bool(vis.all()) else up(np.flatnonzero(vis))
     cat = absent.expand(b * t, L.n_cat).clone()
@@ -806,7 +776,7 @@ def to_batch(
             accumulate=True,
         )
 
-    # PRIV tokens.
+    # PRIV token。
     pdst = up(row_of_pv * p + col_of_pv)
     pcat = absent.expand(b * p, L.n_cat).clone()
     pcont = torch.zeros((b * p, L.n_cont), dtype=torch.float32, device=dev)
@@ -858,27 +828,25 @@ def to_batch(
     )
 
 
-# ── packed batches (torch; the serving path) ──────────────────────────────
+# ── 紧排批次（torch；推理服务路径） ────────────────────────────────────────
 
 
 @dataclass
 class PackedBatch:
-    """A pad-free batch of decisions for `E2ENet.forward_packed` (serving).
+    """供 `E2ENet.forward_packed`（推理服务）使用的无填充决策批次。
 
-    The student-visible tokens of all rows sit back to back: `cat` `[N, N_CAT]`
-    int64, `cont` `[N, N_CONT]` fp32, `sec` `[N]`; row `i` holds tokens
-    `cu[i]:cu[i + 1]` (`cu` int32 `[B + 1]`, its longest row `max_len`) and
-    its RUNCTX is token `cu[i]`. Pooled tokens: `pool_tok` `[J]` (packed
-    index) and `pool_cnt` `[J, VOCAB_ROWS]`. Classes, row-major: `cls_tok`
-    (packed index of the representative), `cls_kind`, `cls_row` and
-    `cls_dst` (`row * A + column`, the entry of the `[B, A]` logits), with `A`
-    from `OPT_BUCKETS` like `to_batch`'s. `dtype`, `is_combat` `[B]`.
+    所有行的 student 可见 token 紧挨排列：`cat` `[N, N_CAT]` int64、`cont`
+    `[N, N_CONT]` fp32、`sec` `[N]`；第 `i` 行对应区间 `cu[i]:cu[i + 1]`
+    （`cu` 为 int32 `[B + 1]`，最长行长度为 `max_len`），其 RUNCTX 为 token `cu[i]`。
+    池化 token：`pool_tok` `[J]`（紧排索引）与 `pool_cnt` `[J, VOCAB_ROWS]`。
+    选项类别按行优先排列：`cls_tok`（代表 token 的紧排索引）、`cls_kind`、`cls_row`
+    以及 `cls_dst`（`row * A + column`，对应 `[B, A]` logits 中的位置），其中 `A`
+    同 `to_batch` 一样取自 `OPT_BUCKETS`。另有 `dtype`、`is_combat` `[B]`。
 
-    Value-only fields: the PRIV tokens `pcat`, `pcont`, `psec` `[Np, ...]`
-    back to back and their pools `ppool_tok`, `ppool_cnt`; the value module's
-    sequence of each row is its honest tokens then its PRIV tokens, at
-    `h_dst` and `p_dst` of a `[N + Np]` matrix with offsets `vcu` (longest
-    row `vmax_len`). No policy input reads a PRIV field.
+    仅用于 value 的字段：紧挨排列的 PRIV token `pcat`、`pcont`、`psec` `[Np, ...]`
+    及其池 `ppool_tok`、`ppool_cnt`；value 模块中每行的序列先放 honest token，再接
+    PRIV token，对应 `[N + Np]` 矩阵中的 `h_dst` 与 `p_dst`，偏移为 `vcu`（最长行
+    长度为 `vmax_len`）。任何 policy 输入都不会读取 PRIV 字段。
     """
 
     cat: torch.Tensor
@@ -892,7 +860,7 @@ class PackedBatch:
     cls_kind: torch.Tensor
     cls_row: torch.Tensor
     cls_dst: torch.Tensor
-    n_opt: int  # A: the logits' width
+    n_opt: int  # A：logits 的宽度
     dtype: torch.Tensor
     is_combat: torch.Tensor
     pcat: torch.Tensor
@@ -910,8 +878,8 @@ class PackedBatch:
 def _pooled(
     g: np.ndarray, vid: Any, w: Any, n_vocab: int, up: Callable[..., torch.Tensor], dev: Any
 ) -> tuple[np.ndarray, torch.Tensor]:
-    """Pooled tokens of pool entries owned by (global) tokens `g`: `(the
-    owners in order, their [J, n_vocab] entry weights)`."""
+    """根据池条目所属的（全局）token `g` 构造池化 token：返回
+    `(按序排列的所属 token, 对应的 [J, n_vocab] 条目权重)`。"""
     u, inv = np.unique(g, return_inverse=True)
     cnt = torch.zeros((len(u), n_vocab), dtype=torch.float32, device=dev)
     if len(g):
@@ -930,10 +898,10 @@ def to_packed(
     opt_buckets: Sequence[int] | None = OPT_BUCKETS,
     pin: bool = False,
 ) -> PackedBatch:
-    """A row batch (`contracts.ROW_FIELDS`, numpy) as a `PackedBatch`: the
-    same rows, checks and option width as `to_batch`, with no token, PRIV or
-    pool padding. `cat`, `cont`, `sec`, `pcat`, `pcont` and `psec` may be
-    torch tensors on `device`; `pin` as in `to_batch`."""
+    """将行批次（`contracts.ROW_FIELDS`，numpy）转换为 `PackedBatch`：与 `to_batch`
+    具有相同的行、结构检查和选项宽度，但对 token、PRIV 和 pool 不做填充。
+    `cat`、`cont`、`sec`、`pcat`、`pcont` 与 `psec` 可以是 `device` 上的 torch 张量；
+    `pin` 含义与 `to_batch` 相同。"""
     L = layout()
     dev = torch.device(device)
     rb = dense_tokens(rb, dev, pin=pin)
@@ -954,9 +922,9 @@ def to_packed(
     n_vis, npv = ix.n_vis, ix.npv
     cu = _offsets(n_vis)
     vcu = _offsets(n_vis + npv)
-    # Small index arrays go up as one int64 block.
-    # The two pools' entries go up with that block (their weights as one more):
-    # six uploads fewer a batch than `_pooled`'s.
+    # 将所有小索引数组合并为一个 int64 块一次性上传。
+    # 两个池的条目也随该块一起上传（其权重再合为一个浮点块）：
+    # 每个批次比 `_pooled` 少六次上传。
     pool_u, pool_inv = np.unique(ix.g_pt, return_inverse=True)
     ppool_u, ppool_inv = np.unique(ix.g_ppt, return_inverse=True)
     vis_row = ix.row_of_tok[vis]
@@ -1034,10 +1002,10 @@ def _cuda_capability(index: int) -> tuple[int, int]:
 
 
 def flash_attn_ok(device: torch.device) -> bool:
-    """`varlen_attn` (FlashAttention) can run on `device`: a CUDA GPU of compute
-    capability 8.0 or newer (Ampere on). Older cards (a Pascal TITAN Xp, a
-    Turing RTX 20xx) raise "FlashAttention only supports Ampere GPUs or newer",
-    so the `"auto"` attention modes take the padded SDPA path there."""
+    """判断 `varlen_attn`（FlashAttention）是否可在 `device` 上运行：要求为计算能力
+    8.0 及以上（Ampere 及之后架构）的 CUDA GPU。更老的显卡（如 Pascal TITAN Xp、
+    Turing RTX 20xx）会抛出 "FlashAttention only supports Ampere GPUs or newer"，
+    因此 `"auto"` 注意力模式在这些设备上会走填充版 SDPA 路径。"""
     if device.type != "cuda":
         return False
     index = device.index if device.index is not None else torch.cuda.current_device()
@@ -1045,15 +1013,14 @@ def flash_attn_ok(device: torch.device) -> bool:
 
 
 class Varlen:
-    """Attention over rows packed back to back (`cu_q`, `cu_k`: int32 row
-    offsets of the queries and the keys, `max_q`, `max_k`: the longest rows).
+    """在紧排的多行序列上计算注意力（`cu_q`、`cu_k`：query 与 key 的 int32 行偏移；
+    `max_q`、`max_k`：各自的最长行长度）。
 
-    `mode="varlen"` runs `torch.nn.attention.varlen.varlen_attn` (flash
-    attention: CUDA on Ampere or newer, bf16/fp16 only); `"pad"` scatters q, k
-    and v into a padded batch for `scaled_dot_product_attention` with a key
-    mask and gathers the outputs back (any device and dtype, the fp32 path);
-    `"auto"` picks varlen whenever it can run on the inputs and the GPU
-    (`flash_attn_ok`). No host sync either way.
+    `mode="varlen"` 调用 `torch.nn.attention.varlen.varlen_attn`（FlashAttention：
+    仅限 Ampere 及以上 CUDA GPU 且仅支持 bf16/fp16）；`"pad"` 将 q、k、v 散射为
+    填充批次并带 key mask 调用 `scaled_dot_product_attention`，再把输出收集回来
+    （支持任意设备与 dtype，也是 fp32 路径）；`"auto"` 在输入与 GPU 均满足条件
+    （`flash_attn_ok`）时自动选择 varlen。两种模式均不触发主机同步。
     """
 
     def __init__(
@@ -1084,7 +1051,7 @@ class Varlen:
         return self._rc[which]
 
     def __call__(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        """`q` `[n_q, H, d]`, `k` and `v` `[n_k, H, d]` -> `[n_q, H, d]`."""
+        """`q` `[n_q, H, d]`、`k` 与 `v` `[n_k, H, d]` -> `[n_q, H, d]`。"""
         mode = self.mode
         if mode == "auto":
             ok = q.dtype in (torch.bfloat16, torch.float16) and flash_attn_ok(q.device)
@@ -1111,15 +1078,15 @@ class Varlen:
         return ap.transpose(1, 2)[rq, cq]
 
 
-# ── synthetic rows (tests and benches) ────────────────────────────────────
+# ── 合成行数据（测试与基准测试用） ────────────────────────────────────────
 
-# S_ctx body sections in #1081's native order (SCHEMA.md section 2.1).
+# #1081 原生顺序下的 S_ctx 主体分区（SCHEMA.md section 2.1）。
 _COMBAT_BODY = ("HAND", "DRAW_UNK", "DISCARD", "EXHAUST", "DRAW_TOP", "DRAW_BOT", "PLAY")
 _COMBAT_BODY += ("RELIC", "POTION", "PPOWER", "ENEMY", "EPOWER", "EHIST")
 
 
 def _token(rng: np.random.Generator, sec: str, **fixed: int) -> tuple[np.ndarray, np.ndarray]:
-    """One token of section `sec` with random live (non-reserved) columns."""
+    """生成一个分区为 `sec` 的 token，随机填充其 live（非预留）列。"""
     L = layout()
     s = C.SEC[sec]
     live_cat, live_cont = C.SECTION_LIVE[s]
@@ -1143,12 +1110,12 @@ def _token(rng: np.random.Generator, sec: str, **fixed: int) -> tuple[np.ndarray
 
 
 def _live_kinds(dt: int) -> list[int]:
-    """The live action kinds a decision type offers (`DECISION_TYPES`)."""
+    """返回指定 decision type 提供的 live action kind 列表（`DECISION_TYPES`）。"""
     return [k for k in C.DECISION_TYPES[dt].kinds if k in C.LIVE_ACTION_KINDS]
 
 
 def _option_section(kind: int) -> str:
-    """An option token's section: its kind's (`KIND_SECTION`), else OPT_FIXED."""
+    """返回选项 token 的分区：优先取其 kind 对应的分区（`KIND_SECTION`），否则为 OPT_FIXED。"""
     return C.SECTIONS[C.KIND_SECTION.get(kind, C.SEC["OPT_FIXED"])]
 
 
@@ -1162,14 +1129,13 @@ def synthetic_row(
     teacher: bool = False,
     ppool: bool = False,
 ) -> dict[str, np.ndarray]:
-    """One random decision as a one-row batch that `validate_row_batch` and
-    `check_compact_lossless` accept, in SCHEMA.md section 2.1's token order:
-    RUNCTX, the 5 pooled summary tokens and 1-2 BOSS tokens, then (combat)
-    an S_ctx block of STATE, body tokens and one action token per member,
-    merged by `contracts.merge_classes` with non-representatives hidden, or
-    (OOC) body tokens and one option token per class. Decision types, their
-    action kinds and the option sections come from `contracts`
-    (`DECISION_TYPES`, `KIND_SECTION`). Reserved columns stay absent."""
+    """生成一个可通过 `validate_row_batch` 与 `check_compact_lossless` 校验的随机
+    单行决策批次，严格遵循 SCHEMA.md section 2.1 的 token 顺序：RUNCTX、5 个池化
+    摘要 token 与 1-2 个 BOSS token，随后（战斗场景）是由 STATE、主体 token 与每成员
+    一个动作 token 组成的 S_ctx 块，并经 `contracts.merge_classes` 合并且隐藏非代表
+    成员；或（OOC 场景）是主体 token 与每类别一个选项 token。decision type、其
+    action kind 以及选项分区均来自 `contracts`（`DECISION_TYPES`、`KIND_SECTION`）。
+    预留列保持缺失。"""
     toks: list[tuple[str, int, np.ndarray, np.ndarray]] = []
 
     def add(sec: str, flags: int = 0, **fixed: int) -> int:
@@ -1185,7 +1151,7 @@ def synthetic_row(
     dt = C.DT[dname]
     runctx = add("RUNCTX", X_DTYPE=dt)
     if dname not in ("EVENT", "NEOW"):
-        toks[runctx][2][C.XC["X_ID_MAIN"]] = 0  # the event id: EVENT and NEOW rows only
+        toks[runctx][2][C.XC["X_ID_MAIN"]] = 0  # 事件 ID：仅 EVENT 与 NEOW 行填充
     pool_tok: list[int] = []
     pool_vid: list[int] = []
     pool_w: list[float] = []
@@ -1231,7 +1197,7 @@ def synthetic_row(
                 add(str(sec))
         n_cls = int(rng.integers(2, 13))
         picks = [int(rng.choice(kinds_dt)) for _ in range(n_cls)]
-        if len(kinds_dt) > 1 and len(set(picks)) == 1:  # a second kind when there is one
+        if len(kinds_dt) > 1 and len(set(picks)) == 1:  # 若存在多种 kind，至少保证出现第二种
             picks[-1] = kinds_dt[1] if picks[0] == kinds_dt[0] else kinds_dt[0]
         cls_tok = np.asarray(
             [add(_option_section(k), C.TF_OPTION | C.TF_REP, X_KIND=k) for k in picks], np.uint16
@@ -1305,23 +1271,23 @@ def synthetic_row(
 def synthetic_row_batch(
     n: int, seed: int = 0, *, combat_share: float = 0.7, **kw: Any
 ) -> dict[str, np.ndarray]:
-    """`n` random decisions (`synthetic_row`) as one row batch."""
+    """将 `n` 个随机决策（`synthetic_row`）拼接为一个行批次。"""
     rng = np.random.default_rng(seed)
     return concat_rows(
         [synthetic_row(rng, combat=bool(rng.random() < combat_share), t=i, **kw) for i in range(n)]
     )
 
 
-# ── modules ───────────────────────────────────────────────────────────────
+# ── 网络模块 ──────────────────────────────────────────────────────────────
 
 
 def symlog(x: torch.Tensor) -> torch.Tensor:
-    """`sign(x) * log1p(|x|)`: zero stays zero, large values compress."""
+    """`sign(x) * log1p(|x|)`：零保持为零，大数值按对数压缩。"""
     return torch.sign(x) * torch.log1p(torch.abs(x))
 
 
 class NumStem(nn.Module):
-    """symlog -> Linear -> SiLU -> Linear, per token, no column normalisation."""
+    """逐 token 执行 symlog -> Linear -> SiLU -> Linear，不做跨列归一化。"""
 
     def __init__(self, n_num: int, hidden: int, dim: int, zero_cols: Sequence[int] = ()) -> None:
         super().__init__()
@@ -1331,9 +1297,8 @@ class NumStem(nn.Module):
 
     @torch.no_grad()
     def zero_columns(self, cols: Sequence[int]) -> None:
-        """Zero the first-layer weights of `cols`. On a column the tokenizer has
-        left at zero this changes no output, and the column then starts from
-        the function the net already computes when it is filled."""
+        """将 `cols` 对应的第一层权重置零。对于 tokenizer 一直留零的列，此操作不改变
+        任何输出，并在该列后续被填充时保证网络从已有函数平滑起步。"""
         if len(cols):
             self.inp.weight[:, list(cols)] = 0.0
 
@@ -1342,7 +1307,7 @@ class NumStem(nn.Module):
 
 
 class Block(nn.Module):
-    """Pre-norm transformer block: RMSNorm, attention, RMSNorm, SwiGLU; no biases."""
+    """Pre-norm Transformer block：RMSNorm、Attention、RMSNorm、SwiGLU；无偏置。"""
 
     def __init__(self, dim: int, heads: int, ffn: int) -> None:
         super().__init__()
@@ -1356,7 +1321,7 @@ class Block(nn.Module):
         self.w2 = nn.Linear(ffn, dim, bias=False)
 
     def forward(self, x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
-        """`x` `[B, T, D]`; `keep` `[B, 1, 1, T]` True = a key to attend to."""
+        """`x` `[B, T, D]`；`keep` `[B, 1, 1, T]`，True 表示可被注意的 key。"""
         b, t, d = x.shape
         q, k, v = self.qkv(self.n1(x)).view(b, t, 3, self.heads, d // self.heads).unbind(2)
         a = F.scaled_dot_product_attention(
@@ -1367,7 +1332,7 @@ class Block(nn.Module):
         return x + self.w2(F.silu(self.w1(h)) * self.v(h))
 
     def forward_packed(self, x: torch.Tensor, attn: Varlen) -> torch.Tensor:
-        """`forward` on packed tokens `x` `[N, D]` (rows given by `attn`)."""
+        """在紧排 token `x` `[N, D]` 上执行 `forward`（行划分由 `attn` 给出）。"""
         n, d = x.shape
         q, k, v = self.qkv(self.n1(x)).view(n, 3, self.heads, d // self.heads).unbind(1)
         x = x + self.out(attn(q, k, v).reshape(n, d))
@@ -1375,9 +1340,9 @@ class Block(nn.Module):
         return x + self.w2(F.silu(self.w1(h)) * self.v(h))
 
     def forward_first(self, x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
-        """`forward`'s output at token 0 only, `[B, D]`: every token is a key, token
-        0 alone is a query, and the MLP runs on it alone. Same values as
-        `forward(x, keep)[:, 0]` up to float rounding."""
+        """仅计算 `forward` 在 token 0 处的输出 `[B, D]`：所有 token 都作为 key，
+        仅 token 0 作为 query，且 MLP 也仅在 token 0 上运行。在浮点舍入误差内与
+        `forward(x, keep)[:, 0]` 相同。"""
         b, t, d = x.shape
         hd = d // self.heads
         h = self.n1(x)
@@ -1391,19 +1356,19 @@ class Block(nn.Module):
         return self._mlp_query(y)
 
     def forward_query(self, x: torch.Tensor, at: torch.Tensor, attn: Varlen) -> torch.Tensor:
-        """`forward_packed`'s outputs at the tokens `at` only, `[len(at), D]`:
-        every token is a key, only those are queries (`attn` has one query per
-        row), and the MLP runs on them alone."""
+        """仅计算 `forward_packed` 在指定位置 `at` 上的输出 `[len(at), D]`：
+        所有 token 都作为 key，仅这些位置作为 query（`attn` 每行一个 query），
+        且 MLP 仅在这些位置上运行。"""
         n, d = x.shape
         q, k, v = self.qkv(self.n1(x)).view(n, 3, self.heads, d // self.heads).unbind(1)
         y = x[at] + self.out(attn(q[at], k, v).reshape(len(at), d))
         return self._mlp_query(y)
 
     def _mlp_query(self, y: torch.Tensor) -> torch.Tensor:
-        """The MLP half on the query tokens `y` alone. Under fp16 autocast it runs
-        in fp32: the value head's MLP output at RUNCTX passes fp16's 65504 on a
-        trained net (8.1e4 on the 1.150B all-character net, GH #1535), while the
-        trunk stays in the hundreds. One token per row, so fp32 costs little."""
+        """仅在 query token `y` 上执行 MLP 后半段。在 fp16 autocast 下改用 fp32 运行：
+        已训练网络中 value head 在 RUNCTX 处的 MLP 输出会超过 fp16 上限 65504
+        （在 1.150B 全角色网络上达到 8.1e4，见 GH #1535），而 trunk 仍保持在几百量级。
+        每行仅有一个 token，因此 fp32 开销极小。"""
         dev = y.device.type
         if torch.is_autocast_enabled(dev) and torch.get_autocast_dtype(dev) == torch.float16:
             with torch.autocast(dev, enabled=False):
@@ -1415,11 +1380,11 @@ class Block(nn.Module):
 
 
 class PolicyHead(nn.Module):
-    """`[h_option; h_STATE; e_kind] -> hidden -> 1`, as three split matmuls.
+    """`[h_option; h_STATE; e_kind] -> hidden -> 1`，拆分为三次矩阵乘法实现。
 
-    `Linear([a; s; k])` equals `a @ Wa + s @ Ws + k @ Wk`; the state part is
-    computed once per row instead of once per option. `e_kind` is per option
-    (the option's action kind). The output projection runs in fp32.
+    `Linear([a; s; k])` 等价于 `a @ Wa + s @ Ws + k @ Wk`；state 部分每行只需
+    计算一次，而非每个选项重复计算。`e_kind` 按选项给出（对应选项的 action kind）。
+    输出投影在 fp32 下运行。
     """
 
     def __init__(self, dim: int, hidden: int) -> None:
@@ -1441,17 +1406,16 @@ class PolicyHead(nn.Module):
     def forward_packed(
         self, h_opt: torch.Tensor, h_state: torch.Tensor, e_kind: torch.Tensor, row: torch.Tensor
     ) -> torch.Tensor:
-        """`forward` on packed options: `h_opt`, `e_kind` `[n, D]`, `h_state`
-        `[B, D]`, `row` `[n]` each option's row. Returns `[n]`."""
+        """在紧排选项上执行 `forward`：`h_opt`、`e_kind` `[n, D]`，`h_state` `[B, D]`，
+        `row` `[n]` 为每个选项所属的行号。返回 `[n]`。"""
         z = F.silu(self.opt(h_opt) + self.kind(e_kind) + self.state(h_state)[row])
         with torch.autocast(z.device.type, enabled=False):
             return F.linear(z.float(), self.out.weight, self.out.bias).squeeze(-1)
 
 
 class ValueModule(nn.Module):
-    """One block over `[trunk residual stream; PRIV tokens]`, then `V_combat`
-    and `V_run` read at RUNCTX (token 0). Both heads start at zero, and the
-    norm and projections run in fp32."""
+    """在 `[trunk residual stream; PRIV tokens]` 上叠加一个 block，然后在 RUNCTX
+    （token 0）处读取 `V_combat` 与 `V_run`。两头均零初始化，且 norm 与投影在 fp32 下运行。"""
 
     def __init__(self, cfg: NetConfig) -> None:
         super().__init__()
@@ -1472,7 +1436,7 @@ class ValueModule(nn.Module):
         keep = ~torch.cat([pad, ppad], 1)[:, None, None, :]
         for blk in self.blocks[:-1]:
             z = blk(z, keep)
-        # Only RUNCTX is read, so the last block runs its query and MLP there alone.
+        # 仅读取 RUNCTX，因此最后一个 block 只在 token 0 上计算 query 和 MLP。
         z0 = self.blocks[-1].forward_first(z, keep) if len(self.blocks) else z[:, 0]
         with torch.autocast(z0.device.type, enabled=False):
             hs = self.norm(z0.float())
@@ -1483,9 +1447,9 @@ class ValueModule(nn.Module):
     def forward_packed(
         self, x: torch.Tensor, e_priv: torch.Tensor, pb: PackedBatch, mode: str = "auto"
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """`forward` on a `PackedBatch`: each row's honest residual stream
-        (`x` `[N, D]`) then its PRIV tokens (`e_priv` `[Np, D]`), packed. Only
-        RUNCTX is read, so the last block runs its query and MLP there alone."""
+        """在 `PackedBatch` 上执行 `forward`：每行先拼接其 honest residual stream
+        （`x` `[N, D]`），再接其 PRIV token（`e_priv` `[Np, D]`），保持紧排。仅读取
+        RUNCTX，因此最后一个 block 只在该位置计算 query 和 MLP。"""
         z = x.new_empty((x.shape[0] + e_priv.shape[0], x.shape[1]))
         z[pb.h_dst] = x
         z[pb.p_dst] = e_priv.to(x.dtype)
@@ -1510,44 +1474,40 @@ class ValueModule(nn.Module):
 
 
 def small_bag(idx: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """`F.embedding_bag(idx, weight, mode="sum", padding_idx=0)` `[N, D]` of
-    `idx` `[N, K]`.
+    """对 `idx` `[N, K]` 计算 `F.embedding_bag(idx, weight, mode="sum", padding_idx=0)` `[N, D]`。
 
-    On CUDA it runs as a count matrix times the table (`C @ weight`, `C`
-    `[N, rows]` with row 0 zeroed): the same sum up to float summation order.
-    Its backward is one GEMM (`C^T @ grad`) instead of embedding_bag's sort and
-    segment reduce, which cost ~5 ms of a 343-row update stratum's ~32 ms
-    forward + backward on a 3090 (GH #1550). The CPU keeps `embedding_bag`, so
-    the fp32 evaluation path and the exported fixtures stay bit-identical.
-    Call with autocast off: the GEMM must run in fp32.
+    在 CUDA 上通过计数矩阵乘以词表实现（`C @ weight`，其中 `C` 为 `[N, rows]` 且第 0 列
+    置零）：除浮点累加顺序外与原求和等价。其反向传播仅为一次 GEMM（`C^T @ grad`），
+    避免了 `embedding_bag` 的排序与分段归约——在 3090 上 343 行更新层约 32 ms 的前向+反向
+    中，原实现仅此项就占去约 5 ms（GH #1550）。CPU 端仍保留 `embedding_bag`，使 fp32
+    评估路径及导出的测试夹具保持逐比特一致。调用时须关闭 autocast：该 GEMM 必须在 fp32 下运行。
 
-    A `torch.compile` trace keeps `embedding_bag` too. The GEMM's win is in the
-    eager backward, and Inductor's kernel choice for it varies from run to run:
-    the compiled bf16 policy's p99 |dlogp| against eager fp32 spread from at most
-    0.039 to as much as 0.13, past X-B's 0.05 (`test_compiled_policy_matches_eager`).
+    在 `torch.compile` 追踪时也保留 `embedding_bag`。GEMM 的收益在 eager 反向传播中，而
+    Inductor 为其选择的 kernel 在不同运行间存在波动：编译后的 bf16 policy 相对 eager fp32
+    的 p99 |dlogp| 会在最高 0.039 到高达 0.13 之间漂移，超出 X-B 的 0.05 阈值
+    （`test_compiled_policy_matches_eager`）。
     """
     if not idx.is_cuda or torch.compiler.is_compiling():
         return F.embedding_bag(idx, weight, mode="sum", padding_idx=0)
     c = torch.zeros(idx.shape[0], weight.shape[0], device=idx.device, dtype=weight.dtype)
     c.scatter_add_(1, idx, torch.ones_like(idx, dtype=weight.dtype))
-    c[:, 0] = 0  # padding_idx=0: absent columns add nothing and train nothing
+    c[:, 0] = 0  # padding_idx=0：缺失列不贡献前向输出，也不参与训练
     return c @ weight
 
 
 class NetOut(NamedTuple):
-    """`E2ENet.forward`'s outputs, all fp32."""
+    """`E2ENet.forward` 的输出，全部为 fp32。"""
 
-    logits: torch.Tensor  # [B, A], -inf off opt_mask
-    logp: torch.Tensor  # [B, A] log-softmax over merged classes (-inf off mask)
+    logits: torch.Tensor  # [B, A]，opt_mask 之外为 -inf
+    logp: torch.Tensor  # [B, A]，合并选项类别上的 log-softmax（mask 之外为 -inf）
     v_combat: torch.Tensor  # [B]
     v_run: torch.Tensor  # [B]
-    value: torch.Tensor  # [B]: v_combat on combat rows, v_run on OOC rows
+    value: torch.Tensor  # [B]：战斗行取 v_combat，OOC 行取 v_run
 
 
-#: Top-level parameter names of `E2ENet` that turn tokens into the trunk's input:
-#: the ID table and its gains, the small-column and section tables (X_CHAR, the
-#: ALLY/ORB token types), the numeric stem (every continuous column). The optimizer's
-#: "input" group when `ScheduleCfg.lr_input` is set (GH #1197's adapt phase).
+#: `E2ENet` 中将 token 转换为 trunk 输入的顶层参数名：ID 表及其增益、小类别表与分区表
+#: （X_CHAR、ALLY/ORB token 类型）、数值 stem（所有连续列）。当设置 `ScheduleCfg.lr_input`
+#: 时对应优化器的 "input" 参数组（GH #1197 的 adapt 阶段）。
 INPUT_ROOTS: tuple[str, ...] = (
     "id_gain",
     "priv_id_gain",
@@ -1557,42 +1517,40 @@ INPUT_ROOTS: tuple[str, ...] = (
     "sec",
     "num",
 )
-#: The rest of the trunk side: the blocks, the final norm and the policy side (the
-#: action-kind embedding only the heads read, both heads). With `INPUT_ROOTS` and
-#: "value" this covers every parameter (`test_net` pins it).
+#: trunk 侧的其余部分：所有 block、最终 norm 以及 policy 侧（仅输出头读取的 action-kind
+#: embedding 与两个 policy head）。与 `INPUT_ROOTS` 及 "value" 合在一起覆盖全部参数
+#: （由 `test_net` 固定检查）。
 TRUNK_ROOTS: tuple[str, ...] = ("blocks", "norm", "kind", "head_combat", "head_ooc")
 
 
 class E2ENet(nn.Module):
-    """The student: shared ID table, stems, trunk, policy heads, value module.
+    """student 网络：共享 ID 表、各类 stem、trunk、policy heads 与 value 模块。
 
-    Parameter names: everything under `value.` is the value module (the
-    "value" optimizer group, `ppo.e2e.algo.param_groups`); the rest is the
-    trunk side.
+    参数命名约定：`value.` 下的一切参数属于 value 模块（优化器的 "value" 参数组，
+    见 `ppo.e2e.algo.param_groups`）；其余全部属于 trunk 侧。
     """
 
     def __init__(
         self, cfg: NetConfig | None = None, *, seed: int | None = None, filled: Iterable[str] = ()
     ) -> None:
-        """`filled`: the fill events (`contracts.FILL_EVENTS`) the launch's rows
-        already carry (the learner's `--filled`, the stamps' `filled`). Their
-        reserved inputs init like live ones (normal init, the honest `X_ID_AUX`
-        gain at 1, normal encounter and move ID rows). Only the init differs: a
-        loaded state dict overrides every weight, so an event filled after a
-        checkpoint exists keeps that checkpoint's zero weights (the identity rule)."""
+        """`filled`：本次启动数据行已携带的 fill event（`contracts.FILL_EVENTS`，对应
+        learner 的 `--filled` 与 stamps 中的 `filled`）。这些事件对应的预留输入会按 live
+        方式初始化（正常初始化、honest `X_ID_AUX` 增益置为 1、encounter 与 move 的 ID 行
+        正常初始化）。仅影响初始化阶段：加载 state dict 会覆盖全部权重，因此 checkpoint
+        生成后才填充的事件仍保留该 checkpoint 的零权重（恒等规则）。"""
         super().__init__()
         cfg = cfg or NetConfig()
         self.cfg = cfg
         self.layout = layout(filled)
-        #: Run the trunk and head hidden layers under reduced-precision autocast.
+        #: 是否在低精度 autocast 下运行 trunk 与输出头隐藏层。
         self.bf16 = False
-        #: The autocast dtype when `bf16` is on: bf16, or fp16 on pre-Ampere GPUs
-        #: (no native bf16; fp16 tensor cores). The weights stay fp32 either way.
+        #: `bf16` 开启时使用的 autocast dtype：默认 bf16，或在 Ampere 之前的 GPU 上用 fp16
+        #: （无原生 bf16 支持，改用 fp16 tensor cores）。无论哪种方式，权重均保持 fp32。
         self.amp_dtype = torch.bfloat16
-        #: sha256 of the content prior in the `prior` buffer (None = all zero).
+        #: `prior` buffer 中 content prior 的 sha256（None 表示全零）。
         self.prior_sha256: str | None = None
-        # Parameters are created on the CPU, so seeding the CPU generator alone
-        # fixes the init; `fork_rng` restores the caller's generator after.
+        # 参数都在 CPU 上创建，因此仅设置 CPU 随机数生成器即可固定初始化；
+        # 退出 `fork_rng` 后会恢复调用方的随机数生成器状态。
         with torch.random.fork_rng(devices=[]):
             if seed is not None:
                 torch.default_generator.manual_seed(int(seed))
@@ -1629,7 +1587,7 @@ class E2ENet(nn.Module):
             ):
                 if not ok:
                     self.small.weight[off : off + size] = 0.0
-                self.small.weight[off + absent] = 0.0  # never read: absent maps to row 0
+                self.small.weight[off + absent] = 0.0  # 永不读取：缺失值映射到第 0 行
             self.sec.weight[list(L.reserved_sections)] = 0.0
             dead_kinds = sorted(set(range(L.n_kind)) - set(L.live_kinds))
             self.kind.weight[dead_kinds] = 0.0
@@ -1642,20 +1600,19 @@ class E2ENet(nn.Module):
                 self.small.weight[[off[C.XC[name]] + k for k in dead]] = 0.0
             self.ids.weight[list(zero_id_rows(L.filled))] = 0.0
 
-    # ── the valve and the prior ──
+    # ── 阀门开关与先验表 ──
 
     def set_valve(self, on: bool) -> None:
-        """Set the value-to-trunk stop-gradient (plan §5; only at a checkpoint)."""
+        """设置 value 到 trunk 的 stop-gradient 阀门开关（plan §5；仅在 checkpoint 处修改）。"""
         self.cfg = dataclasses.replace(self.cfg, valve=bool(on))
 
     @torch.no_grad()
     def set_prior(self, table: np.ndarray | torch.Tensor, sha256: str | None = None) -> None:
-        """Fill the content prior (`[VOCAB_ROWS, N_PRIOR]`, row 0 zero): the
-        "content-prior" fill event. The prior's stem weights start at zero,
-        so this changes no output until training moves them. `prior_sha256`
-        becomes the table's (`content_prior.sha256`); a `sha256` that is not
-        the table's raises."""
-        t = torch.from_numpy(np.array(table, dtype=np.float32))  # a copy: table() is read-only
+        """填充 content prior（`[VOCAB_ROWS, N_PRIOR]`，第 0 行须为零），即
+        "content-prior" fill event。prior 对应的 stem 权重初始为零，因此在训练更新
+        它们之前不会改变任何输出。`prior_sha256` 会设为该表的哈希（`content_prior.sha256`）；
+        若传入的 `sha256` 与表内容不符则抛出异常。"""
+        t = torch.from_numpy(np.array(table, dtype=np.float32))  # 显式拷贝：table() 可能是只读的
         if tuple(t.shape) != tuple(self.prior.shape):
             raise ValueError(f"prior shape {tuple(t.shape)} != {tuple(self.prior.shape)}")
         if bool(t[0].any()):
@@ -1666,7 +1623,7 @@ class E2ENet(nn.Module):
         self.prior.copy_(t.to(self.prior.device))
         self.prior_sha256 = got
 
-    # ── pieces ──
+    # ── 子组件 ──
 
     def _autocast(self, device: torch.device, bf16: bool | None) -> torch.autocast:
         on = self.bf16 if bf16 is None else bool(bf16)
@@ -1683,10 +1640,10 @@ class E2ENet(nn.Module):
         *,
         priv: bool = False,
     ) -> torch.Tensor:
-        """Token embeddings `[B, T, D]` (the fp32 residual stream).
+        """计算 token embedding `[B, T, D]`（fp32 残差流）。
 
-        Lookups and pools run in fp32 (autocast off); the numeric stem runs
-        under the caller's autocast. `priv` selects the PRIV id gains.
+        查表与池化在 fp32 下运行（关闭 autocast）；数值 stem 在调用方的 autocast
+        下运行。`priv` 用于选择是否使用 PRIV ID 增益。
         """
         b, t, n_cat = cat.shape
         d = self.cfg.dim
@@ -1707,9 +1664,9 @@ class E2ENet(nn.Module):
     def _lookups(
         self, cat: torch.Tensor, sec: torch.Tensor, priv: bool
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Per-token lookups of flat tokens (`cat` `[N, N_CAT]`, `sec` `[N]`):
-        the section, ID and small-column embeddings summed `[N, D]`, and the
-        content prior rows of `X_ID_MAIN` `[N, N_PRIOR]`. Call with autocast off."""
+        """扁平 token（`cat` `[N, N_CAT]`，`sec` `[N]`）的逐 token 查表：返回
+        分区、ID 与小类别列 embedding 的总和 `[N, D]`，以及 `X_ID_MAIN` 对应的
+        content prior 行 `[N, N_PRIOR]`。调用时须关闭 autocast。"""
         gain = self.priv_id_gain if priv else self.id_gain
         x = self.sec(sec)
         for k, col in enumerate(self.layout.id_cols):
@@ -1729,8 +1686,8 @@ class E2ENet(nn.Module):
         *,
         priv: bool = False,
     ) -> torch.Tensor:
-        """`embed` of packed tokens `[N, D]`: pooled token `pool_tok[j]` gets
-        the weighted mean of `pool_cnt[j]`'s entries."""
+        """紧排 token `[N, D]` 上的 `embed`：池化 token `pool_tok[j]` 累加
+        `pool_cnt[j]` 中所有条目的加权均值。"""
         with torch.autocast(cat.device.type, enabled=False):
             x, prior = self._lookups(cat, sec, priv)
             if pool_cnt.shape[0]:
@@ -1743,8 +1700,8 @@ class E2ENet(nn.Module):
         return x + self.num(torch.cat([cont, prior], -1))
 
     def trunk(self, b: TokenBatch) -> tuple[torch.Tensor, torch.Tensor]:
-        """`(residual stream, normed outputs)`, both `[B, T, D]`, from honest
-        token fields only (this reads no PRIV field)."""
+        """返回 `(residual stream, normed outputs)`，两者形状均为 `[B, T, D]`，
+        仅基于 honest token 字段计算（不读取任何 PRIV 字段）。"""
         x = self.embed(b.cat, b.cont, b.sec, b.pool_t, b.pool_ok, b.pool_cnt)
         keep = (~b.pad)[:, None, None, :]
         for blk in self.blocks:
@@ -1756,33 +1713,32 @@ class E2ENet(nn.Module):
         h_state = h[:, 0]
         e_kind = self.kind(b.cls_kind)
         if self.cfg.fp32_heads:
-            # X-B's fallback: the heads' hidden layers in fp32 under any autocast.
+            # X-B 的回退方案：在任意 autocast 下均以 fp32 运行 policy heads 的隐藏层。
             with torch.autocast(h.device.type, enabled=False):
                 h_opt, h_state, e_kind = h_opt.float(), h_state.float(), e_kind.float()
                 zc = self.head_combat(h_opt, h_state, e_kind)
                 zo = self.head_ooc(h_opt, h_state, e_kind)
         else:
-            # The caller's autocast: bf16 under `bf16=True`, fp32 otherwise. (A
-            # nested `torch.autocast(enabled=True)` here would turn bf16 on
-            # even under `bf16=False`.)
+            # 沿用调用方的 autocast：`bf16=True` 时为 bf16，否则为 fp32。
+            # （若在此嵌套 `torch.autocast(enabled=True)`，即使在 `bf16=False` 下也会强行开启 bf16。）
             zc = self.head_combat(h_opt, h_state, e_kind)
             zo = self.head_ooc(h_opt, h_state, e_kind)
         z = torch.where(b.is_combat[:, None], zc, zo)
         return z.masked_fill(~b.opt_mask, float("-inf"))
 
-    # ── entry points ──
+    # ── 入口方法 ──
 
     def policy(self, b: TokenBatch, *, bf16: bool | None = None) -> torch.Tensor:
-        """Policy logits `[B, A]` (fp32, -inf off `opt_mask`). Reads no PRIV field.
+        """计算 policy logits `[B, A]`（fp32，`opt_mask` 之外为 -inf）。不读取任何 PRIV 字段。
 
-        The serving path: no value module, no PRIV tokens.
+        推理服务路径：不运行 value 模块，也不使用 PRIV token。
         """
         with self._autocast(b.cat.device, bf16):
             _, h = self.trunk(b)
             return self._logits(h, b)
 
     def forward(self, b: TokenBatch, *, bf16: bool | None = None) -> NetOut:
-        """Logits, fp32 log-probs and both values (the learner's path)."""
+        """计算 logits、fp32 log-probs 以及两个价值估计（learner 训练路径）。"""
         with self._autocast(b.cat.device, bf16):
             x, h = self.trunk(b)
             logits = self._logits(h, b)
@@ -1797,8 +1753,8 @@ class E2ENet(nn.Module):
         return NetOut(logits, logp, v_combat, v_run, value)
 
     def _trunk_packed(self, pb: PackedBatch, mode: str) -> tuple[torch.Tensor, torch.Tensor]:
-        """`trunk` on a `PackedBatch`: `[N, D]` residual stream and normed
-        outputs, from honest token fields only (this reads no PRIV field)."""
+        """在 `PackedBatch` 上执行 `trunk`：返回 `[N, D]` 的 residual stream 与 normed
+        outputs，仅基于 honest token 字段计算（不读取任何 PRIV 字段）。"""
         x = self.embed_packed(pb.cat, pb.cont, pb.sec, pb.pool_tok, pb.pool_cnt)
         n = int(x.shape[0])
         attn = Varlen(pb.cu, pb.cu, pb.max_len, pb.max_len, n, n, mode)
@@ -1807,7 +1763,7 @@ class E2ENet(nn.Module):
         return x, self.norm(x)
 
     def _logits_packed(self, h: torch.Tensor, pb: PackedBatch) -> torch.Tensor:
-        """`_logits` of packed outputs `h` `[N, D]`: `[B, A]`, -inf off the classes."""
+        """在紧排输出 `h` `[N, D]` 上执行 `_logits`：返回 `[B, A]`，有效选项类别之外为 -inf。"""
         h_opt = h[pb.cls_tok]
         h_state = h[pb.cu[:-1].long()]
         e_kind = self.kind(pb.cls_kind)
@@ -1828,7 +1784,7 @@ class E2ENet(nn.Module):
     def policy_packed(
         self, pb: PackedBatch, *, bf16: bool | None = None, attn: str = "auto"
     ) -> torch.Tensor:
-        """`policy` on a `PackedBatch`: logits `[B, A]`. Reads no PRIV field."""
+        """在 `PackedBatch` 上执行 `policy`：返回 logits `[B, A]`。不读取任何 PRIV 字段。"""
         with self._autocast(pb.cat.device, bf16):
             _, h = self._trunk_packed(pb, attn)
             return self._logits_packed(h, pb)
@@ -1836,9 +1792,9 @@ class E2ENet(nn.Module):
     def forward_packed(
         self, pb: PackedBatch, *, bf16: bool | None = None, attn: str = "auto"
     ) -> NetOut:
-        """`forward` on a `PackedBatch` (the learner's packed serving path):
-        the same outputs up to float rounding, with no padded token computed.
-        `attn` picks the attention kernel (`Varlen`); inference only."""
+        """在 `PackedBatch` 上执行 `forward`（learner 的紧排推理服务路径）：在浮点舍入
+        误差内输出与 `forward` 相同，但完全不计算任何填充 token。`attn` 用于指定注意力
+        kernel（`Varlen`）；仅限推理使用。"""
         with self._autocast(pb.cat.device, bf16):
             x, h = self._trunk_packed(pb, attn)
             logits = self._logits_packed(h, pb)
@@ -1854,16 +1810,15 @@ class E2ENet(nn.Module):
 
     @torch.no_grad()
     def act_greedy(self, b: TokenBatch, *, bf16: bool | None = None) -> torch.Tensor:
-        """Argmax merged class per real row, `[n_real]` int64."""
+        """返回每个真实行的贪心（argmax）合并选项类别索引，`[n_real]` int64。"""
         return self.policy(b, bf16=bf16)[: b.n_real].argmax(-1)
 
     def param_groups(self, *, split_input: bool = False) -> dict[str, list[nn.Parameter]]:
-        """`{"trunk": ..., "value": ...}`: the two optimizer groups of plan §6
-        (trunk side 1e-4, value module 3e-4). "trunk" is everything outside
-        the value module: ID table, stems, trunk and policy heads. Equals
-        `ppo.e2e.algo.param_groups(net, ("value.",))`'s split. `split_input`
-        puts the `INPUT_ROOTS` parameters first, in their own "input" group
-        (`algo.param_groups` with `lr_input` set)."""
+        """返回 `{"trunk": ..., "value": ...}`：对应 plan §6 的两个优化器参数组
+        （trunk 侧 1e-4，value 模块 3e-4）。"trunk" 包含 value 模块之外的所有参数：
+        ID 表、stems、trunk 与 policy heads。与 `ppo.e2e.algo.param_groups(net, ("value.",))`
+        的划分等价。当 `split_input=True` 时，会将 `INPUT_ROOTS` 参数单独拆出为排在首位
+        的 "input" 组（对应设置 `lr_input` 时的 `algo.param_groups`）。"""
         value = list(self.value.parameters())
         ids = {id(p) for p in value}
         rest = [(n, p) for n, p in self.named_parameters() if id(p) not in ids]
@@ -1877,7 +1832,7 @@ class E2ENet(nn.Module):
         }
 
 
-# ── parameter accounting ──────────────────────────────────────────────────
+# ── 参数统计 ──────────────────────────────────────────────────────────────
 
 
 def n_params(m: nn.Module | Sequence[nn.Parameter]) -> int:
@@ -1886,7 +1841,7 @@ def n_params(m: nn.Module | Sequence[nn.Parameter]) -> int:
 
 
 def param_breakdown(net: E2ENet) -> dict[str, int]:
-    """Parameter counts by plan §5's parts table."""
+    """按 plan §5 的组件表统计各部分参数量。"""
     stems = n_params(net.sec) + n_params(net.small) + n_params(net.num)
     stems += n_params([net.id_gain, net.priv_id_gain, net.pool_gain])
     trunk = n_params(net.blocks) + n_params(net.norm)
@@ -1910,20 +1865,19 @@ def format_breakdown(net: E2ENet) -> str:
     return "\n".join(f"{k:<{w}}  {v:>10,}  ({v / 1e6:.3f}M)" for k, v in rows.items())
 
 
-# ── torch.compile ─────────────────────────────────────────────────────────
+# ── torch.compile 编译支持 ────────────────────────────────────────────────
 
 
 def static_shapes(batch_sizes: Sequence[int] = (1,)) -> int:
-    """How many static shapes the bucketed batches can take: batch sizes x
-    token buckets x option buckets x pool buckets (PRIV pads to one bucket,
-    and only the 5 summary tokens own pool entries, so J is 5)."""
+    """计算分桶批次可能出现的静态形状总数：batch size 数量 x token 分桶数 x
+    选项分桶数 x 池化分桶数（PRIV 仅填充到单一分桶，且只有 5 个摘要 token 拥有
+    池条目，因此 J 固定为 5）。"""
     return len(batch_sizes) * len(LEN_BUCKETS) * len(OPT_BUCKETS) * len(POOL_BUCKETS)
 
 
 def raise_recompile_limit(n: int) -> None:
-    """Let dynamo keep at least `n` compiled graphs per function. Its default
-    (8) is far below `static_shapes()`: past it, a `dynamic=False` compile
-    silently falls back to eager for every new shape."""
+    """将 dynamo 每个函数允许保留的编译图上限提升到至少 `n`。其默认值（8）远小于
+    `static_shapes()`：一旦超出，开启 `dynamic=False` 的编译会对每个新形状静默回退到 eager。"""
     import torch._dynamo.config as dc
 
     for name in (
@@ -1943,24 +1897,22 @@ def compile_net(
     entry: str = "policy",
     mode: str | None = None,
 ) -> Callable[..., Any]:
-    """`torch.compile(fullgraph=True, dynamic=False)` of `net.policy` (or
-    `entry="forward"`), with dynamo's recompile limit raised to cover every
-    static shape of `batch_sizes` (`static_shapes`). Each new shape compiles
-    once, on first use (about 7 s on the laptop GPU)."""
+    """对 `net.policy`（或 `entry="forward"`）执行 `torch.compile(fullgraph=True, dynamic=False)`，
+    并将 dynamo 的重编译上限提高以覆盖 `batch_sizes` 的全部静态形状（`static_shapes`）。
+    每个新形状在首次使用时编译一次（在笔记本 GPU 上约需 7 s）。"""
     raise_recompile_limit(static_shapes(batch_sizes) + 8)
     fn = getattr(net, entry)
     return torch.compile(fn, fullgraph=True, dynamic=False, mode=mode)
 
 
-# ── precision (X-B) ───────────────────────────────────────────────────────
+# ── 精度校验（X-B） ───────────────────────────────────────────────────────
 
 
 def _xb_parts(
     net: E2ENet, b: TokenBatch, bf16_policy: Callable[..., torch.Tensor] | None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """`|logp_fp32 - logp_bf16|` per real merged class, and KL(fp32 || bf16)
-    per real row. Log-probs as `E2ENet.forward` computes them (fp32
-    log-softmax of fp32 logits)."""
+    """计算每个真实合并选项类别上的 `|logp_fp32 - logp_bf16|`，以及每个真实行上的
+    KL(fp32 || bf16)。log-probs 按 `E2ENet.forward` 的方式计算（fp32 logits 的 fp32 log-softmax）。"""
     pol = net.policy if bf16_policy is None else bf16_policy
     lp32 = torch.log_softmax(net.policy(b, bf16=False).float(), -1)[: b.n_real].double()
     lp16 = torch.log_softmax(pol(b, bf16=True).float(), -1)[: b.n_real].double()
@@ -1984,12 +1936,11 @@ def _xb_stats(d: torch.Tensor, kl: torch.Tensor) -> dict[str, float]:
 def precision_gap(
     net: E2ENet, b: TokenBatch, *, bf16_policy: Callable[..., torch.Tensor] | None = None
 ) -> dict[str, float]:
-    """fp32 eager vs bf16 log-probs on one batch: the X-B statistics (plan §9).
+    """单个批次上 fp32 eager 与 bf16 log-probs 的差异：X-B 统计量（plan §9）。
 
-    Returns the p99 and max of `|logp_fp32 - logp_bf16|` over real merged
-    classes, and the mean KL(fp32 || bf16) per real row. `bf16_policy`
-    (default `net.policy`) is the bf16 path, for example `compile_net(net)`;
-    it is called as `bf16_policy(b, bf16=True)` and returns logits.
+    返回所有真实合并选项类别上 `|logp_fp32 - logp_bf16|` 的 p99 与最大值，以及每真实行
+    的平均 KL(fp32 || bf16)。`bf16_policy`（默认 `net.policy`）为待测的 bf16 路径，
+    例如 `compile_net(net)`；它会以 `bf16_policy(b, bf16=True)` 调用并返回 logits。
     """
     return _xb_stats(*_xb_parts(net, b, bf16_policy))
 
@@ -2003,9 +1954,8 @@ def precision_gap_rows(
     chunk: int = 1024,
     bf16_policy: Callable[..., torch.Tensor] | None = None,
 ) -> dict[str, float]:
-    """X-B over a whole row batch (plan §9: 50K decisions), `chunk` rows at
-    a time in bucketed batches padded to `chunk` rows (the static shapes a
-    compiled `bf16_policy` sees); statistics over all rows at once."""
+    """在整个行批次上计算 X-B（plan §9：50K 个决策），每次按 `chunk` 行切分并填充到
+    `chunk` 行的分桶批次（与编译后 `bf16_policy` 所见的静态形状一致），最后汇总全部行的统计量。"""
     ds, kls = [], []
     for i in range(0, len(rb["n_tok"]), chunk):
         sub = select_rows(rb, np.arange(i, min(i + chunk, len(rb["n_tok"]))))
@@ -2015,26 +1965,25 @@ def precision_gap_rows(
     return _xb_stats(torch.cat(ds), torch.cat(kls))
 
 
-# ── checkpoints ───────────────────────────────────────────────────────────
+# ── Checkpoint 存取 ───────────────────────────────────────────────────────
 
 
 class SchemaMismatch(ValueError):
-    """A checkpoint's schema (or vocab) sha256 differs from this checkout's."""
+    """Checkpoint 记录的 schema（或 vocab）sha256 与当前代码检出版本不一致。"""
 
 
 def prior_buffer_sha256(prior: torch.Tensor | np.ndarray) -> str:
-    """sha256 of a prior buffer's float32 bytes (C order): `content_prior.sha256`."""
+    """计算 prior buffer 的 float32 字节（C 顺序）的 sha256，即 `content_prior.sha256`。"""
     t = prior.detach().cpu().numpy() if isinstance(prior, torch.Tensor) else prior
     return hashlib.sha256(np.ascontiguousarray(t, np.float32).tobytes()).hexdigest()
 
 
 def check_serving(stamps: Mapping[str, Any], where: str = "checkpoint") -> None:
-    """Refuse to serve a checkpoint on inputs it was not trained on (SCHEMA.md 10, review
-    finding LRN-2): stamps of another game version, or a wheel-filled event
-    (`fillcheck.WHEEL_EVENTS`) that this process's wheel leaves at zero, such as a
-    WP-ENG-1 net on a wheel without the getters, or the "chars" event in a process
-    that leaves it unfilled (`factory.fill_chars`). The content prior travels in the
-    checkpoint (`check_prior`); D9 and #1069 have no wheel probe."""
+    """拒绝在不匹配的输入上提供 checkpoint 推理服务（SCHEMA.md 10，评审结论 LRN-2）：
+    包括其他游戏版本的标记、当前进程 wheel 未填充的 wheel-filled 事件（`fillcheck.WHEEL_EVENTS`，
+    例如在缺少对应 getter 的 wheel 上运行 WP-ENG-1 网络），或在未填充 "chars" 事件的进程中
+    运行依赖 "chars" 的网络（`factory.fill_chars`）。content prior 随 checkpoint 一同保存
+    （由 `check_prior` 校验）；D9 与 #1069 没有 wheel 探针。"""
     from . import fillcheck as FC
 
     gv = stamps.get("game_version")
@@ -2045,8 +1994,8 @@ def check_serving(stamps: Mapping[str, Any], where: str = "checkpoint") -> None:
         raise SchemaMismatch(f"{where}: it read {missing}, which this wheel does not fill")
     from . import factory
 
-    # GH #1197: a net that read the "chars" columns (X_CHAR, orbs, Doom) would see an
-    # Ironclad row of a process without the event with them at zero.
+    # GH #1197：读取过 "chars" 列（X_CHAR、orbs、Doom）的网络，若在未开启该事件的进程中
+    # 运行，看到的 Ironclad 行中这些列全为零。
     if C.FILL_CHARS in set(stamps.get("filled") or ()) and not factory.fill_chars():
         raise SchemaMismatch(
             f'{where}: it read "{C.FILL_CHARS}", which this {factory.CHARACTER} process does'
@@ -2055,9 +2004,9 @@ def check_serving(stamps: Mapping[str, Any], where: str = "checkpoint") -> None:
 
 
 def check_prior(net: E2ENet, where: str = "checkpoint") -> None:
-    """Raise `SchemaMismatch` unless the net's `prior` buffer is what its
-    `prior_sha256` says: all zero for None, else those bytes (review finding
-    NT-2: an EMA that averaged a prior in would serve a shrunken one)."""
+    """校验网络的 `prior` buffer 是否与 `prior_sha256` 一致，否则抛出 `SchemaMismatch`：
+    `prior_sha256` 为 None 时必须全零，否则字节哈希必须吻合（评审结论 NT-2：若 EMA 将
+    prior 一起平均，会导致推理时使用被缩放过的 prior）。"""
     if net.prior_sha256 is None:
         if bool(net.prior.any()):
             raise SchemaMismatch(f"{where}: prior_sha256 is None but the prior buffer is not zero")
@@ -2076,16 +2025,14 @@ def default_stamps(
     filled: Sequence[str] = (),
     teacher: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """The campaign stamps for a checkpoint: `ppo.e2e.stamps.stamps()` (WP1:
-    game version, Python and client source digests, wheel) merged with
-    `contracts.stamps()` (schema, vocab and prior sha256, fill events, and
-    `teacher`, the combat teacher's `contracts.teacher_stamp` when the net
-    trained on its RareMap'd rows).
+    """生成 checkpoint 的活动标记（campaign stamps）：合并 `ppo.e2e.stamps.stamps()`
+    （WP1：游戏版本、Python 与客户端源码摘要、wheel）以及 `contracts.stamps()`（schema、
+    vocab 与 prior sha256、fill events，以及 `teacher`——当网络在战斗 teacher 的
+    RareMap 映射行上训练时对应的 `contracts.teacher_stamp`）。
 
-    A save never fails on a stamp: if WP1's stamps raise (for example, the
-    process has not selected v0.111.0), the error is recorded instead. A
-    `prior_sha256` adds the "content-prior" fill event (a net that carries the
-    prior had the fill).
+    保存流程绝不会因生成标记而失败：若 WP1 的 stamps 抛出异常（例如进程尚未选定 v0.111.0），
+    则仅记录该错误信息。只要提供了 `prior_sha256`，就会自动加入 "content-prior" fill event
+    （携带 prior 的网络必然经历过该填充）。
     """
     vocab_sha256 = vocab_sha256 or current_vocab_sha256()
     if prior_sha256 is not None:
@@ -2095,7 +2042,7 @@ def default_stamps(
         from ppo.e2e import stamps as wp1
 
         out.update(wp1.stamps(vocab_sha256=vocab_sha256, schema_sha256=C.schema_sha256()))
-    except Exception as e:  # stamps must never fail a save
+    except Exception as e:  # 生成标记绝不能导致保存失败
         out["stamp_error"] = repr(e)
     out.update(
         C.stamps(
@@ -2107,13 +2054,13 @@ def default_stamps(
             source_digest=out.get("py_src"),
         )
     )
-    out["torch"] = str(torch.__version__)  # a TorchVersion fails a weights-only load
+    out["torch"] = str(torch.__version__)  # TorchVersion 对象会导致 weights_only 加载失败
     return out
 
 
 def _plain(x: Any) -> Any:
-    """`x` as plain JSON-like data (dict, list, str, int, float, bool, None),
-    which `torch.load(weights_only=True)` reads back; anything else -> `str`."""
+    """将 `x` 转为类 JSON 的纯基础数据（dict、list、str、int、float、bool、None），
+    以便 `torch.load(weights_only=True)` 读回；其余类型转为 `str`。"""
     if x is None or type(x) in (bool, int, float, str):
         return x
     if isinstance(x, Mapping):
@@ -2136,13 +2083,11 @@ def net_state(
     schema_sha256: str | None = None,
     stamps: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The net as plain data: `{"format", "cfg", "state_dict"}` (CPU tensors).
+    """将网络序列化为纯数据字典：`{"format", "cfg", "state_dict"}`（CPU 张量）。
 
-    `cfg` carries the `NetConfig`, the schema, vocab and prior sha256 (the
-    schema and vocab default to this checkout's) and the stamps
-    (`default_stamps` unless given), as plain data so that a weights-only
-    `torch.load` reads the file. The learner can embed this dict in its own
-    `state.pt`.
+    `cfg` 携带 `NetConfig`、schema/vocab/prior sha256（schema 与 vocab 默认取当前
+    检出版本）以及 stamps（未提供时调用 `default_stamps`），均以纯基础类型存储，确保
+    weights-only 的 `torch.load` 可正常读取。learner 也可将此字典直接嵌入自身的 `state.pt`。
     """
     if vocab_sha256 is None:
         vocab_sha256 = current_vocab_sha256()
@@ -2173,14 +2118,14 @@ def net_from_state(
     want_stamps: Mapping[str, Any] | None = None,
     restart: bool = False,
 ) -> E2ENet:
-    """Rebuild a net from `net_state`'s dict; refuses a different schema or
-    vocab (defaults: this checkout's `contracts.schema_sha256()` and
-    `current_vocab_sha256()`; pass `vocab_sha256=""` to skip the vocab check).
+    """从 `net_state` 生成的字典重建网络；拒绝不同的 schema 或 vocab（默认取当前检出版本的
+    `contracts.schema_sha256()` 与 `current_vocab_sha256()`；传入 `vocab_sha256=""` 可跳过
+    vocab 校验）。
 
-    With `want_stamps` (this process's `contracts.stamps`), also
-    `contracts.check_stamps(saved, want_stamps, restart=restart)`: the fill
-    state, the prior and the teacher stamp (`SchemaError` on a mismatch).
-    The `prior` buffer must match the saved `prior_sha256` (`check_prior`)."""
+    提供 `want_stamps`（当前进程的 `contracts.stamps`）时，还会调用
+    `contracts.check_stamps(saved, want_stamps, restart=restart)` 校验 fill 状态、prior
+    和 teacher 标记（不匹配时抛出 `SchemaError`）。`prior` buffer 必须与保存的
+    `prior_sha256` 一致（`check_prior`）。"""
     if ck.get("format") != FORMAT:
         raise ValueError(f"not an {FORMAT} checkpoint (format {ck.get('format')!r})")
     cfg = ck["cfg"]
@@ -2206,7 +2151,7 @@ def net_from_state(
 
 
 def save_checkpoint(path: str | pathlib.Path, net: E2ENet, **kw: Any) -> str:
-    """Atomic save of `net_state(net, **kw)`; returns the file's sha256."""
+    """原子保存 `net_state(net, **kw)`；返回保存文件的 sha256。"""
     path = pathlib.Path(path)
     tmp = path.with_name(path.name + ".tmp")
     torch.save(net_state(net, **kw), tmp)
@@ -2223,8 +2168,8 @@ def load_checkpoint(
     want_stamps: Mapping[str, Any] | None = None,
     restart: bool = False,
 ) -> tuple[E2ENet, dict[str, Any]]:
-    """`(net, cfg)` from `save_checkpoint`'s file; refuses a different schema
-    or vocab, and with `want_stamps` checks the stamps (`net_from_state`)."""
+    """从 `save_checkpoint` 保存的文件加载 `(net, cfg)`；拒绝不同的 schema 或 vocab，
+    并在传入 `want_stamps` 时校验 stamps（见 `net_from_state`）。"""
     ck = torch.load(path, map_location="cpu", weights_only=True)
     net = net_from_state(
         ck,
@@ -2245,21 +2190,19 @@ def file_sha256(path: str | pathlib.Path) -> str:
     return h.hexdigest()
 
 
-# ── the greedy student (evaluation) ───────────────────────────────────────
+# ── 贪心 student 策略（评估用） ───────────────────────────────────────────
 
 
 def decision_row(
     d: Any, enc: Mapping[str, Any], priv: Mapping[str, Any] | None = None
 ) -> dict[str, np.ndarray]:
-    """A one-row row batch for decision `d` (`contracts.EnvDecision`) from
-    the tokenizer's `encode(d)` output and, on the value path, its
-    `encode_priv(d)` output.
+    """根据 tokenizer 的 `encode(d)` 输出（以及 value 路径上的 `encode_priv(d)` 输出），
+    为决策 `d`（`contracts.EnvDecision`）构造单行行批次。
 
-    Token, member, class and pooled arrays come from `enc` (`priv`), counts
-    from their lengths. `mem_class` and `cls_kind` default to the decision's
-    (`d.member_class`, `d.class_kinds()`) when the encoding leaves them out.
-    The acting-time fields take their defaults: actor 0 (student), action 0,
-    reward, `logp_behav`, `v_behav` 0, `t_src` 0, `tprob` NaN.
+    token、member、class 与池化数组取自 `enc`（与 `priv`），计数取各自长度。
+    当编码结果省略 `mem_class` 或 `cls_kind` 时，默认取自决策对象本身
+    （`d.member_class`、`d.class_kinds()`）。执行期字段使用默认值：actor 0（student）、
+    action 0、reward/`logp_behav`/`v_behav` 为 0、`t_src` 为 0、`tprob` 为 NaN。
     """
     rep = np.asarray(d.rep, np.int64)
     n_cls = len(rep)
@@ -2298,19 +2241,16 @@ def decision_row(
 
 
 class TokenizerRows:
-    """`StudentPolicy.encode_row` on WP3b's tokenizer (`ppo.e2e.tokens`):
-    an `env.E2EDecision` -> its one-row row batch, policy arrays only
-    (`priv=False`).
+    """基于 WP3b tokenizer（`ppo.e2e.tokens`）实现的 `StudentPolicy.encode_row`：
+    将 `env.E2EDecision` 转为单行行批次，仅包含 policy 数组（`priv=False`）。
 
-    `tokens.encode` reads the decision's own combat view (the env's intent
-    log in `d.snap`, the grant picks in `d.sel`), so it needs no env hooks:
-    evaluation's `Player` builds the env without a tokenizer. Its rows equal
-    the `contracts.Tokenizer` rows the actor stores (`test_net.py` checks it
-    on a real run). `begin_run` drops the tokenizer's run-static cache,
-    which otherwise keeps up to 512 finished runs alive. `rare` is the
-    combat teacher's RareMap for the S_ctx content slots; the student never
-    reads those slots, so None (the default) gives the student the same
-    input.
+    `tokens.encode` 直接读取决策自带的战斗视图（`d.snap` 中的环境 intent 日志、
+    `d.sel` 中的 grant 选择），因此不需要环境钩子：评估器的 `Player` 构建环境时
+    无需传入 tokenizer。其生成的行与 actor 保存的 `contracts.Tokenizer` 行完全等价
+    （`test_net.py` 会在真实对局上验证这一点）。`begin_run` 会清理 tokenizer 的
+    局内静态缓存（否则最多会保留 512 局已结束对局的缓存）。`rare` 是战斗 teacher 用于
+    S_ctx 内容槽位的 RareMap；student 从不读取这些槽位，因此设为 None（默认）对
+    student 而言输入完全相同。
     """
 
     def __init__(self, rare: Any = None) -> None:
@@ -2328,19 +2268,16 @@ class TokenizerRows:
 
 
 class StudentPolicy:
-    """Greedy play with an `E2ENet`: the argmax merged class of each decision.
+    """基于 `E2ENet` 的贪心策略：在每个决策处选择 argmax 合并选项类别。
 
-    Implements `ppo.e2e.evaluate.StudentPolicy` (`act_decisions`, optional
-    `begin_run` and `meta`); `make_student` is the `--policy` factory. `act`
-    scores a row batch; `act_decisions` turns env decisions into rows first,
-    with `encode_row` (decision -> one-row row batch, for example
-    `TokenizerRows`) or else with `tokenizer` (a `contracts.Tokenizer`,
-    through `decision_row`). Both return merged-class indices: the env takes
-    class `c` with `E2EEnv.step(c)`. A `contracts.Tokenizer`'s `reset_fight`
-    and `observe` calls must stay current, which the env does when the
-    tokenizer is passed in its `EnvConfig`. Evaluation runs fp32 by default
-    (plan section 11 reads greedy argmax, and fp32 removes bf16 ties from
-    the read).
+    实现 `ppo.e2e.evaluate.StudentPolicy` 接口（`act_decisions`，以及可选的
+    `begin_run` 和 `meta`）；`make_student` 是 `--policy` 的工厂函数。`act` 对
+    行批次打分；`act_decisions` 会先通过 `encode_row`（决策 -> 单行行批次，如
+    `TokenizerRows`）或 `tokenizer`（`contracts.Tokenizer`，经 `decision_row`）
+    将环境决策转为行批次。两者均返回合并选项类别索引：环境通过 `E2EEnv.step(c)`
+    接收类别 `c`。若使用 `contracts.Tokenizer`，须保持其 `reset_fight` 与 `observe`
+    调用处于最新状态——将 tokenizer 传入环境的 `EnvConfig` 时环境会自动维护。评估默认
+    使用 fp32（plan section 11 读取贪心 argmax，使用 fp32 可消除 bf16 导致的并列抖动）。
     """
 
     def __init__(
@@ -2370,10 +2307,10 @@ class StudentPolicy:
         want_stamps: Mapping[str, Any] | None = None,
         **kw: Any,
     ) -> StudentPolicy:
-        """Load `save_checkpoint`'s file; refuses a different schema or
-        vocabulary sha256, a game version or wheel fill this process cannot serve
-        (`check_serving`), and with `want_stamps` (the serving process's
-        `contracts.stamps`) a fill state, prior or teacher stamp that differs."""
+        """加载 `save_checkpoint` 保存的文件；拒绝不同的 schema 或词表 sha256、
+        当前进程无法服务的游戏版本或 wheel 填充状态（`check_serving`），以及在提供
+        `want_stamps`（服务进程的 `contracts.stamps`）时拒绝不匹配的 fill 状态、prior
+        或 teacher 标记。"""
         net, cfg = load_checkpoint(
             path, vocab_sha256=vocab_sha256, device=device, want_stamps=want_stamps
         )
@@ -2382,24 +2319,23 @@ class StudentPolicy:
         return cls(net, device=device, meta=meta, **kw)
 
     def begin_run(self, seed: int) -> None:
-        """Called before each run (`ppo.e2e.evaluate`): resets `encode_row`'s
-        per-run state when it has any."""
+        """每局开始前调用（`ppo.e2e.evaluate`）：若 `encode_row` 存在局内状态则重置之。"""
         begin = getattr(self.encode_row, "begin_run", None)
         if begin is not None:
             begin(seed)
 
     @torch.no_grad()
     def act(self, rb: Mapping[str, np.ndarray]) -> list[int]:
-        """The greedy merged class of each row of a row batch."""
+        """返回行批次中每一行的贪心合并选项类别索引。"""
         if len(rb["n_tok"]) == 0:
             return []
         b = to_batch(rb, self.device)
         return [int(i) for i in self.net.act_greedy(b, bf16=self.bf16).cpu()]
 
     def row(self, d: Any) -> Mapping[str, np.ndarray]:
-        """Decision `d` as a one-row row batch: `encode_row(d)`, or else
-        `decision_row(e, tokenizer.encode(e))` with `e` a
-        `contracts.EnvDecision` (an `env.E2EDecision`'s `decision`)."""
+        """将决策 `d` 转为单行行批次：优先调用 `encode_row(d)`，否则调用
+        `decision_row(e, tokenizer.encode(e))`，其中 `e` 为 `contracts.EnvDecision`
+        （即 `env.E2EDecision` 的 `decision` 属性）。"""
         if self.encode_row is not None:
             return self.encode_row(d)
         if self.tokenizer is None:
@@ -2408,14 +2344,14 @@ class StudentPolicy:
         return decision_row(e, self.tokenizer.encode(e))
 
     def act_decisions(self, decisions: Sequence[Any]) -> list[int]:
-        """`act` on `row(d)` of each decision."""
+        """先对每个决策调用 `row(d)`，再执行 `act`。"""
         return self.act(concat_rows([self.row(d) for d in decisions]))
 
 
 def make_student(
     ckpt: str | pathlib.Path, device: str | torch.device = "cpu", **kw: Any
 ) -> StudentPolicy:
-    """`ppo.e2e.evaluate`'s `--policy ppo.e2e.net:make_student`: the greedy
-    student of checkpoint `ckpt` on WP3b's tokenizer rows (`TokenizerRows`).
-    Refuses a checkpoint of another schema or vocabulary."""
+    """`ppo.e2e.evaluate` 的 `--policy ppo.e2e.net:make_student` 工厂：基于 checkpoint
+    `ckpt` 与 WP3b 的 tokenizer 行（`TokenizerRows`）构造贪心 student。拒绝不同 schema
+    或词表的 checkpoint。"""
     return StudentPolicy.from_checkpoint(ckpt, device=device, encode_row=TokenizerRows(), **kw)

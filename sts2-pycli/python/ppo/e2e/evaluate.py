@@ -1,59 +1,52 @@
-"""Play a policy on an e2e evaluation panel in the runner's layout: `ppo.e2e.evaluate`.
+"""按运行器布局在 e2e 评估面板上执行策略：`ppo.e2e.evaluate`。
 
     PYTHONPATH=python <W2 python> -m ppo.e2e.evaluate run ARM PANEL N SEED_START \\
         --policy MODULE:FUNC --ckpt CKPT --procs 16 --pin "$E2E_PIN" [--sealed]
     PYTHONPATH=python <python> -m ppo.e2e.evaluate report ARM PANEL
 
-``run`` is the Final arm's runner (PREREG-0 P4: "TEST runs only through
-``scripts/e2e_arm.sh`` or ``ppo.e2e.evaluate --sealed``"). It writes exactly
-what ``e2e_arm.sh`` writes, so ``ppo.e2e.score_test`` reads both the same way::
+``run`` 是 Final arm 的运行器（PREREG-0 P4：“TEST 只能通过 ``scripts/e2e_arm.sh`` 或
+``ppo.e2e.evaluate --sealed`` 运行”）。其落盘格式与 ``e2e_arm.sh`` 完全一致，因此
+``ppo.e2e.score_test`` 可以以相同方式读取两者::
 
-    <evals>/<PANEL>/<ARM>/shards/s<lo>_<hi>.jsonl   250-seed shards, rows in seed order
-    <evals>/<PANEL>/<ARM>/retry/s<seed>.jsonl       the one re-run of an errored seed
-    <evals>/<PANEL>/<ARM>/meta/config.txt           what produced the rows (refusal key)
+    <evals>/<PANEL>/<ARM>/shards/s<lo>_<hi>.jsonl   每 250 个 seed 一个分片，按 seed 顺序排列
+    <evals>/<PANEL>/<ARM>/retry/s<seed>.jsonl       出错 seed 的单次重跑记录
+    <evals>/<PANEL>/<ARM>/meta/config.txt           产出这些数据行的配置（防篡改拒绝键）
     <evals>/<PANEL>/<ARM>/meta/wheel_guard.txt, calls.log, logs/, work/
-    <evals>/<PANEL>/<ARM>.sha256                    sha256sum of every shard and retry file
+    <evals>/<PANEL>/<ARM>.sha256                    所有分片与重跑文件的 sha256sum 清单
 
-What it guarantees, matching ``e2e_arm.sh`` (plan section 2, P2, P4):
+与 ``e2e_arm.sh`` 一致的核心保证（plan section 2, P2, P4）：
 
-- It re-executes itself under a clean environment: HOME, PATH, LANG, the
-  worker thread caps (``ops_contract.WORKER_THREAD_ENV``: ``OMP_NUM_THREADS``,
-  ``OPENBLAS_NUM_THREADS`` and ``MKL_NUM_THREADS`` at 1),
-  ``PYTHONPATH=<pin>:<this checkout's python/>``, ``STS2_WHEEL_PIN``,
-  ``STS2_GAME_VERSION`` (the lane build) and the arm's own ``--set-env`` pairs, so no
-  ``STS2_RUNAI_/ROLLOUT_/MCTS_`` knob leaks in. Its workers start under the
-  caps whoever runs the pool, and set torch to one thread.
-- It refuses an ``sts2_rs`` import that does not come from the pin, a wheel
-  that fails ``ppo.wheel_guard``, a dirty worktree, and an arm directory whose
-  ``meta/config.txt`` differs from this call's. The ``--allow-*`` escapes exist
-  for DEV and SMOKE only.
-- Rows are repeatable: no wall clock in a row, shards written in seed order
-  once complete (``work/`` holds the in-flight rows), so a repeat on the same
-  binary gives byte-identical shards and manifest.
-- Every row, an error row too, carries the writing process's stamps
-  (``stamps.STAMP_KEYS``: game version, Python and client source digests,
-  wheel, vocab and schema sha256; plan section 3.1, F8), from
-  :func:`eval_stamps`. So does every ``ppo.e2e.devboss`` pair row, the other
-  student eval rows the TEST read takes.
-- An errored seed re-runs once (P2). A run that hangs past ``--hang-timeout``
-  is killed and booked as an error, so it gets that re-run too. The policy
-  failing to load stops the whole call instead: a broken checkpoint must not
-  turn into rows of "missing data".
-- ``--sealed`` (required on TEST and SMOKE_SEALED, refused elsewhere) prints
-  only row counts, error counts and the manifest's sha256, sends the workers'
-  stdout to /dev/null and keeps the panel directory at mode 700.
+- 在干净环境中重新执行自身：仅保留 HOME、PATH、LANG、Worker 线程上限
+  （``ops_contract.WORKER_THREAD_ENV``：``OMP_NUM_THREADS``、``OPENBLAS_NUM_THREADS``
+  与 ``MKL_NUM_THREADS`` 均设为 1）、``PYTHONPATH=<pin>:<当前检出目录的 python/>``、
+  ``STS2_WHEEL_PIN``、``STS2_GAME_VERSION``（lane 构建版本）以及该 arm 自身的 ``--set-env``
+  键值对，确保不会泄漏任何 ``STS2_RUNAI_/ROLLOUT_/MCTS_`` 调节旋钮。无论谁启动进程池，
+  其 Worker 都会在这些线程上限下启动，并将 torch 设为单线程。
+- 拒绝并非从 pin 目录导入的 ``sts2_rs``、未通过 ``ppo.wheel_guard`` 的 wheel、存在未提交
+  修改的脏工作区，以及 ``meta/config.txt`` 与本次调用不一致的 arm 目录。``--allow-*`` 豁免
+  开关仅限 DEV 与 SMOKE 使用。
+- 数据行可复现：行内不含挂钟时间（wall clock），分片待全部完成后按 seed 顺序原子写入
+  （``work/`` 存放运行中的中间行），因此使用同一二进制文件重复运行会得到字节完全一致的分片
+  与校验清单。
+- 每一行（包括错误行）都携带写入进程的戳记（``stamps.STAMP_KEYS``：游戏版本、Python 与
+  客户端源码摘要、wheel、词表与 Schema 的 sha256；plan section 3.1, F8），由
+  :func:`eval_stamps` 生成。TEST 读取的另一类学生评估行 ``ppo.e2e.devboss`` 配对行同样如此。
+- 出错的 seed 会重跑一次（P2）。挂起超过 ``--hang-timeout`` 的对局会被终止并记为错误，
+  从而同样获得一次重跑机会。但若策略加载失败则会立即中止整个调用：损坏的 checkpoint 绝不应
+  被记作一堆“缺失数据”行。
+- ``--sealed``（在 TEST 和 SMOKE_SEALED 上必选，其他面板禁用）仅输出行数、错误数和清单的
+  sha256，将 Worker 的 stdout 重定向到 /dev/null，并将面板目录权限保持为 700。
 
-The two plug-in points (see EVAL.md next to PREREG.md):
+两个插件扩展点（参见 PREREG.md 旁的 EVAL.md）：
 
-- ``--policy MODULE:FUNC``: ``FUNC(ckpt, device=...)`` returns a
-  :class:`StudentPolicy`, whose ``act_decisions(decisions)`` gives one merged
-  class index per decision (``ppo.e2e.net.StudentPolicy`` on origin/wp/4b-net
-  has this shape). Built in: ``first`` and ``random``, STAND-INS for tests.
-- ``--env MODULE:FUNC``: ``FUNC(seed)`` returns an env with ``reset()``,
-  ``step(class_index)`` and ``rm``, yielding decisions (objects with
-  ``members``) until a terminal (an object with ``outcome`` and ``won``).
-  The default is WP2's ``ppo.e2e.env:E2EEnv``; ``raw`` is :class:`RawEnv`, a
-  STAND-IN that merges nothing.
+- ``--policy MODULE:FUNC``：``FUNC(ckpt, device=...)`` 返回一个 :class:`StudentPolicy`，
+  其 ``act_decisions(decisions)`` 为每个决策返回一个合并类索引（origin/wp/4b-net 上的
+  ``ppo.e2e.net.StudentPolicy`` 即符合该接口）。内置选项：``first`` 和 ``random``，
+  仅作测试替身（STAND-IN）。
+- ``--env MODULE:FUNC``：``FUNC(seed)`` 返回一个带有 ``reset()``、``step(class_index)``
+  和 ``rm`` 的环境，持续产出决策对象（含 ``members`` 属性）直至终局对象（含 ``outcome``
+  和 ``won`` 属性）。默认为 WP2 的 ``ppo.e2e.env:E2EEnv``；``raw`` 为 :class:`RawEnv`，
+  不做任何动作合并的测试替身（STAND-IN）。
 """
 
 from __future__ import annotations
@@ -86,47 +79,47 @@ from ppo.e2e import build as _build
 from ppo.e2e import ops_contract as OC
 from ppo.e2e import panels as P
 
-GAME_VERSION = _build.GAME_VERSION  # the lane build (GH #1535)
-# The process's campaign character (`ppo.e2e.factory.CHARACTER_ENV`; Ironclad
-# when unset). `factory` reads the same variable and checks its spelling.
+GAME_VERSION = _build.GAME_VERSION  # lane 构建版本（GH #1535）
+# 当前进程的战役角色（`ppo.e2e.factory.CHARACTER_ENV`；未设置时默认为 Ironclad）。
+# `factory` 读取同一环境变量并校验其拼写。
 CHARACTER = os.environ.get("STS2_E2E_CHARACTER", "").strip().capitalize() or "Ironclad"
 ASCENSION = int(os.environ.get("STS2_E2E_ASCENSION", "10"))
-# Caps (plan section 3.2, PREREG-0 "Reward"): a capped run is a loss.
+# 上限配置（plan section 3.2，PREREG-0 "Reward"）：触及上限的对局按失败计。
 MAX_FIGHT_TURNS = 100
 MAX_FIGHT_DECISIONS = 1000
 MAX_RUN_DECISIONS = 6000
-# All steps, forced ones included: a backstop for a forced-step loop.
+# 所有步骤（含强制步骤）上限：用于防止强制步骤死循环的兜底保护。
 MAX_RUN_STEPS = 200_000
 
 DEFAULT_ENV = "ppo.e2e.env:E2EEnv"
 DEFAULT_HANG_TIMEOUT_S = 1800.0
 CLEAN_MARKER = "E2E_EVAL_CLEAN"
-#: The engine's behaviour knobs (47 + 4 + 1 in sts2-rs); the clean env drops them all.
+#: 引擎的行为调节旋钮前缀（sts2-rs 中共 47 + 4 + 1 个）；干净环境会将其全部清除。
 KNOB_PREFIXES = ("STS2_RUNAI_", "STS2_ROLLOUT_", "STS2_MCTS_")
 _PY_DIR = Path(__file__).resolve().parents[2]  # sts2-pycli/python
-_REPO = Path(__file__).resolve().parents[4]  # the monorepo checkout
+_REPO = Path(__file__).resolve().parents[4]  # monorepo 检出根目录
 
 
 class EvalError(RuntimeError):
-    """A refusal: the call stops before (or instead of) writing rows."""
+    """拒绝执行错误：在写入数据行之前（或代替写入）中止本次调用。"""
 
 
-# ── the plug-in contract ─────────────────────────────────────────────────
+# ── 插件契约 ──────────────────────────────────────────────────────────────
 
 
 class StudentPolicy(Protocol):
-    """What ``--policy`` returns. ``meta`` (optional) is provenance for config.txt.
+    """``--policy`` 的返回对象契约。``meta``（可选）用于写入 config.txt 的溯源信息。
 
-    ``act_decisions`` gets the env's decisions and returns one merged-class
-    index per decision, in ``range(len(decision.members))``. An optional
-    ``begin_run(seed)`` is called before each run.
+    ``act_decisions`` 接收环境的决策列表，为每个决策返回一个位于
+    ``range(len(decision.members))`` 内的合并类索引。若定义了可选方法 ``begin_run(seed)``，
+    会在每局开始前调用。
     """
 
     def act_decisions(self, decisions: Sequence[Any]) -> list[int]: ...
 
 
 class FirstOption:
-    """STAND-IN policy: always class 0."""
+    """替身策略（STAND-IN）：始终选择类 0。"""
 
     meta: ClassVar[dict[str, str]] = {"policy": "first"}
 
@@ -135,7 +128,7 @@ class FirstOption:
 
 
 class RandomOption:
-    """STAND-IN policy: a uniform class, from a stream seeded by the run seed."""
+    """替身策略（STAND-IN）：按对局 seed 初始化的随机流均匀随机选择合并类。"""
 
     meta: ClassVar[dict[str, str]] = {"policy": "random"}
 
@@ -150,7 +143,7 @@ class RandomOption:
 
 
 def load_spec(spec: str) -> Any:
-    """``module:attr[.attr]`` -> the object."""
+    """将 ``module:attr[.attr]`` 解析为对应对象。"""
     mod, sep, attr = spec.partition(":")
     if not (mod and sep and attr):
         raise EvalError(f"{spec!r} is not MODULE:ATTR")
@@ -174,16 +167,15 @@ def make_env_factory(spec: str) -> Callable[[int], Any]:
     return load_spec(spec)
 
 
-# ── the campaign run (plan section 3.1) ───────────────────────────────────
+# ── 战役对局构建（plan section 3.1） ──────────────────────────────────────
 
 
 def require_campaign_build() -> None:
-    """Refuse unless this process selects the lane build (``sts2_client.GAME_VERSION``).
+    """除非当前进程选择了 lane 构建版本（``sts2_client.GAME_VERSION``），否则拒绝继续。
 
-    Rust ignores the selection, but the Python side reads it (WP1's version-keyed
-    combat-context tables, ``PpoRunEnv``'s default build), so a process on another
-    selection would encode the lane build's runs with another build's tables. WP1's factory
-    refuses the same way (``factory.require_selection``).
+    Rust 端会忽略该选择，但 Python 端会读取它（WP1 按版本索引的战斗上下文查找表、
+    ``PpoRunEnv`` 的默认构建版本），因此若进程选了其他版本，就会用错误的表编码 lane 对局。
+    WP1 的 factory 采用同样方式拒绝（``factory.require_selection``）。
     """
     import sts2_client
 
@@ -195,8 +187,7 @@ def require_campaign_build() -> None:
 
 
 def select_campaign_build() -> None:
-    """Select the lane build here and in every worker spawned from now on; refuse another
-    explicit selection."""
+    """在当前进程及此后派生的所有 Worker 中选择 lane 构建版本；若已显式指定其他版本则拒绝。"""
     import sts2_client
 
     raw = os.environ.get(sts2_client.GAME_VERSION_ENV, "").strip()
@@ -206,11 +197,11 @@ def select_campaign_build() -> None:
 
 
 def construct_run(seed: int) -> Any:
-    """The campaign run for `seed`: `CHARACTER` A10, the lane build, agent mode, Neow, act 1 rolled,
-    potion swap on (the student's setting, D4).
+    """为 `seed` 构建战役对局：`CHARACTER` A10、lane 构建版本、agent 模式、Neow 开局、
+    随机抽取 Act 1、开启交互式药水替换（学生设置，D4）。
 
-    Uses WP1's ``ppo.e2e.factory.new_run`` when that module is present (the merged
-    campaign branch), else the same call here, with the same read-back checks.
+    当 WP1 的 ``ppo.e2e.factory.new_run`` 可用时（合并后的战役分支）直接调用它；否则在此执行
+    相同构造与回读校验。
     """
     try:
         from ppo.e2e import factory  # type: ignore[attr-defined]
@@ -247,9 +238,9 @@ def check_campaign_run(rm: Any) -> None:
         )
 
 
-# ── the stand-in env ──────────────────────────────────────────────────────
+# ── 替身环境（STAND-IN） ──────────────────────────────────────────────────
 
-# The run-level forms of combat actions (`RunManager.available_actions()` in a fight).
+# 战斗动作的 run 级表现形式（战斗中 `RunManager.available_actions()` 返回的动作名）。
 COMBAT_RUN_KINDS = frozenset(
     {"play_card", "end_turn", "drink_potion", "combat_resolve_choice"}
     | {"combat_resolve_choice_take_first", "combat_resolve_choice_selection"}
@@ -262,7 +253,7 @@ def is_combat(actions: Sequence[dict[str, Any]]) -> bool:
 
 @dataclass(eq=False)
 class RawDecision:
-    """A decision of :class:`RawEnv`: every legal action is its own class."""
+    """用于 :class:`RawEnv` 的决策对象：每个合法动作单独构成一个类。"""
 
     kind: str  # "combat" | "ooc"
     phase: str
@@ -289,12 +280,11 @@ class RawTerminal:
 
 
 class RawEnv:
-    """STAND-IN for WP2's ``E2EEnv``: one campaign run, every multi-option step a decision.
+    """WP2 ``E2EEnv`` 的替身（STAND-IN）：单局战役，每个多选项步骤均作为一个决策。
 
-    No merging (each run action is its own class), no tokens: enough to test the
-    runner and to play the stand-in policies. It binds an event before reading
-    its options (#302), masks a full-belt potion buy (``ppo.env.mask_rejectable``),
-    applies single-option steps itself, and ends a run at the plan's caps.
+    不做动作合并（每个 run 动作各自为一类），也不生成 Token：足以测试运行器并运行替身策略。
+    它会在读取事件选项前绑定事件（#302）、屏蔽满药水栏时的买药动作（``ppo.env.mask_rejectable``）、
+    自动执行单选项步骤，并在触及计划上限时结束对局。
     """
 
     def __init__(self, seed: int, *, rm: Any = None) -> None:
@@ -338,7 +328,7 @@ class RawEnv:
             phase = rm.phase()
             if phase == "event":
                 rm.materialize_event()
-                phase = rm.phase()  # the Fake Merchant opens as a shop (GH #1607)
+                phase = rm.phase()  # Fake Merchant 事件会作为商店打开（GH #1607）
             actions = rm.available_actions()
             if not actions:
                 return self._end("no_actions")
@@ -353,7 +343,7 @@ class RawEnv:
                 continue
             if combat:
                 rnd = int(rm.combat_state().get_state().get("round") or 0)
-                if rnd < self._round:  # a new fight in the same room
+                if rnd < self._round:  # 同一房间内的新战斗
                     self._fight_rows = 0
                 self._round = rnd
                 if rnd > MAX_FIGHT_TURNS:
@@ -376,7 +366,7 @@ class RawEnv:
             return self._pending
 
 
-# ── one run -> one row ────────────────────────────────────────────────────
+# ── 单局对局 -> 单条数据行 ─────────────────────────────────────────────────
 
 
 def is_decision(out: Any) -> bool:
@@ -384,7 +374,7 @@ def is_decision(out: Any) -> bool:
 
 
 def boss_slot(rm: Any, coord: Sequence[int]) -> tuple[str | None, str | None]:
-    """("boss" | "second_boss", encounter id) of the boss node at `coord`, if it is one."""
+    """若 `coord` 是 Boss 节点，则返回其 ("boss" | "second_boss", encounter id)。"""
     m = rm.full_map() or {}
     for slot in ("boss", "second_boss"):
         b = m.get(slot)
@@ -394,10 +384,10 @@ def boss_slot(rm: Any, coord: Sequence[int]) -> tuple[str | None, str | None]:
 
 
 class BossTracker:
-    """Boss fights seen from the stored decisions: entry HP, potions, and whether won.
+    """根据已存储决策追踪遇到的 Boss 战：入场 HP、药水数以及是否获胜。
 
-    A boss counts as entered at the first decision in its room in combat, and as
-    won once the run reaches another room (or wins the run while still in it).
+    在 Boss 房间内处于战斗中的第一个决策视为进入该 Boss 战；当对局抵达其他房间（或在仍处于该房间时
+    赢得整局对局）时记为获胜。
     """
 
     def __init__(self) -> None:
@@ -452,21 +442,20 @@ def _process_stamps() -> dict[str, Any]:
 
 
 def eval_stamps() -> dict[str, Any]:
-    """This process's stamps for the rows it writes: ``stamps.stamps`` with the vocab and
-    schema sha256 the pre-flight compares (``vocab.load().sha256``,
-    ``contracts.schema_sha256()``). Computed once per process (the digests hash files);
-    each call returns a fresh copy.
+    """返回当前进程为其写入的数据行生成的戳记：包含预检比对所需的词表与 Schema sha256
+    （``vocab.load().sha256``、``contracts.schema_sha256()``）的 ``stamps.stamps``。
+    每个进程仅计算一次（摘要需对文件做哈希）；每次调用返回一个全新的深拷贝。
 
     Raises:
-        sts2_client.GameVersionMismatch: The process selects another build than the lane build.
+        sts2_client.GameVersionMismatch: 当前进程选择的游戏构建版本与 lane 构建版本不一致。
     """
     return copy.deepcopy(_process_stamps())
 
 
 def error_row(seed: int, policy: str, error: str) -> dict[str, Any]:
-    """What ``ppo.workers.play_batch`` books for a failed run, plus the stamps of the
-    process that books it (:func:`eval_stamps`) and its ``character`` (GH #1197: an
-    all-character lane evaluates each character in its own process)."""
+    """构造与 ``ppo.workers.play_batch`` 一致的失败对局错误行，附加记录进程的戳记
+    （:func:`eval_stamps`）以及 ``character``（GH #1197：全角色 lane 在各自进程中分别评估
+    每个角色）。"""
     return {
         "seed": seed,
         "policy": policy,
@@ -480,7 +469,7 @@ def error_row(seed: int, policy: str, error: str) -> dict[str, Any]:
 
 @dataclass
 class _Game:
-    """One open run of a `Player`."""
+    """`Player` 中正在进行的单局对局。"""
 
     seed: int
     env: Any
@@ -493,11 +482,11 @@ class _Game:
 
 
 class Player:
-    """Plays seeds with one env factory and one policy (one per worker process).
+    """使用单个环境工厂和单个策略执行多个 seed（每个 Worker 进程一个实例）。
 
-    With `log_dir`, every run's action log (plan §3.2) goes to
-    `<log_dir>/actions-<pid>.e2el` (`actionlog.LogSink`, an eval run is always kept).
-    A terminal without a log (the `RawEnv` stand-in) is skipped."""
+    指定 `log_dir` 时，每局对局的动作日志（plan §3.2）会写入
+    `<log_dir>/actions-<pid>.e2el`（`actionlog.LogSink`，评估对局始终保留）。
+    不含日志的终局（如 `RawEnv` 替身）会被跳过。"""
 
     def __init__(
         self,
@@ -507,13 +496,13 @@ class Player:
         device: str,
         log_dir: str | None = None,
     ) -> None:
-        require_campaign_build()  # at worker start: a refusal stops the call
-        eval_stamps()  # taken once, here: every row of this worker carries them
+        require_campaign_build()  # 在 Worker 启动时校验：不通过则直接中止整个调用
+        eval_stamps()  # 在此处计算一次：本 Worker 产出的每条数据行都会携带它们
         self.env_spec = env_spec
         self.policy_spec = policy_spec
         self.make_env = make_env_factory(env_spec)
         self.policy = make_policy(policy_spec, ckpt, device)
-        self._games: list[_Game] = []  # the open runs of the batched interface
+        self._games: list[_Game] = []  # 批处理接口下正在进行的对局列表
         self._done: list[tuple[int, dict[str, Any]]] = []
         self.sink = None
         if log_dir:
@@ -522,13 +511,12 @@ class Player:
             self.sink = LogSink(log_dir, worker=os.getpid(), seed=0)
 
     def _log_run(self, out: Any) -> None:
-        """Offer a finished run to the action log; a log that fails is reported on
-        stderr, never booked as the run's error."""
+        """将已结束的对局提交给动作日志；日志写入失败时仅输出到 stderr，绝不记为该局错误。"""
         if self.sink is None or not hasattr(out, "log_idx"):
             return
         try:
             self.sink.offer(out, eval_run=True, extra={"policy": self.policy_spec})
-        except BaseException as e:  # a Rust panic is a BaseException
+        except BaseException as e:  # Rust panic 属于 BaseException
             if isinstance(e, (KeyboardInterrupt, SystemExit)):
                 raise
             print(f"evaluate: action log: {_tail(traceback.format_exc())}", file=sys.stderr)
@@ -536,7 +524,7 @@ class Player:
     def play(self, seed: int) -> dict[str, Any]:
         try:
             return self._play(seed)
-        except BaseException as e:  # a Rust panic is a BaseException
+        except BaseException as e:  # Rust panic 属于 BaseException
             if isinstance(e, (KeyboardInterrupt, SystemExit)):
                 raise
             return error_row(seed, self.policy_spec, _tail(traceback.format_exc()))
@@ -564,23 +552,22 @@ class Player:
         g.out = g.env.step(int(choice))
         g.decisions += 1
 
-    # The batched interface (`--games` above 1): a worker keeps several runs open
-    # and asks the policy for all their next decisions in one call.
+    # 批处理接口（`--games` 大于 1）：每个 Worker 同时保持多局对局打开，
+    # 并在一次调用中向策略请求所有对局的下一步决策。
 
     def start(self, seed: int) -> None:
-        """Open the run of `seed`; a run that fails to open is booked as its error."""
+        """启动 `seed` 对应的对局；若启动失败，则将其记为错误行。"""
         try:
             self._games.append(self._open(seed))
-        except BaseException as e:  # a Rust panic is a BaseException
+        except BaseException as e:  # Rust panic 属于 BaseException
             if isinstance(e, (KeyboardInterrupt, SystemExit)):
                 raise
             self._done.append((seed, self._error(seed)))
 
     def advance(self) -> list[tuple[int, dict[str, Any]]]:
-        """One decision of every open run, from one `act_decisions` call; returns
-        the (seed, row) of the runs that ended. A run that raises is booked as its
-        error; when a batched policy call raises, each run is asked again alone and
-        only the runs whose own call raises are booked (GH #1854)."""
+        """通过单次 `act_decisions` 调用推进所有活跃对局一步，并返回已结束对局的 (seed, row)
+        列表。单局抛出异常时会将其记为错误；若批量策略调用抛出异常，则会逐局单独重试，
+        仅将自身调用仍抛异常的对局记为错误（GH #1854）。"""
         done, self._done = self._done, []
         live: list[_Game] = []
         for g in self._games:
@@ -610,8 +597,8 @@ class Player:
         except BaseException as e:
             if isinstance(e, (KeyboardInterrupt, SystemExit)):
                 raise
-            # GH #1854: one bad decision must not cost the whole batch. Ask again one
-            # run at a time; only the runs whose own call still raises are errors.
+            # GH #1854：单个异常决策不应连累整个批次。逐局单独询问策略，
+            # 仅将自身调用仍抛出异常的对局记为错误。
             choices = []
             ok: list[_Game] = []
             for g in live:
@@ -636,7 +623,7 @@ class Player:
         return done
 
     def _error(self, seed: int) -> dict[str, Any]:
-        """The error row of the exception being handled."""
+        """为当前正在处理的异常构造错误行。"""
         return error_row(seed, self.policy_spec, _tail(traceback.format_exc()))
 
     def _finish(self, g: _Game) -> dict[str, Any]:
@@ -671,20 +658,19 @@ class Player:
                 "floor": int(rm.total_floor()),
                 "room": room.get("room_type"),
             },
-            **eval_stamps(),  # wheel and py_src among them
+            **eval_stamps(),  # 包含 wheel 与 py_src 等戳记
         }
 
 
-# ── the worker pool ───────────────────────────────────────────────────────
+# ── Worker 进程池 ─────────────────────────────────────────────────────────
 
 
 def _worker_main(task_conn: Any, result_conn: Any, cfg: dict[str, Any]) -> None:
-    """A spawn worker: build the handler once, then answer one task per message.
+    """spawn 模式的 Worker 入口：仅构造一次处理器，随后按消息逐个响应任务。
 
-    ``cfg["handler"]`` names a class (``module:Class``) built with
-    ``cfg["handler_args"]``; its ``play(task)`` must return a picklable result and
-    should not raise (a raise kills the worker, and the pool books an error).
-    Torch, when building the handler loaded it, then runs on one thread (B3).
+    ``cfg["handler"]`` 指定一个类（``module:Class``），以 ``cfg["handler_args"]`` 实例化；
+    其 ``play(task)`` 必须返回可 pickle 的结果且不应抛出异常（抛出异常会终止 Worker，
+    进程池随后将其记为错误）。若构造处理器时加载了 torch，则将其限制为单线程（B3）。
     """
     if cfg.get("quiet_stdout"):
         devnull = os.open(os.devnull, os.O_WRONLY)
@@ -697,7 +683,7 @@ def _worker_main(task_conn: Any, result_conn: Any, cfg: dict[str, Any]) -> None:
     except BaseException:
         result_conn.send(("fatal", _tail(traceback.format_exc())))
         return
-    torch = sys.modules.get("torch")  # a handler that plays a net loaded it
+    torch = sys.modules.get("torch")  # 运行神经网络的处理器会加载 torch
     if torch is not None:
         torch.set_num_threads(1)
     result_conn.send(("ready", None))
@@ -716,9 +702,8 @@ def _worker_main(task_conn: Any, result_conn: Any, cfg: dict[str, Any]) -> None:
 
 
 def _serve_batched(task_conn: Any, result_conn: Any, handler: Any, games: int) -> None:
-    """A worker's loop with up to `games` tasks open: take the tasks that are waiting
-    (block only when none is open), then `handler.advance()` once and send the rows
-    of the tasks that ended."""
+    """同时保持最多 `games` 个任务打开的 Worker 循环：接收待处理任务（仅在无活跃任务时阻塞），
+    调用一次 `handler.advance()`，并将已结束任务的结果行回传。"""
     n_open, closed = 0, False
     while True:
         while not closed and n_open < games and (n_open == 0 or task_conn.poll(0)):
@@ -746,17 +731,17 @@ class _Worker:
     tasks: Any
     results: Any
     ready: bool = False
-    open: list[tuple[Any, float]] = field(default_factory=list)  # (task, started)
+    open: list[tuple[Any, float]] = field(default_factory=list)  # (task, 启动时间戳)
 
 
 @dataclass
 class Pool:
-    """``procs`` spawn workers, each fed up to ``games`` tasks at a time (one by
-    default); hung or dead ones replaced.
+    """管理 ``procs`` 个 spawn Worker，每个 Worker 同时分配最多 ``games`` 个任务（默认 1 个）；
+    自动替换挂起或崩溃的 Worker。
 
-    `on_row(task, result)` gets every finished task. A worker that runs one task
-    longer than `hang_timeout_s`, or dies, books ``make_error(task, why)`` for each
-    task it had open. Tasks must not be None.
+    每个已完成的任务都会触发 `on_row(task, result)`。若某 Worker 执行单个任务超过
+    `hang_timeout_s` 或意外退出，则对其所有未完成任务调用 ``make_error(task, why)`` 记为错误。
+    任务值不能为 None。
     """
 
     cfg: dict[str, Any]
@@ -774,7 +759,7 @@ class Pool:
         task_r, task_w = ctx.Pipe(duplex=False)
         res_r, res_w = ctx.Pipe(duplex=False)
         proc = ctx.Process(target=_worker_main, args=(task_r, res_w, self.cfg), daemon=True)
-        with OC.worker_thread_env():  # in the worker's environment from exec
+        with OC.worker_thread_env():  # 从 exec 起生效于 Worker 环境中
             proc.start()
         task_r.close()
         res_w.close()
@@ -808,7 +793,7 @@ class Pool:
         try:
             while todo or any(w.open for w in self.workers):
                 fed = True
-                while fed and todo:  # one task per worker a pass: an even spread
+                while fed and todo:  # 每轮向每个 Worker 分发一个任务，保持负载均衡
                     fed = False
                     for w in list(self.workers):
                         if w.ready and len(w.open) < self.games and todo:
@@ -852,7 +837,7 @@ class Pool:
                     self._kill(w)
 
 
-# ── files ─────────────────────────────────────────────────────────────────
+# ── 文件操作 ──────────────────────────────────────────────────────────────
 
 
 def sha256_file(path: Path) -> str:
@@ -869,7 +854,7 @@ def shard_ranges(start: int, n: int) -> list[tuple[int, int]]:
 
 
 def shard_complete(path: Path, lo: int, hi: int) -> bool:
-    """e2e_arm.sh's `shard_status`: exactly the seeds lo..hi-1, once each. Reads only `seed`."""
+    """对应 e2e_arm.sh 的 `shard_status`：恰好包含 lo..hi-1 每个 seed 各一次。仅读取 `seed` 字段。"""
     try:
         with open(path, encoding="utf-8") as f:
             seeds = [json.loads(line)["seed"] for line in f if line.strip()]
@@ -883,10 +868,10 @@ def _dump(row: dict[str, Any]) -> str:
 
 
 def write_atomic(path: Path, text: str, tmp_dir: Path | None = None) -> None:
-    """Write via a temp file in `tmp_dir` (default: beside `path`) and rename.
+    """先写入 `tmp_dir`（默认与 `path` 同目录）中的临时文件，再原子重命名替换。
 
-    Shards and retries pass the arm's ``work/``, so a crash never leaves a stray
-    file in ``shards/`` or ``retry/`` (the scorer stops on one).
+    分片与重跑文件均传入 arm 的 ``work/`` 目录，从而崩溃时绝不会在 ``shards/`` 或 ``retry/``
+    中残留杂散文件（评分器遇到杂散文件会直接停止）。
     """
     tmp = (tmp_dir or path.parent) / (path.name + ".tmp")
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
@@ -895,7 +880,7 @@ def write_atomic(path: Path, text: str, tmp_dir: Path | None = None) -> None:
 
 
 def write_manifest(arm_dir: Path, out: Path) -> str:
-    """``(cd ARM; find shards ... | sort | xargs sha256sum; find retry ...) > out``."""
+    """等价于 ``(cd ARM; find shards ... | sort | xargs sha256sum; find retry ...) > out``。"""
     lines = [
         f"{sha256_file(p)}  {sub}/{p.name}\n"
         for sub in ("shards", "retry")
@@ -906,13 +891,13 @@ def write_manifest(arm_dir: Path, out: Path) -> str:
 
 
 def so_digest(so_path: str) -> str:
-    """e2e_arm.sh's so_sha256: sha256 of the sorted sha256s of the pin's ``*.so``."""
+    """对应 e2e_arm.sh 的 so_sha256：对 pin 目录下所有 ``*.so`` 的 sha256 排序后再取 sha256。"""
     hashes = sorted(sha256_file(p) for p in Path(so_path).parent.glob("*.so"))
     return hashlib.sha256("".join(h + "\n" for h in hashes).encode()).hexdigest()
 
 
 def git_head(repo: Path = _REPO) -> tuple[str, bool]:
-    """(HEAD sha, dirty) of the checkout; dirty counts tracked files only, as e2e_arm.sh."""
+    """返回检出仓库的 (HEAD sha, dirty)；与 e2e_arm.sh 一致，dirty 仅检查已追踪文件。"""
 
     def git(*args: str) -> str:
         return subprocess.run(
@@ -927,7 +912,7 @@ def git_head(repo: Path = _REPO) -> tuple[str, bool]:
     return sha, dirty
 
 
-# ── the run command ───────────────────────────────────────────────────────
+# ── run 子命令 ────────────────────────────────────────────────────────────
 
 
 def _clean_env(pin: Path | None, set_env: Sequence[str]) -> dict[str, str]:
@@ -952,10 +937,10 @@ def _clean_env(pin: Path | None, set_env: Sequence[str]) -> dict[str, str]:
 def reexec_clean(
     module: str, argv: Sequence[str], pin: Path | None, set_env: Sequence[str]
 ) -> None:
-    """Replace this process with ``python -m <module> <argv>`` under the clean env.
+    """在干净环境中以 ``python -m <module> <argv>`` 替换当前进程。
 
-    Only for a process started as ``python -m <module>``: anything else (a test
-    calling ``main`` in-process) would be replaced by the wrong program.
+    仅适用于通过 ``python -m <module>`` 启动的进程：其他调用方式（如测试在进程内直接调用
+    ``main``）会被替换成错误的程序。
     """
     orig = list(getattr(sys, "orig_argv", []))
     if not any(a == "-m" and b == module for a, b in itertools.pairwise(orig)):
@@ -995,7 +980,7 @@ def _log(arm_dir: Path, msg: str) -> None:
 
 
 def _summary(rows: Iterable[dict[str, Any]]) -> str:
-    """The unsealed one-line quick look (e2e_arm.sh's), errors after retry excluded."""
+    """非密封面板的单行速览摘要（与 e2e_arm.sh 一致），排除重跑后仍出错的对局。"""
     scored = [r for r in rows if r.get("outcome") != "error"]
     n, w = len(scored), sum(1 for r in scored if r.get("won"))
     z = 1.959964
@@ -1039,13 +1024,13 @@ def run_cmd(args: argparse.Namespace, argv: Sequence[str]) -> int:
 
     evals = Path(args.evals).expanduser().resolve()
     if os.environ.get(CLEAN_MARKER) != "1":
-        # The clean env drops E2E_PIN / E2E_EVALS: pass what they resolved to.
+        # 干净环境会移除 E2E_PIN / E2E_EVALS：将它们已解析的路径显式传入参数。
         full = [*argv, "--evals", str(evals)]
         if pin is not None:
             full += ["--pin", str(pin)]
         reexec_clean("ppo.e2e.evaluate", full, pin, args.set_env)
 
-    # From here on: the clean environment.
+    # 此处开始已处于干净环境中。
     from ppo import wheel_guard
 
     info = wheel_guard.wheel_build_info()
@@ -1059,7 +1044,7 @@ def run_cmd(args: argparse.Namespace, argv: Sequence[str]) -> int:
     import sts2_client
 
     try:
-        eval_stamps()  # the rows the pool books here (a hung or dead worker) carry them
+        eval_stamps()  # 进程池在此记账的错误行（挂起或崩溃的 Worker）也会携带这些戳记
     except sts2_client.GameVersionMismatch as e:
         raise EvalError(str(e)) from None
     sha, dirty = git_head()
@@ -1084,7 +1069,7 @@ def run_cmd(args: argparse.Namespace, argv: Sequence[str]) -> int:
         panel_dir.chmod(0o700)
     for sub in ("meta", "shards", "logs", "retry", "work"):
         (arm_dir / sub).mkdir(parents=True, exist_ok=True)
-    lock = open(arm_dir / ".lock", "w", encoding="utf-8")  # held until the process exits
+    lock = open(arm_dir / ".lock", "w", encoding="utf-8")  # 持有文件锁直至进程退出
     if os.name != "nt":
         import fcntl
 
@@ -1112,7 +1097,7 @@ def run_cmd(args: argparse.Namespace, argv: Sequence[str]) -> int:
         stamp = dt.datetime.now().astimezone().strftime("%FT%T%z")
         f.write(f"{stamp} {' '.join(argv)}\n")
 
-    # Shards: run what is not complete, write each once all its seeds are in.
+    # 分片执行：仅运行尚未完成的分片，待该分片所有 seed 收齐后再原子落盘。
     ranges = shard_ranges(args.seed_start, args.n)
     todo = [
         (lo, hi)
@@ -1173,7 +1158,7 @@ def run_cmd(args: argparse.Namespace, argv: Sequence[str]) -> int:
         for f in part_files.values():
             f.close()
 
-    # Errored seeds re-run once (P2), on the same binary.
+    # 出错的 seed 使用同一二进制文件重跑一次（P2）。
     retried = {int(p.name[1:-6]) for p in (arm_dir / "retry").glob("s*.jsonl")}
     errored = []
     for lo, hi in ranges:
@@ -1218,11 +1203,11 @@ def run_cmd(args: argparse.Namespace, argv: Sequence[str]) -> int:
     return 0
 
 
-# ── the report command (unsealed panels only) ─────────────────────────────
+# ── report 子命令（仅限非密封面板） ───────────────────────────────────────
 
 
 def report(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Plan section 11's DEV report: WR, A9-est, deaths, per-boss conversion, entry HP, caps."""
+    """生成 plan section 11 定义的 DEV 报告：胜率（WR）、A9-est、死亡分布、各 Boss 胜率、入场 HP 与上限统计。"""
     from ppo.e2e import stats as S
 
     scored = [r for r in rows if r.get("outcome") not in ("error", "timeout")]

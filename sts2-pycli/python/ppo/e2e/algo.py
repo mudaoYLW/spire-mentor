@@ -1,71 +1,68 @@
-"""Algorithm core of the e2e learner (plan §6 and §7), free of the net and the tokens.
+"""e2e learner 的算法核心（plan §6 与 §7），不依赖网络与 Token。
 
-Everything here is a pure, unit-tested function or a small state object with
-``to_dict`` / ``from_dict``. The learner wires them together; the schedules
-live in `ppo.e2e.schedules`.
+这里的一切都是纯函数、经过单元测试的函数，或带有 ``to_dict`` / ``from_dict``
+的小型状态对象。learner 负责将它们串联起来；schedule 位于 `ppo.e2e.schedules`。
 
-**Rows.** An iteration hands over a *table*: a dict of equal-length numpy
-columns, one row per stored decision, under the names in `COLUMNS` (the
-schema's row fields; `table_from` renames them). A run (or a practice segment)
-is the set of rows with one ``run_uid``, ordered by ``t``. The successor of a
-row is the next stored row of the same run, of any type, or the terminal.
-``reward`` is all reward from the row up to its successor, or to the terminal.
+**行（Rows）。** 每次迭代交接一张 *table*：一个由等长 numpy 列组成的 dict，
+每条存储的决策占一行，列名定义在 `COLUMNS` 中（即 schema 的行字段；
+`table_from` 负责重命名）。一局 run（或一个 practice segment）是指具有相同
+``run_uid`` 且按 ``t`` 排序的一组行。一行的后继（successor）是同一 run 中
+下一条存储的行（任意类型），或是终态（terminal）。``reward`` 是从当前行到
+其后继（或终态）之间的全部奖励。
 
-**Cuts and bootstrap rows.** Every iteration is cut. For each run still in
-progress, the table must end with a *bootstrap row*: a copy of the run's next
-stored decision, flagged ``bootstrap``. Only its value is used: as the
-successor value of the row before it. It enters no loss, normaliser or
-statistic, and the collector stores it again, as an ordinary row, in the next
-iteration's table. A practice segment ends in a bootstrap row with ``done`` set
-(the segment is over). A run that ended has a non-bootstrap ``done`` row last.
+**截断与 Bootstrap 行（Cuts and bootstrap rows）。** 每次迭代都会被截断。对于
+每个仍在进行中的 run，table 末尾必须带有一条 *bootstrap 行*：该 run 下一条
+存储决策的副本，标记为 ``bootstrap``。仅使用它的价值（value），作为其前一行
+的后继价值。它不参与任何 loss、归一化器或统计项，collector 会在下一次迭代的
+table 中将其作为普通行再次存储。一个 practice segment 以设置了 ``done`` 的
+bootstrap 行结束（表示该 segment 结束）。已结束的 run 则以一条非 bootstrap
+的 ``done`` 行结尾。
 
-**Returns (§6 Returns, γ = 1).** Two chains run over every run's rows:
+**回报（Returns，§6 Returns，γ = 1）。** 每局 run 的行上运行两条链：
 
-- *combat chain*, by row adjacency: ``δ_t = r_t + V(succ) - V(t)`` and
-  ``A_t = δ_t + λ_c · 1[succ is a non-bootstrap combat row] · A_succ``. So
-  act-3 boss 1 chains into boss 2, and a fight hands its value over to the next
-  run row (``V(succ)`` is then ``V_run``).
-- *run chain*, over the run rows of a run: ``δ_i = R(i→j) + V(j) - V(i)`` and
-  ``A_i = δ_i + λ_r · A_j``, where j is the next run row and R(i→j) sums the
-  reward of every row from i up to j. Without a next run row, j is the end:
-  the bootstrap row (cut) or the terminal (value 0).
+- *combat 链*，按行相邻关系：``δ_t = r_t + V(succ) - V(t)`` 且
+  ``A_t = δ_t + λ_c · 1[succ 是非 bootstrap 的 combat 行] · A_succ``。因此
+  act-3 boss 1 会链接到 boss 2，且一场战斗会将其价值传递给下一条 run 行
+  （此时 ``V(succ)`` 即为 ``V_run``）。
+- *run 链*，跨越一局 run 中的各条 run 行：``δ_i = R(i→j) + V(j) - V(i)`` 且
+  ``A_i = δ_i + λ_r · A_j``，其中 j 是下一条 run 行，R(i→j) 累加从 i 到 j
+  之间每一行的奖励。若没有下一条 run 行，则 j 为终点：bootstrap 行（截断处）
+  或终态（价值为 0）。
 
-Combat rows train in the iteration that stored them; their chain is cut there.
-Run rows are *held back* (`HoldBack`): they wait until their run ends or until
-they are ``hold_iters`` (4) iterations old, then train with the chain cut at the
-current bootstrap row. While they wait, the rewards of the combat rows that
-trained and left the table are folded into them, so R stays exact. A restart
-loses every open run, so a resumed session drops the rows held at that point
-(`HoldBack.resume`), and `Returns.overdue` counts rows that have waited too
-long, so a leak shows in the stats.
+Combat 行在存储它的那次迭代即参与训练；其链在该处截断。Run 行会被 *暂存
+（held back）*（`HoldBack`）：它们会等待直到所在 run 结束，或达到
+``hold_iters``（4）次迭代的龄期（age），然后以当前 bootstrap 行作为链截断处
+参与训练。在等待期间，已经训练并离开 table 的 combat 行的奖励会被折叠累加到
+它们身上，从而保证 R 保持精确。重启会丢失所有未结束的 run，因此恢复会话时会
+丢弃当时暂存的行（`HoldBack.resume`），同时 `Returns.overdue` 会统计等待
+过久的行，使泄漏能体现在统计数据中。
 
-**Values** are the caller's update-start pre-pass, one per table row:
-``V_combat`` for combat rows, ``V_run`` for run rows, including held and
-bootstrap rows. Values must be finite on every row of a run that is not
-dormant (see `Returns.dormant`).
+**价值（Values）** 来自调用方在更新开始前的 pre-pass，对应 table 中的每一行：
+combat 行对应 ``V_combat``，run 行对应 ``V_run``，包括暂存行和 bootstrap 行。
+对于非休眠（dormant，见 `Returns.dormant`）run 中的每一行，其 value 必须是
+有限值（finite）。
 
-**Per-iteration protocol** (`AlgoState`; ``sched`` fixes every lr, β and λ):
+**单次迭代协议**（`AlgoState`；``sched`` 固定所有的 lr、β 和 λ）：
 
 .. code-block:: text
 
     sched = state.begin(n_collected, t_wall)   # decisions += n_collected
-    table = state.join(fresh)                  # held rows + this iteration's rows
-    values = prepass(table)                    # learner: V and π_prox of every row
-    ret = state.returns(table, values)         # advantages, targets, masks
-    adv = state.normalize(table, ret)          # per-type moments of student rows
-    strata = length_strata(n_tok[ret.trained]) # minibatches of trained rows only
+    table = state.join(fresh)                  # 暂存行 + 本次迭代的新行
+    values = prepass(table)                    # learner：每行的 V 和 π_prox
+    ret = state.returns(table, values)         # advantage、target 与掩码
+    adv = state.normalize(table, ret)          # 按决策类型统计 student 行的矩
+    strata = length_strata(n_tok[ret.trained]) # 仅对参与训练的行划分 minibatch
     for epoch ...: for mb in epoch_minibatches(...): ppo_losses(...); clip_and_step(...)
         if state.kl.stop(probe_kl, sched, state.cfg): break
     state.end(table, ret, probe_kl=..., entropy_per_type=...)
 
-**Resume.** A new learner session restores the state with
-``AlgoState.from_dict`` and calls ``state.hold.resume()`` once, before its
-first ``join`` and before it hands the state to its ranks. Dropping every
-held row's run with ``hold.drop`` on every replica before its first ``join``
-drops the same rows.
+**恢复（Resume）。** 新的 learner 会话通过 ``AlgoState.from_dict`` 恢复状态，
+并在首次 ``join`` 以及将状态分发给各 rank 之前调用一次 ``state.hold.resume()``。
+在每个副本首次 ``join`` 之前通过 ``hold.drop`` 丢弃所有暂存行所属的 run，
+会丢弃相同的行。
 
-Every step is deterministic given its inputs, so each data-parallel rank can
-keep an identical replica of the state.
+在给定输入下每一步都是确定性的，因此每个数据并行 rank 都可以维护一份完全一致
+的状态副本。
 """
 
 from __future__ import annotations
@@ -132,37 +129,36 @@ __all__ = [
     "table_from",
 ]
 
-# ── row columns ──────────────────────────────────────────────────────────
+# ── 行列定义 ─────────────────────────────────────────────────────────────
 
-#: Our column name -> the schema's row field (``ppo.e2e.contracts``, frozen on
-#: the schema branch). If the schema renames a field, change the right-hand
-#: side here and nothing else.
+#: 内部列名 -> schema 的行字段名（`ppo.e2e.contracts`，在 schema 分支上冻结）。
+#: 若 schema 重命名了某个字段，只需修改此处的右侧值，其余代码无需改动。
 COLUMNS: dict[str, str] = {
-    "run_uid": "run_uid",  # int64: unique per run or practice segment
-    "t": "t",  # int32: order of the stored row within its run
+    "run_uid": "run_uid",  # int64：每局 run 或 practice segment 唯一
+    "t": "t",  # int32：该存储行在所属 run 中的顺序
     "is_combat": "is_combat",  # bool
-    "dtype": "dtype",  # uint8: decision-type id
-    "reward": "reward",  # float32: reward up to the next stored row (or terminal)
-    "done": "done",  # bool: the run or segment ended after this row
-    "bootstrap": "bootstrap",  # bool: value-only row
-    "actor": "actor",  # uint8: 0 student, 1 combat teacher, 2 run teacher
-    "logp_behav": "logp_behav",  # float32: log-prob of the taken class, acting policy
-    "n_classes": "n_classes",  # uint16: merged options
-    "action": "action",  # uint16: taken merged class
-    "iter": "iter",  # int32: collection iteration
-    "v_behav": "v_behav",  # float32: value at acting time
-    "cell": "cell",  # uint8: practice cell, 255 = none
+    "dtype": "dtype",  # uint8：决策类型 ID
+    "reward": "reward",  # float32：到下一条存储行（或终态）为止的奖励
+    "done": "done",  # bool：该行之后 run 或 segment 结束
+    "bootstrap": "bootstrap",  # bool：仅用于提供价值的 bootstrap 行
+    "actor": "actor",  # uint8：0 student，1 combat teacher，2 run teacher
+    "logp_behav": "logp_behav",  # float32：行动策略在所选类别上的对数概率
+    "n_classes": "n_classes",  # uint16：合并后的可选类别数
+    "action": "action",  # uint16：所选的合并类别
+    "iter": "iter",  # int32：采样迭代轮次
+    "v_behav": "v_behav",  # float32：行动时的价值估计
+    "cell": "cell",  # uint8：practice cell，255 表示无
 }
 ACTOR_STUDENT, ACTOR_COMBAT_TEACHER, ACTOR_RUN_TEACHER = 0, 1, 2
 CELL_NONE = 255
-N_TYPES = 256  # dtype is uint8
+N_TYPES = 256  # dtype 为 uint8
 LAM_C, LAM_R, HOLD_ITERS = 0.95, 0.97, 4
-#: Rows a decision type must have seen before it normalises with its own moments (`AdvNorm`).
+#: 某种决策类型在使用自身矩进行归一化之前必须见过的最少行数（`AdvNorm`）。
 ADV_MIN_ROWS = 64
 
 
 def table_from(cols: Mapping[str, Any]) -> dict[str, np.ndarray]:
-    """The schema's columns under our names (`COLUMNS`); other columns pass through."""
+    """将 schema 的列名映射为内部列名（`COLUMNS`）；其他列原样透传。"""
     back = {v: k for k, v in COLUMNS.items()}
     return {back.get(k, k): np.asarray(v) for k, v in cols.items()}
 
@@ -185,11 +181,11 @@ def _nrows(table: Mapping[str, Any]) -> int:
 def pad_ragged(
     flat: np.ndarray, lengths: np.ndarray, width: int | None = None, fill: float = 0.0
 ) -> np.ndarray:
-    """Variable-length rows (e.g. teacher probabilities) as a [B, width] float32 matrix.
+    """将变长行（如 teacher 概率）打包为 [B, width] 的 float32 矩阵。
 
-    Row i is ``flat[o_i : o_i + lengths[i]]`` with ``o_i = sum(lengths[:i])``;
-    positions at or past ``lengths[i]`` hold ``fill``. NaN rows (no teacher)
-    stay NaN within their length.
+    第 i 行为 ``flat[o_i : o_i + lengths[i]]``，其中 ``o_i = sum(lengths[:i])``；
+    ``lengths[i]`` 及之后的位置填充为 ``fill``。NaN 行（无 teacher）在其有效
+    长度内保持为 NaN。
     """
     flat = np.asarray(flat, np.float32)
     lengths = np.asarray(lengths, np.int64)
@@ -206,18 +202,16 @@ def pad_ragged(
     return out
 
 
-# ── rewards per stored row ───────────────────────────────────────────────
+# ── 每条存储行的奖励 ─────────────────────────────────────────────────────
 
 
 def row_rewards(step_reward: np.ndarray, stored: np.ndarray) -> np.ndarray:
-    """One run's step rewards summed onto its stored rows (the ``reward`` column).
+    """将单局 run 的逐步奖励汇总到其存储行上（即 ``reward`` 列）。
 
-    ``step_reward[s]`` is the reward of the transition after env step s, for
-    every step including auto-advanced ones; ``stored[s]`` marks the steps that
-    became stored rows. Each stored row gets all reward from its step up to the
-    next stored step; the last one gets everything to the terminal. Reward
-    before the first stored step goes onto the first stored row, so the stored
-    rows sum to the run's total reward exactly (T4).
+    ``step_reward[s]`` 是环境步 s 之后转移的奖励，涵盖包括自动推进在内的每一步；
+    ``stored[s]`` 标记哪些步成为了存储行。每条存储行获得从其对应步到下一条
+    存储步之间的全部奖励；最后一条获得直至终态的全部奖励。第一条存储步之前的
+    奖励归入第一条存储行，从而保证所有存储行之和精确等于整局 run 的总奖励（T4）。
     """
     r = np.asarray(step_reward, np.float64)
     idx = np.flatnonzero(np.asarray(stored, bool))
@@ -228,16 +222,15 @@ def row_rewards(step_reward: np.ndarray, stored: np.ndarray) -> np.ndarray:
     return out
 
 
-# ── returns ──────────────────────────────────────────────────────────────
+# ── 回报（Returns） ──────────────────────────────────────────────────────
 
 
 def _scan(delta: np.ndarray, nxt: np.ndarray, mult: np.ndarray) -> np.ndarray:
-    """``A[i] = delta[i] + mult[i] · A[nxt[i]]`` over a forest of chains (``nxt = -1`` ends one).
+    """在由多条链组成的森林上计算 ``A[i] = delta[i] + mult[i] · A[nxt[i]]``（``nxt = -1`` 表示链尾）。
 
-    Pointer jumping: each pass doubles how far every node has summed along its
-    chain, so a chain of length L takes about log2(L) vectorised passes. The
-    sums are associated differently from the sequential recursion, which
-    changes results only at float rounding (about 1e-16).
+    指针跳跃（pointer jumping）：每轮将每个节点沿链累加的距离翻倍，因此长度为 L
+    的链约需 log2(L) 轮向量化迭代。求和结合顺序与顺序递推不同，仅在浮点舍入
+    量级（约 1e-16）上存在差异。
     """
     s = np.asarray(delta, np.float64).copy()
     j = np.asarray(nxt, np.int64).copy()
@@ -254,25 +247,24 @@ def _scan(delta: np.ndarray, nxt: np.ndarray, mult: np.ndarray) -> np.ndarray:
 
 @dataclass(eq=False)
 class Returns:
-    """`compute_returns` output, aligned with the input table's rows.
+    """`compute_returns` 的输出，与输入 table 的行对齐。
 
-    - ``adv``, ``target`` (float64): raw advantage and value target (adv + V).
-      NaN on every row that trains nothing this iteration.
-    - ``trained``: the row's losses apply now. The value loss and the teacher
-      term apply on all of them.
-    - ``pi``: trained and student-acted. PPO, advantage moments and statistics.
-    - ``held``: run rows that wait; `HoldBack.carry` keeps exactly these.
-    - ``dormant``: held rows of runs that sent no new row this iteration
-      (neither a terminal nor a bootstrap row). They keep their age.
-    - ``overdue``: rows that have waited more than ``hold_iters + 2``
-      iterations (``waited``, which counts dormant iterations too). It is empty
-      in normal operation, and a row that never leaves (a leak) stays in it
-      (stat ``rows_overdue``).
-    - ``boot_w``: weight of the cut (bootstrap) value in the row's target; 0 when
-      the chain reached the terminal or a run row, NaN when not trained.
-    - ``succ``: table index of the row's successor (the next row of its run in
-      the table, possibly its bootstrap row); -1 for a run's last row.
-    - ``order``: the table's (run_uid, t) sort order.
+    - ``adv``、``target``（float64）：原始 advantage 与价值目标（adv + V）。
+      本次迭代不参与训练的行上为 NaN。
+    - ``trained``：本次迭代需计算 loss 的行。价值损失与 teacher 项作用于
+      其中所有行。
+    - ``pi``：参与训练且由 student 执行的行。用于 PPO、advantage 矩及统计指标。
+    - ``held``：继续等待的 run 行；`HoldBack.carry` 精确保留这些行。
+    - ``dormant``：本次迭代未发来任何新行（既无终态也无 bootstrap 行）的 run
+      所对应的暂存行。其 age 保持不变。
+    - ``overdue``：等待超过 ``hold_iters + 2`` 次迭代的行（按 ``waited`` 计，
+      包含 dormant 迭代）。正常运行时应为空；若某行永远无法离开（发生泄漏），
+      会一直留在该集合中（对应统计项 ``rows_overdue``）。
+    - ``boot_w``：截断处（bootstrap）价值在该行 target 中的权重；若链到达终态
+      或下一条 run 行则为 0，未训练行上为 NaN。
+    - ``succ``：该行后继在 table 中的索引（所属 run 在 table 中的下一行，
+      可能是其 bootstrap 行）；run 的最后一行为 -1。
+    - ``order``：table 按 (run_uid, t) 排序的索引顺序。
     """
 
     adv: np.ndarray
@@ -313,17 +305,16 @@ def compute_returns(
     lam_r: float = LAM_R,
     hold_iters: int = HOLD_ITERS,
 ) -> Returns:
-    """Two-chain GAE (γ = 1) over one iteration's table (see the module docstring).
+    """在单次迭代的 table 上计算双链 GAE（γ = 1，见模块文档字符串）。
 
-    Columns read: run_uid, t, is_combat, reward, done, bootstrap, actor, and
-    ``age`` / ``waited`` / ``carried`` if present (`HoldBack.join` adds them;
-    fresh rows are age 0). A run row trains iff its run ended in this table or
-    its age is at least ``hold_iters`` (0 = no hold-back: run rows are cut like
-    combat rows). ``waited`` only feeds ``overdue``.
-    Raises ValueError on a malformed table: duplicate (run_uid, t), a bootstrap
-    or done row that is not last in its run, a carried combat or bootstrap row,
-    a run with new rows but neither a terminal nor a bootstrap row, or
-    non-finite values or rewards where they are used.
+    读取的列：run_uid、t、is_combat、reward、done、bootstrap、actor，以及若存在
+    则读取 ``age`` / ``waited`` / ``carried``（由 `HoldBack.join` 添加；新行
+    的 age 为 0）。一条 run 行参与训练当且仅当其所在 run 在本 table 中结束，或
+    其 age 至少达到 ``hold_iters``（0 表示不启用 hold-back：run 行像 combat 行
+    一样直接截断）。``waited`` 仅用于计算 ``overdue``。
+    当 table 格式非法时抛出 ValueError：存在重复的 (run_uid, t)、bootstrap 或
+    done 行不在所在 run 末尾、carried 行为 combat 或 bootstrap 行、包含新行的
+    run 既无终态也无 bootstrap 行，或被用到的 value / reward 存在非有限值。
     """
     run = _col(table, "run_uid", np.int64)
     n = len(run)
@@ -361,7 +352,7 @@ def compute_returns(
         x[order] for x in (run, t, comb, rew, done, boot, actor, age, carried, v_in)
     )
     pos = np.arange(n)
-    same = np.zeros(n, bool)  # same[p]: row p + 1 belongs to the same run
+    same = np.zeros(n, bool)  # same[p]：第 p + 1 行是否属于同一局 run
     same[:-1] = r_[1:] == r_[:-1]
     dup = same[:-1] & (t_[1:] <= t_[:-1])
     if dup.any():
@@ -371,7 +362,7 @@ def compute_returns(
     first = np.ones(n, bool)
     first[1:] = ~same[:-1]
     starts, ends = np.flatnonzero(first), np.flatnonzero(last)
-    rid = np.cumsum(first) - 1  # run index per sorted row
+    rid = np.cumsum(first) - 1  # 每个排序后行对应的 run 索引
 
     def _bad(mask: np.ndarray, what: str) -> None:
         if mask.any():
@@ -386,11 +377,11 @@ def compute_returns(
     open_run = ~end_boot & ~end_term
     has_fresh = np.logical_or.reduceat(~k_, starts)
     _bad((open_run & has_fresh)[rid] & last, "new rows but neither a terminal nor a bootstrap row")
-    dorm = open_run[rid]  # only carried rows and no end: nothing to compute
+    dorm = open_run[rid]  # 仅有暂存行且无结尾：无需计算
     ended = (end_term | (end_boot & d_[ends]))[rid]
 
-    cn = c_ & ~b_  # combat-chain nodes
-    rn = ~c_ & ~b_ & ~dorm  # run-chain nodes
+    cn = c_ & ~b_  # combat 链节点
+    rn = ~c_ & ~b_ & ~dorm  # run 链节点
     _bad(~dorm & ~np.isfinite(v_), "value is not finite")
     _bad((cn | rn) & ~np.isfinite(w_), "reward is not finite")
 
@@ -402,7 +393,7 @@ def compute_returns(
     nxt = np.full(n, -1, np.int64)
     mult = np.zeros(n)
 
-    # Combat chain: continue only into a non-bootstrap combat successor.
+    # Combat 链：仅当后继是非 bootstrap 的 combat 行时才继续延伸。
     delta[cn] = w_[cn] + vnext[cn] - v_[cn]
     ci = np.flatnonzero(cn & has_s)
     cs = succ[ci]
@@ -410,7 +401,7 @@ def compute_returns(
     nxt[ci[ok]] = cs[ok]
     mult[cn] = lam_c
 
-    # Run chain over each run's run rows; R(i→j) by segment sums (local, so exact).
+    # Run 链跨越每局 run 的所有 run 行；R(i→j) 通过局部段求和计算（精确无误差）。
     rp = np.flatnonzero(rn)
     nq = np.full(rp.size, -1, np.int64)
     if rp.size > 1:
@@ -423,7 +414,7 @@ def compute_returns(
     hq = nq >= 0
     vend = np.zeros(rp.size)
     vend[hq] = v_[nq[hq]]
-    e_end = ends[rid[rp[~hq]]]  # the run's last row: bootstrap (cut) or terminal
+    e_end = ends[rid[rp[~hq]]]  # 该 run 的最后一行：bootstrap（截断）或终态
     vend[~hq] = np.where(b_[e_end], v_[e_end], 0.0)
     delta[rp] = big_r + vend - v_[rp]
     nxt[rp] = nq
@@ -431,7 +422,7 @@ def compute_returns(
 
     adv_s = _scan(delta, nxt, mult)
 
-    # The weight of the cut value: 1 at a chain end that bootstraps from a cut.
+    # 截断价值的权重：在从截断处 bootstrap 的链尾处为 1。
     cut_end = np.zeros(n)
     ce = np.flatnonzero(cn & (nxt < 0) & has_s)
     cut_end[ce] = b_[succ[ce]]
@@ -466,13 +457,13 @@ def compute_returns(
     )
 
 
-#: `Cfg.adv_filter`'s values.
+#: `Cfg.adv_filter` 的可选模式。
 ADV_FILTER_MODES = ("off", "pi", "pi+v")
-#: The weight of an iteration's max |advantage| in the filter's running maximum
-#: (Gigaflow's beta, arXiv 2502.03349 appendix C).
+#: 过滤器在滑动最大 |advantage| 中赋予单次迭代最大值的权重
+#: （Gigaflow 的 beta，arXiv 2502.03349 附录 C）。
 ADV_FILTER_EWMA = 0.25
-#: `Cfg.adv_filter_beta_cap`'s default: the most the rescale multiplies a type's
-#: entropy coefficient by.
+#: `Cfg.adv_filter_beta_cap` 的默认值：重缩放（rescale）对某种决策类型的
+#: 熵系数最多放大的倍数。
 ADV_FILTER_BETA_CAP = 4.0
 
 
@@ -484,13 +475,13 @@ def adv_filter_keep(
     frac: float,
     ewma: float = ADV_FILTER_EWMA,
 ) -> tuple[np.ndarray, float, float]:
-    """Gigaflow's advantage filter (GH #1538): ``(keep, a_max, eta)``.
+    """Gigaflow 的 advantage 过滤器（GH #1538）：返回 ``(keep, a_max, eta)``。
 
-    ``a_max`` is the running maximum of |raw advantage| over an iteration's trained
-    rows: the iteration's own maximum the first time (``a_max_prev`` None), then
-    ``(1 - ewma) * a_max_prev + ewma * max``. ``eta = frac * a_max``, and ``keep``
-    marks the trained rows with |advantage| >= eta. An iteration without a trained
-    row keeps ``a_max_prev``.
+    ``a_max`` 是单次迭代训练行上 |原始 advantage| 的滑动最大值：首次运行
+    （``a_max_prev`` 为 None）时取本轮迭代自身的最大值，之后按
+    ``(1 - ewma) * a_max_prev + ewma * max`` 更新。``eta = frac * a_max``，
+    ``keep`` 标记满足 |advantage| >= eta 的训练行。若本轮迭代无训练行，
+    则保持 ``a_max_prev`` 不变。
     """
     tr = np.asarray(trained, bool)
     a = np.abs(np.asarray(adv, np.float64))
@@ -507,7 +498,7 @@ def adv_filter_keep(
 
 
 def explained_variance(target: np.ndarray, values: np.ndarray, mask: np.ndarray) -> float:
-    """1 - Var(target - V) / Var(target) over ``mask`` rows (NaN for fewer than 2)."""
+    """在 ``mask`` 标记的行上计算 1 - Var(target - V) / Var(target)（少于 2 行时返回 NaN）。"""
     m = np.asarray(mask, bool)
     if m.sum() < 2:
         return math.nan
@@ -516,33 +507,29 @@ def explained_variance(target: np.ndarray, values: np.ndarray, mask: np.ndarray)
     return 1.0 - float(np.var(d)) / max(1e-12, float(np.var(y)))
 
 
-# ── hold-back ────────────────────────────────────────────────────────────
+# ── 暂存队列（Hold-back） ────────────────────────────────────────────────
 
 
 class HoldBack:
-    """The run rows that wait for their run's end or their release age (§6 Returns).
+    """等待所在 run 结束或达到释放龄期的 run 行队列（§6 Returns）。
 
-    `HoldBack` carries every column of the table for the rows it keeps,
-    including fixed-width 2-D numeric columns (padded tokens, `pad_ragged`
-    teacher probabilities), and `to_dict` saves them. Alternatively the learner
-    keeps held rows' inputs itself, keyed by a column it adds (e.g. ``ref``).
-    `join` adds three columns. ``age`` counts the iterations a row has waited
-    while its run sent rows: it freezes while the run is dormant, and the row
-    trains at ``hold_iters``. ``waited`` counts every iteration it has waited,
-    dormant ones included. ``carried`` marks rows that came from here.
-    A kept row's ``reward`` becomes the sum of its own reward and the reward of
-    every row that left the table after it, up to the next kept row or the cut.
+    `HoldBack` 会携带其保留行在 table 中的每一列，包括固定宽度的二维数值列
+    （padded Token、经 `pad_ragged` 对齐的 teacher 概率），并由 `to_dict` 保存。
+    或者，learner 也可自行保存暂存行的输入，并通过其添加的列（如 ``ref``）进行索引。
+    `join` 会新增三列：``age`` 记录在所属 run 有新行发来的迭代中，该行已等待的
+    迭代次数——run 处于 dormant 时冻结，达到 ``hold_iters`` 时参与训练；``waited``
+    记录总等待迭代次数（包含 dormant 迭代）；``carried`` 标记来自本队列的行。
+    每条保留行的 ``reward`` 会累加其自身奖励以及它之后离开 table 的所有行的奖励，
+    直至下一条保留行或截断处。
 
-    **Restarts.** A restart loses every open run with its workers, and a lost
-    run never sends another row (segment uids carry the session). Its held
-    rows would stay dormant for good: they would never train, never leave, and
-    ride along in every later table, row batch and state. So a resumed session
-    calls `resume` before its first `join` (a `drop` of every held row's run
-    drops the same rows). That drops every held row (the ~39K held at a
-    restart, under a third of one iteration's 131,072), so the held rows'
-    inputs need not survive a restart. `Returns.overdue` (stat
-    ``rows_overdue``) counts rows that have waited more than ``hold_iters + 2``
-    iterations. Normal operation never has one, so a leak shows in the stats.
+    **重启（Restarts）。** 重启会连同 worker 一起丢失所有未结束的 run，而丢失的
+    run 不会再发来新行（segment uid 带有会话标识）。其暂存行将永久处于 dormant
+    状态：永远不会训练、永远不会离开，并一直滞留在后续所有 table、row batch 与
+    状态中。因此恢复会话会在首次 `join` 之前调用 `resume`（等价于对每条暂存行
+    所属的 run 调用 `drop`）。这会丢弃全部暂存行（重启时约 39K 行，不到单次迭代
+    131,072 行的三分之一），因此暂存行的输入无需跨重启保留。`Returns.overdue`
+    （统计项 ``rows_overdue``）统计等待超过 ``hold_iters + 2`` 次迭代的行；
+    正常运行时应恒为 0，从而任何泄漏都会在统计指标中暴露。
     """
 
     def __init__(self, hold_iters: int = HOLD_ITERS) -> None:
@@ -553,11 +540,11 @@ class HoldBack:
         return len(self.cols["run_uid"]) if self.cols else 0
 
     def join(self, fresh: Mapping[str, Any]) -> dict[str, np.ndarray]:
-        """This iteration's table: the held rows, then the fresh rows (age 0).
+        """拼接本次迭代的 table：先是暂存行，随后是本次新行（age 为 0）。
 
-        ``fresh`` holds the rows stored this iteration plus the bootstrap rows.
-        Its columns must match the held rows' columns (minus age, waited and
-        carried). ``reward`` becomes float64 so folded sums stay exact.
+        ``fresh`` 包含本次迭代存储的新行以及 bootstrap 行。其列集合必须与暂存行
+        一致（不含 age、waited 和 carried）。``reward`` 转为 float64 以确保
+        折叠求和精确。
         """
         f = {k: np.asarray(v) for k, v in fresh.items()}
         for k in ("age", "waited", "carried"):
@@ -577,9 +564,9 @@ class HoldBack:
         return {k: np.concatenate([self.cols[k], f[k]]) for k in f}
 
     def carry(self, table: Mapping[str, Any], ret: Returns) -> None:
-        """Keep ``ret.held`` rows for the next iteration: fold rewards, age them by 1.
+        """保留 ``ret.held`` 行至下一次迭代：折叠奖励并将龄期加 1。
 
-        ``age`` stays put on dormant rows; ``waited`` grows on every kept row.
+        dormant 行的 ``age`` 保持不变；每条保留行的 ``waited`` 均递增 1。
         """
         keep = np.asarray(ret.held, bool)
         if len(keep) != _nrows(table):
@@ -596,7 +583,7 @@ class HoldBack:
         n = len(order)
         first = np.ones(n, bool)
         first[1:] = run_s[1:] != run_s[:-1]
-        # Kept rows are the newest run rows of their run: no released run row after one.
+        # 保留行必定是所在 run 中最新的 run 行：其后不可能出现已释放的 run 行。
         rp = np.flatnonzero(~comb_s & ~boot_s)
         if rp.size > 1:
             same = run_s[rp[1:]] == run_s[rp[:-1]]
@@ -616,21 +603,19 @@ class HoldBack:
         self.cols = new
 
     def resume(self) -> int:
-        """Start a resumed session: drop every held row and return the count.
+        """启动恢复会话：丢弃所有暂存行并返回丢弃数量。
 
-        Every row held at a restart belongs to a run the restart lost, so none
-        of them would ever train (see the class docstring). Call this once per
-        resumed session, before its first `join`, on the state the session and
-        its ranks start from. Calling it again does nothing and returns 0.
-        Dropping costs the dropped rows' training: under 2 iterations' worth
-        of rows over the week's 4-6 restarts, out of ~70,000 iterations.
+        重启时滞留的每一行都属于重启丢失的 run，因此永远不会参与训练（见类文档字符串）。
+        每次恢复会话应在首次 `join` 之前、对会话及各 rank 的起始状态调用一次。
+        重复调用无副作用并返回 0。丢弃的代价仅为这些行的训练样本：按每周 4-6 次重启
+        计算，总计不到 2 次迭代的行数（总迭代数约 70,000 次）。
         """
         n = len(self)
         self.cols = {}
         return n
 
     def drop(self, run_uids: Iterable[int]) -> int:
-        """Forget the held rows of runs that will never send another row (errors); return the count."""
+        """移除永远不会再发来新行的 run（出错）对应的暂存行，并返回移除数量。"""
         if not self.cols:
             return 0
         gone = np.isin(self.cols["run_uid"], np.asarray(list(run_uids), np.int64))
@@ -651,32 +636,30 @@ class HoldBack:
         return h
 
 
-# ── advantage normalisation ──────────────────────────────────────────────
+# ── Advantage 归一化 ─────────────────────────────────────────────────────
 
 
 def _pooled(a: np.ndarray) -> tuple[float, float]:
-    """Plain mean and std (same floor as `AdvNorm.std`) of one pool of advantages."""
+    """计算单个 advantage 池的普通均值与标准差（下界与 `AdvNorm.std` 相同）。"""
     m = float(np.mean(a))
     return m, math.sqrt(max(1e-6, float(np.mean(a * a)) - m * m))
 
 
 class AdvNorm:
-    """Per decision type, exponentially weighted advantage moments (§6 Advantages).
+    """按决策类型维护指数加权的 advantage 矩（§6 Advantages）。
 
-    **Moments.** A type's first ``min_rows`` (64) rows set its moments to their
-    plain means of a and a² (the batch that reaches ``min_rows`` counts
-    whole). After that each batch of k rows keeps ``(1 - decay)^k`` of the old
-    ones. That is `ppo.trainer.RunningMoments` per type, whose first batch, of
-    any size, sets the moments: ``min_rows = 1``. std = sqrt(max(1e-6,
-    E[a²] - E[a]²)), so at least 1e-3. Update it with student-acted rows only.
+    **矩统计（Moments）。** 某种类型的前 ``min_rows``（64）行直接将其矩设为
+    a 与 a² 的普通均值（达到 ``min_rows`` 的那一整个 batch 全部计入）。此后，
+    每个含 k 行的 batch 保留旧矩的 ``(1 - decay)^k`` 权重。这等价于按类型分别
+    运行 `ppo.trainer.RunningMoments`（后者的首个 batch 无论大小直接初始化矩，
+    即 ``min_rows = 1``）。标准差 std = sqrt(max(1e-6, E[a²] - E[a]²))，因此
+    至少为 1e-3。仅使用 student 执行的行来更新。
 
-    **Normalising.** A type that has seen ``min_rows`` rows, this batch's
-    included, uses its own moments. Until then its rows use the pooled moments
-    of the batch's rows of their family (combat or out of combat), or of the
-    whole batch when that family has fewer than ``min_rows`` rows too. A
-    once-per-run type in early U0 gets a few student rows per iteration. Its
-    own moments from so few rows would inflate its normalised advantages up to
-    ~10x for tens of iterations.
+    **归一化（Normalising）。** 计入本 batch 后已见过至少 ``min_rows`` 行的类型，
+    使用自身矩进行归一化。此前则使用本 batch 中其所属大类（combat 或 out of combat）
+    的合并矩；若该大类在本 batch 中也不足 ``min_rows`` 行，则回退到整个 batch 的
+    合并矩。在 U0 早期，每局只出现一次的决策类型每次迭代仅产生少量 student 行，
+    若直接用如此少的行估计自身矩，会在数十次迭代内将其归一化 advantage 放大至约 10 倍。
     """
 
     def __init__(
@@ -688,11 +671,11 @@ class AdvNorm:
         self.min_rows = int(min_rows)
         self.mean = np.zeros(n_types)
         self.sq = np.ones(n_types)
-        self.count = np.zeros(n_types, np.int64)  # rows seen per type
+        self.count = np.zeros(n_types, np.int64)  # 每种类型已见过的行数
 
     @property
     def inited(self) -> np.ndarray:
-        """The types that have seen a row."""
+        """已经见过至少一行的类型掩码。"""
         return self.count > 0
 
     def update(self, adv: np.ndarray, dtype: np.ndarray) -> None:
@@ -713,7 +696,7 @@ class AdvNorm:
         bs = np.where(has, s2 / np.maximum(cnt, 1), 0.0)
         warm = has & (self.count >= self.min_rows)
         cold = has & ~warm
-        # Warming up: the plain mean of every row so far (exactly the batch's for a new type).
+        # 预热期：迄今为止所有行的普通均值（对首次出现的类型即当前 batch 的均值）。
         w = self.count[cold] / (self.count[cold] + cnt[cold])
         self.mean[cold] = w * self.mean[cold] + (1.0 - w) * bm[cold]
         self.sq[cold] = w * self.sq[cold] + (1.0 - w) * bs[cold]
@@ -728,10 +711,9 @@ class AdvNorm:
     def normalize(
         self, adv: np.ndarray, dtype: np.ndarray, combat: np.ndarray | None = None
     ) -> np.ndarray:
-        """One batch's advantages, normalised (see the class docstring).
+        """对一个 batch 的 advantage 进行归一化（见类文档字符串）。
 
-        ``combat`` (per row) splits the batch into its two families; None puts
-        every row in one.
+        ``combat``（逐行布尔值）将 batch 划分为两个大类；为 None 时所有行归入同一大类。
         """
         a = np.asarray(adv, np.float64)
         d = np.asarray(dtype, np.int64)
@@ -757,7 +739,7 @@ class AdvNorm:
         mask: np.ndarray,
         combat: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Update with the ``mask`` rows, then normalise them as one batch; NaN elsewhere."""
+        """先用 ``mask`` 选中的行更新矩，再将其作为一个 batch 归一化；其余位置为 NaN。"""
         m = np.asarray(mask, bool)
         a = np.asarray(adv, np.float64)
         d = np.asarray(dtype, np.int64)
@@ -784,81 +766,80 @@ class AdvNorm:
         return a
 
 
-# ── losses (torch) ───────────────────────────────────────────────────────
+# ── 损失函数（torch） ────────────────────────────────────────────────────
 
-#: Fill for logits of padded classes. Finite, so 0 · log p never becomes NaN in
-#: the forward or backward pass.
+#: 填充类别（padded classes）的 logits 占位值。取有限值，防止前向或反向传播中
+#: 出现 0 · log p 导致 NaN。
 NEG = -1e9
 
 
 def class_mask(n_classes: torch.Tensor, width: int) -> torch.Tensor:
-    """[B, width] bool: True for the row's merged classes 0 .. n_classes - 1."""
+    """[B, width] bool：对每行的合并类别 0 .. n_classes - 1 为 True。"""
     return torch.arange(width, device=n_classes.device)[None, :] < n_classes[:, None]
 
 
 def masked_log_softmax(logits: torch.Tensor, n_classes: torch.Tensor) -> torch.Tensor:
-    """fp32 log-softmax over each row's first ``n_classes`` logits; padded classes get ~-1e9.
+    """对每行前 ``n_classes`` 个 logits 计算 fp32 log-softmax；填充类别约为 -1e9。
 
-    Use it in the pre-pass too, so π_prox and π_θ mask alike.
+    pre-pass 中也应使用此函数，以确保 π_prox 与 π_θ 的掩码方式完全一致。
     """
     m = class_mask(n_classes, logits.shape[-1])
     return torch.log_softmax(logits.float().masked_fill(~m, NEG), dim=-1)
 
 
 def logp_of(logits: torch.Tensor, n_classes: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
-    """log π(action) per row (the pre-pass's π_prox)."""
+    """每行的 log π(action)（用于 pre-pass 的 π_prox）。"""
     lp = masked_log_softmax(logits, n_classes)
     return lp.gather(1, action.long()[:, None]).squeeze(1)
 
 
 @dataclass(frozen=True)
 class LossCfg:
-    clip: float = 0.2  # ratio clip around π_prox
-    is_clamp: float = 2.0  # max of the IS weight π_prox / π_behav
-    dual_clip: float = 3.0  # dual-clip c for negative advantages
-    vf_coef: float = 0.5  # value loss = vf_coef · (V - target)²
-    # The value-loss coefficient of run (out-of-combat) rows; None: `vf_coef`. Run rows
-    # are about 12% of a lane's rows, so their critic gets that share of the value
-    # gradient; this weights them on their own. Stats keep `vf_coef` on every row.
+    clip: float = 0.2  # 围绕 π_prox 的比率裁剪阈值
+    is_clamp: float = 2.0  # IS weight（π_prox / π_behav）的截断上限
+    dual_clip: float = 3.0  # 负 advantage 的 Dual-Clip 系数 c
+    vf_coef: float = 0.5  # 价值损失 = vf_coef · (V - target)²
+    # run（非战斗）行的价值损失系数；None 表示复用 `vf_coef`。run 行约占 lane 总行数的
+    # 12%，因此其 Critic 仅分得相应比例的价值梯度；此项允许单独加权。统计指标仍对所有行
+    # 统一使用 `vf_coef`。
     vf_coef_run: float | None = None
 
 
-#: `LossRows` columns that may be None.
+#: `LossRows` 中允许为 None 的列。
 _OPTIONAL_ROWS = ("teacher", "floor_p", "floor_w")
 
 
 @dataclass(eq=False)
 class LossRows:
-    """Per-row loss inputs of one micro-chunk (all length-B tensors on one device).
+    """单个 micro-chunk 的逐行 loss 输入（均为同一设备上的长度 B 张量）。
 
-    ``adv`` is the normalised advantage (`AlgoState.normalize`) and ``target``
-    the value target; both may be NaN outside ``pi`` and ``v``. ``beta`` and
-    ``ks`` are `IterSchedule.beta_rows` / `ks_rows`. ``teacher`` is [B, A]
-    (`pad_ragged`), NaN on rows without a teacher; None when no row has one.
-    ``floor_p`` is `IterSchedule.floor_rows` and ``floor_w`` its coefficient per
-    row; None when the floor is off.
+    ``adv`` 是归一化后的 advantage（`AlgoState.normalize`），``target`` 是价值目标；
+    在 ``pi`` 和 ``v`` 之外的位置允许为 NaN。``beta`` 和 ``ks`` 分别来自
+    `IterSchedule.beta_rows` / `ks_rows`。``teacher`` 形状为 [B, A]（`pad_ragged`），
+    无 teacher 的行为 NaN；所有行均无 teacher 时为 None。``floor_p`` 来自
+    `IterSchedule.floor_rows`，``floor_w`` 为其逐行系数；未开启概率下限时均为 None。
     """
 
     n_classes: torch.Tensor  # int64
     action: torch.Tensor  # int64
-    lp_prox: torch.Tensor  # float32, from the update-start pre-pass
-    lp_behav: torch.Tensor  # float32, the acting policy's
+    lp_prox: torch.Tensor  # float32，来自更新开始前的 pre-pass
+    lp_behav: torch.Tensor  # float32，来自行动策略
     adv: torch.Tensor  # float32
     target: torch.Tensor  # float32
-    pi: torch.Tensor  # bool: PPO, entropy bonus and statistics rows
-    v: torch.Tensor  # bool: value-loss and teacher-term rows (trained rows)
-    beta: torch.Tensor  # float32: entropy coefficient
-    ks: torch.Tensor  # float32: teacher-term weight λ_KS
-    dtype: torch.Tensor  # int64: decision type
+    pi: torch.Tensor  # bool：参与 PPO、熵奖励与策略统计的行
+    v: torch.Tensor  # bool：参与价值损失与 teacher 项的行（训练行）
+    beta: torch.Tensor  # float32：熵系数
+    ks: torch.Tensor  # float32：teacher 项权重 λ_KS
+    dtype: torch.Tensor  # int64：决策类型
     teacher: torch.Tensor | None = None  # float32 [B, A]
-    # GH #1541's probability floor: p per row (0 = none) and its coefficient.
-    # None (both): no row is floored.
+    # GH #1541 概率下限：每行的下限值 p（0 表示不启用）及其系数。
+    # 两者均为 None 时表示没有任何行启用概率下限。
     floor_p: torch.Tensor | None = None  # float32
     floor_w: torch.Tensor | None = None  # float32
 
     @classmethod
     def from_numpy(cls, device: Any = "cpu", **cols: Any) -> LossRows:
-        """Build from numpy columns (same names as the fields)."""
+        """从 numpy 列构建（关键字参数名与字段名一致）。"""
         dt = {
             "n_classes": torch.int64,
             "action": torch.int64,
@@ -875,7 +856,7 @@ class LossRows:
                 out[k] = None
                 continue
             h = torch.as_tensor(np.asarray(x), dtype=dt.get(k, torch.float32))
-            if torch.device(device).type == "cuda":  # no host sync (see update.upload)
+            if torch.device(device).type == "cuda":  # 无主机同步（见 update.upload）
                 out[k] = h.pin_memory().to(device, non_blocking=True)
             else:
                 out[k] = h.to(device)
@@ -900,8 +881,8 @@ class LossRows:
 
 @dataclass(eq=False)
 class LossOut:
-    loss: torch.Tensor  # scalar, for backward
-    stats: dict[str, torch.Tensor]  # detached sums (see `stats_means`)
+    loss: torch.Tensor  # 标量，用于反向传播
+    stats: dict[str, torch.Tensor]  # 已 detach 的求和统计项（见 `stats_means`）
     denom: float
 
 
@@ -909,7 +890,7 @@ _COMBAT_IDS: dict[str, torch.Tensor] = {}
 
 
 def _combat_ids(device: torch.device) -> torch.Tensor:
-    """`contracts.COMBAT_DTYPES` as an int64 tensor on `device` (cached)."""
+    """将 `contracts.COMBAT_DTYPES` 转为 `device` 上的 int64 张量（带缓存）。"""
     key = str(device)
     t = _COMBAT_IDS.get(key)
     if t is None:
@@ -928,32 +909,29 @@ def ppo_losses(
     cfg: LossCfg = LossCfg(),
     n_types: int = N_TYPES,
 ) -> LossOut:
-    """The update's loss on one micro-chunk (§6 Objective, Values, Entropy; §7 Loss).
+    """计算单个 micro-chunk 上的更新损失（§6 Objective、Values、Entropy；§7 Loss）。
 
-    Every term is a sum over its rows divided by ``denom``: the number of
-    trained rows in the whole minibatch, over all ranks (default: this chunk's
-    ``rows.v`` count). The summed gradients of all chunks and ranks are then
-    the gradient of the minibatch mean.
+    每一项均为其对应行上的求和再除以 ``denom``：即整个 minibatch 在所有 rank 上的
+    训练行总数（默认为当前 chunk 中 ``rows.v`` 的行数）。这样将所有 chunk 与 rank
+    的梯度求和后，即得到 minibatch 均值的梯度。
 
-    - value: ``vf_coef · (V - target)²`` on ``v`` rows, no value clipping
-      (``vf_coef_run`` instead on run rows when it is set; the value stats keep
-      ``vf_coef`` on every row, so they compare across settings);
-    - PPO (``pi`` rows): ratio = π_θ/π_prox clipped at ``clip``, times the IS
-      weight π_prox/π_behav clamped at ``is_clamp``, dual-clipped at
-      ``dual_clip · A`` for A < 0;
-    - entropy bonus (``pi`` rows): β · H / log(n_classes) over merged classes;
-    - teacher term (``v`` rows with ks > 0 and a teacher):
-      λ_KS · KL(π_T ‖ π_S). Its gradient equals the U0 cross-entropy H(π_T, π_S).
-    - probability floor (``pi`` rows with floor_p > 0, GH #1541):
-      floor_w · Σ_a max(0, log floor_p − log π(a)) over the row's classes.
+    - value：在 ``v`` 行上计算 ``vf_coef · (V - target)²``，不做 value clipping
+      （若设置了 ``vf_coef_run``，则在 run 行上改用该系数；价值统计项仍对所有行
+      统一使用 ``vf_coef``，以便在不同配置间对比）；
+    - PPO（``pi`` 行）：比率 ratio = π_θ/π_prox 按 ``clip`` 裁剪，乘以截断在
+      ``is_clamp`` 以内的 IS weight（π_prox/π_behav），并对 A < 0 施加
+      ``dual_clip · A`` 的 Dual-Clip；
+    - 熵奖励（``pi`` 行）：在合并类别上计算 β · H / log(n_classes)；
+    - teacher 项（``v`` 行中 ks > 0 且存在 teacher 的行）：
+      λ_KS · KL(π_T ‖ π_S)，其梯度等价于 U0 交叉熵 H(π_T, π_S)；
+    - 概率下限（``pi`` 行中 floor_p > 0 的行，GH #1541）：
+      在该行所有有效类别上计算 floor_w · Σ_a max(0, log floor_p − log π(a))。
 
-    ``policy_on=False`` (V-warm) returns the value loss only; ``logits`` may
-    then be None. Rows outside ``v`` are inert: their inputs (logits, value and
-    every column) are replaced before use, so even NaN cannot reach the loss,
-    the stats or the gradient with respect to ``logits`` and ``value``. Keep
-    such rows out of minibatches anyway: a NaN inside the net still poisons
-    its weight gradients. Raises ValueError if a used row has n_classes < 2
-    or an action outside it.
+    ``policy_on=False``（V-warm 阶段）仅返回价值损失；此时 ``logits`` 可为 None。
+    ``v`` 之外的行处于惰性状态：其输入（logits、value 及各列）在使用前均被替换，
+    因此即使含 NaN 也不会流入 loss、统计项或关于 ``logits`` 和 ``value`` 的梯度。
+    不过仍应避免将此类行放入 minibatch：网络前向内部产生的 NaN 依然会污染权重梯度。
+    若有效行出现 n_classes < 2 或 action 越界，则抛出 ValueError。
     """
     v_m = rows.v.bool()
     pi_m = rows.pi.bool() & v_m
@@ -975,7 +953,7 @@ def ppo_losses(
         "n_v": vmf.sum().detach(),
         "vloss": vl_rows.sum().detach(),
     }
-    with torch.no_grad():  # the value loss per decision type (stats only)
+    with torch.no_grad():  # 按决策类型的价值损失（仅用于统计）
         dv = torch.where(v_m, rows.dtype.long(), torch.zeros_like(rows.dtype.long()))
         st["n_v_t"] = torch.zeros(n_types, device=vt.device).index_add_(0, dv, vmf)
         st["vloss_t"] = torch.zeros(n_types, device=vt.device).index_add_(0, dv, vl_rows)
@@ -1001,7 +979,7 @@ def ppo_losses(
     lp = lp_all.gather(1, act[:, None]).squeeze(1)
     pim = pi_m.float()
 
-    # PPO, decoupled (Hilton et al. 2021) with dual clip (Ye et al. 2020).
+    # 解耦 PPO（Hilton et al. 2021）结合 Dual-Clip（Ye et al. 2020）。
     lpp = torch.where(pi_m, rows.lp_prox.float(), zero)
     lpb = torch.where(pi_m, rows.lp_behav.float(), zero)
     a = torch.where(pi_m, rows.adv.float(), zero)
@@ -1017,14 +995,14 @@ def ppo_losses(
     surr = torch.where(use_dual, dual, surr)
     pl_rows = -(w * surr) * pim
 
-    # Entropy over merged classes, normalised by log(n_classes) into [0, 1].
+    # 合并类别上的熵，除以 log(n_classes) 归一化到 [0, 1]。
     p_all = lp_all.exp()
     h = -(torch.where(cmask, p_all * lp_all, torch.zeros_like(lp_all))).sum(-1)
     hn = (h / torch.log(nc.float())).clamp(0.0, 1.0)
     beta = torch.where(pi_m, rows.beta.float(), zero)
     eb_rows = beta * hn * pim
 
-    # Teacher term: λ_KS · KL(π_T ‖ π_S) on trained rows with a teacher.
+    # Teacher 项：在带有 teacher 的训练行上计算 λ_KS · KL(π_T ‖ π_S)。
     ks_w = torch.where(v_m, rows.ks.float(), zero)
     if rows.teacher is not None:
         if rows.teacher.shape != logits.shape:
@@ -1043,7 +1021,7 @@ def ppo_losses(
     tkf = t_ok.float()
     ks_rows = ks_w * kl_rows * tkf
 
-    # Probability floor: a hinge on log π of each class below floor_p.
+    # 概率下限：对低于 floor_p 的每个类别在 log π 上施加 hinge 惩罚。
     if rows.floor_p is not None and rows.floor_w is not None:
         fp = torch.where(pi_m, rows.floor_p.float(), zero)
         fw = torch.where(pi_m, rows.floor_w.float(), zero)
@@ -1059,7 +1037,7 @@ def ppo_losses(
     loss = vloss + (pl_rows.sum() - eb_rows.sum() + ks_rows.sum() + fl_rows.sum()) / denom
 
     with torch.no_grad():
-        k3 = (ratio - 1.0) - d  # KL(π_prox ‖ π_θ) estimate at the taken action
+        k3 = (ratio - 1.0) - d  # 在所选动作处的 KL(π_prox ‖ π_θ) 估计值
         dt = torch.where(pi_m, rows.dtype.long(), torch.zeros_like(rows.dtype.long()))
         st.update(
             {
@@ -1078,7 +1056,7 @@ def ppo_losses(
                 "ks_kl": (kl_rows * tkf).sum(),
                 "ks_ce": (ce_rows * tkf).sum(),
                 "ks_loss": ks_rows.sum(),
-                # The teacher term per type bin (the trained rows' bins, like vloss_t).
+                # 按类型分桶的 teacher 项统计（使用训练行分桶，同 vloss_t）。
                 "n_ks_t": torch.zeros(n_types, device=vt.device).index_add_(0, dv, tkf),
                 "ks_kl_t": torch.zeros(n_types, device=vt.device).index_add_(0, dv, kl_rows * tkf),
                 "n_fl": flf.sum(),
@@ -1093,12 +1071,11 @@ def ppo_losses(
 
 
 def stats_means(sums: Mapping[str, Any]) -> dict[str, Any]:
-    """Means of `ppo_losses` stats summed over chunks, minibatches and ranks.
+    """将跨 chunk、minibatch 和 rank 求和后的 `ppo_losses` 统计量转为均值。
 
-    Scalar sums are divided by their row counts (n_v, n_pi or n_ks); the
-    per-type vectors (``*_t``) by n_pi_t (``vloss_t`` by n_v_t, ``ks_kl_t`` by
-    n_ks_t), NaN where a type
-    had no rows.
+    标量和分别除以其对应的行数（n_v、n_pi 或 n_ks）；按类型向量（``*_t``）
+    除以 n_pi_t（其中 ``vloss_t`` 除以 n_v_t，``ks_kl_t`` 除以 n_ks_t），
+    无样本的类型填 NaN。
     """
 
     def f(x: Any) -> np.ndarray:
@@ -1132,12 +1109,12 @@ def stats_means(sums: Mapping[str, Any]) -> dict[str, Any]:
                 if k in sums:
                     out[k] = np.where(cnt > 0, f(sums[k]) / cnt, np.nan)
         out["n_pi_t"] = cnt
-    if "n_ks_t" in sums and "ks_kl_t" in sums:  # per type over the teacher-term rows
+    if "n_ks_t" in sums and "ks_kl_t" in sums:  # 按类型统计 teacher 项行的均值
         cnt = f(sums["n_ks_t"])
         with np.errstate(invalid="ignore", divide="ignore"):
             out["ks_kl_t"] = np.where(cnt > 0, f(sums["ks_kl_t"]) / cnt, np.nan)
         out["n_ks_t"] = cnt
-    if "n_v_t" in sums and "vloss_t" in sums:  # per type over the value rows (n_v_t)
+    if "n_v_t" in sums and "vloss_t" in sums:  # 按类型统计价值行的均值（n_v_t）
         cnt = f(sums["n_v_t"])
         with np.errstate(invalid="ignore", divide="ignore"):
             out["vloss_t"] = np.where(cnt > 0, f(sums["vloss_t"]) / cnt, np.nan)
@@ -1152,10 +1129,10 @@ def entropy_by_type(
     mask: torch.Tensor,
     n_types: int = N_TYPES,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Raw entropy (nats) summed per decision type over ``mask`` rows, and the row counts.
+    """按决策类型累加 ``mask`` 行的原始熵（单位：nat）及对应的行数。
 
-    Feed it the pre-pass logits of student-acted trained rows; sum both over
-    ranks; their ratio is the per-type mean for `EntropyCollapse.update`.
+    传入 student 执行的训练行的 pre-pass logits，并在各 rank 间对两者求和；
+    其比值即为供 `EntropyCollapse.update` 使用的按类型平均熵。
     """
     m = mask.bool()
     nc = torch.where(m, n_classes.long(), torch.full_like(n_classes.long(), 2))
@@ -1175,10 +1152,10 @@ def probe_kl(
     n_classes: torch.Tensor,
     mask: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact KL(π_prox ‖ π_θ) over merged classes, summed over ``mask`` rows, and the count.
+    """在合并类别上计算 ``mask`` 行的精确 KL(π_prox ‖ π_θ) 之和及行数。
 
-    ``mask`` = the probe's student-acted rows. The mean (sum / count over all
-    ranks) feeds `KLControl.stop` after each epoch and `KLControl.update`.
+    ``mask`` 为 probe 中由 student 执行的行。跨所有 rank 汇总后的均值（总和 / 总行数）
+    用于在每个 epoch 结束后调用 `KLControl.stop`，并在迭代末尾调用 `KLControl.update`。
     """
     m = mask.bool()
     nc = torch.where(m, n_classes.long(), torch.full_like(n_classes.long(), 2))
@@ -1194,14 +1171,14 @@ def probe_kl(
     return (kl * mf).sum(), mf.sum()
 
 
-# ── minibatch strata (§6 Batches) ────────────────────────────────────────
+# ── Minibatch 分层（§6 Batches） ─────────────────────────────────────────
 
 
 def length_strata(n_tok: np.ndarray, n_strata: int = 384) -> list[np.ndarray]:
-    """The rows (indices into ``n_tok``) sorted by token length and cut into ``n_strata``.
+    """按 Token 长度对行索引（指向 ``n_tok``）排序并切分为 ``n_strata`` 层（strata）。
 
-    For 131,072 rows: 384 strata of 341 or 342 rows. Build them over the
-    iteration's trained rows only.
+    对于 131,072 行：切分为 384 个 strata，每层 341 或 342 行。仅在本轮迭代的
+    训练行上构建。
     """
     order = np.argsort(np.asarray(n_tok), kind="stable")
     return list(np.array_split(order, n_strata))
@@ -1216,12 +1193,12 @@ def epoch_minibatches(
     per_mb: int = 24,
     world: int = 3,
 ) -> list[list[list[np.ndarray]]]:
-    """One epoch's minibatches: ``mbs[i][rank]`` is that rank's list of strata.
+    """生成单个 epoch 的 minibatch 划分：``mbs[i][rank]`` 是该 rank 负责的 strata 列表。
 
-    Each minibatch is ``per_mb`` random strata (``per_mb / world`` per rank),
-    redrawn every epoch from (seed, it, epoch), so every rank draws the same.
-    Every row appears exactly once per epoch. Pad each stratum on its own
-    (it is one micro-chunk): `padding_ratio` of the strata is then the cost.
+    每个 minibatch 由随机抽取的 ``per_mb`` 个 strata 组成（每个 rank 分得
+    ``per_mb / world`` 个），每个 epoch 根据 (seed, it, epoch) 重新打乱，保证
+    所有 rank 抽样结果完全一致。每行在每个 epoch 中恰好出现一次。每个 stratum
+    单独 padding（作为一个 micro-chunk），此时 `padding_ratio` 即反映其 padding 开销。
     """
     if per_mb % world:
         raise ValueError(f"per_mb {per_mb} is not a multiple of world {world}")
@@ -1237,13 +1214,13 @@ def epoch_minibatches(
 
 
 def probe_strata(n_strata: int, *, seed: int, it: int, k: int = 24) -> np.ndarray:
-    """The KL probe of iteration ``it``: ``k`` strata (8,192 rows at 131,072), fixed for its epochs."""
+    """迭代 ``it`` 的 KL probe：抽取 ``k`` 个 strata（131,072 行时约 8,192 行），在该迭代的所有 epoch 中固定不变。"""
     rng = np.random.default_rng([seed, it, 1])
     return np.sort(rng.choice(n_strata, size=min(k, n_strata), replace=False))
 
 
 def padding_ratio(n_tok: np.ndarray, groups: Iterable[np.ndarray]) -> float:
-    """Padded tokens / real tokens when each group is padded to its own longest row."""
+    """当每组各自 padding 至组内最长行时，计算填充后总 Token 数与真实 Token 数之比。"""
     nt = np.asarray(n_tok, np.int64)
     real = padded = 0
     for g in groups:
@@ -1254,19 +1231,17 @@ def padding_ratio(n_tok: np.ndarray, groups: Iterable[np.ndarray]) -> float:
     return padded / real if real else 1.0
 
 
-# ── EMA of the weights ───────────────────────────────────────────────────
+# ── 权重的 EMA ───────────────────────────────────────────────────────────
 
 
 class Ema:
-    """Shadow copies of a state dict at each decay, updated once per iteration (§6 EMA).
+    """按不同衰减率维护 state dict 的影子副本，每次迭代更新一次（§6 EMA）。
 
-    ``shadow ← d · shadow + (1 - d) · weights`` for floating tensors; other
-    tensors (counters) are copied, and so are the `copy` keys: buffers such as
-    E2ENet's frozen `prior`, which an average would shrink toward the value a
-    restart replaced (review finding NT-2). 0.996 and 0.999 average over ~33M
-    and ~131M decisions at 131,072 per iteration. Shadows of float tensors are
-    at least fp32 and live on the device of the first state dict. Save
-    `state_dict` with the run.
+    对浮点张量执行 ``shadow ← d · shadow + (1 - d) · weights``；其余张量（如计数器）
+    以及 `copy` 指定的键直接拷贝——例如 E2ENet 中冻结的 `prior` buffer，若参与平均
+    会向重启替换前的旧值衰减（review finding NT-2）。在每次迭代 131,072 条决策下，
+    0.996 与 0.999 分别对应约 33M 与 131M 条决策的滑动平均。浮点张量的影子至少以
+    fp32 精度保存，并驻留在首个 state dict 所在的设备上。随训练保存 `state_dict`。
     """
 
     def __init__(
@@ -1311,8 +1286,8 @@ class Ema:
 
     @torch.no_grad()
     def copy_from(self, state: Mapping[str, torch.Tensor]) -> None:
-        """Copy the `copy` keys of `state` into every shadow (after a load: a restart
-        that filled the prior must not export the old one before the next update)."""
+        """将 `state` 中的 `copy` 键同步到每个影子副本（加载后调用：重启填充新 prior 后，
+        不能在下次更新前导出旧 prior）。"""
         for sh in self.shadows.values():
             for k in self.copy_keys:
                 sh[k].copy_(state[k].detach().to(device=sh[k].device, dtype=sh[k].dtype))
@@ -1328,7 +1303,7 @@ class Ema:
         self.shadows = {k: dict(v) for k, v in d["shadows"].items()}
 
 
-# ── optimizer (§6 Optimizer) ─────────────────────────────────────────────
+# ── 优化器（§6 Optimizer） ───────────────────────────────────────────────
 
 
 def param_groups(
@@ -1340,15 +1315,13 @@ def param_groups(
     lr_input: float | None = None,
     input_roots: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
-    """AdamW groups by parameter name: "trunk" (everything else) and "value".
+    """按参数名划分 AdamW 参数组："trunk"（其余所有参数）和 "value"。
 
-    The trunk side is the ID table, stems, trunk and policy heads; the value
-    module's parameters are those whose name starts with a ``value_prefixes``
-    entry. With ``lr_input`` set, a third group "input" comes first: the
-    parameters whose top-level name (the part before the first ".") is in
-    ``input_roots`` (`ppo.e2e.net.INPUT_ROOTS`), split off the trunk side. Every
-    trainable parameter lands in exactly one group (shared tensors once, under
-    their first name). Each group keeps its ``base_lr`` for `set_lr`.
+    trunk 侧包括 ID 表、stem、主干和策略头；价值模块参数指名称以 ``value_prefixes``
+    中任意前缀开头的参数。当设置 ``lr_input`` 时，会在最前面拆分出第三个组 "input"：
+    即顶层名称（首个 "." 之前的部分）位于 ``input_roots``（`ppo.e2e.net.INPUT_ROOTS`）
+    中的原 trunk 侧参数。每个可训练参数恰好归入一个组（共享张量仅按首次出现的名称计入
+    一次）。每个组都保留 ``base_lr`` 供 `set_lr` 使用。
     """
     pre = tuple(value_prefixes)
     roots = frozenset(input_roots) if lr_input is not None else frozenset()
@@ -1388,10 +1361,10 @@ def make_optimizer(
     weight_decay: float = 1e-4,
     **adamw: Any,
 ) -> torch.optim.AdamW:
-    """One AdamW (weight decay 1e-4) over `param_groups`, at the cfg's base lrs.
+    """在 `param_groups` 上以 cfg 的基础学习率创建一个 AdamW 优化器（默认 weight decay 1e-4）。
 
-    A group at lr 0 does not move: AdamW scales both its step and its decoupled
-    weight decay by the lr (`ScheduleCfg.lr_input`'s adapt phase freezes the trunk so).
+    lr 为 0 的参数组不会发生更新：AdamW 会用 lr 同时缩放步长与解耦权重衰减
+    （`ScheduleCfg.lr_input` 的 adapt 阶段正是借此冻结 trunk）。
     """
     groups = param_groups(
         model,
@@ -1412,13 +1385,13 @@ def load_opt_state(
     *,
     input_roots: Sequence[str] = (),
 ) -> None:
-    """`opt.load_state_dict(saved)`, also across a change of `param_groups`' layout.
+    """执行 `opt.load_state_dict(saved)`，同时兼容 `param_groups` 布局的变化。
 
-    Optimizer state is keyed by position in the flat, group-ordered parameter list,
-    so a state saved with 2 groups ("trunk", "value") cannot load into 3 ("input",
-    "trunk", "value") or back. Then every saved position is mapped to its parameter
-    (the saved layout rebuilt from ``model`` and ``input_roots``) and the state moves
-    to that parameter's position in ``opt``; the groups keep ``opt``'s settings.
+    优化器状态以展平、按组排序后的参数位置为键，因此用 2 组（"trunk"、"value"）
+    保存的状态无法直接加载到 3 组（"input"、"trunk"、"value"）中，反之亦然。
+    此时根据 ``model`` 与 ``input_roots`` 重建保存时的分组布局，将每个保存位置映射
+    回对应参数对象，再把状态迁移到该参数在 ``opt`` 中的新位置；参数组保留 ``opt``
+    当前的超参数配置。
     """
     have = [g.get("name") for g in opt.param_groups]
     was = [g.get("name") for g in saved["param_groups"]]
@@ -1462,9 +1435,9 @@ def load_opt_state(
 
 
 def set_lr(opt: torch.optim.Optimizer, frac: float) -> dict[str, float]:
-    """Set every group's lr to ``base_lr · frac`` (``sched.lr_frac``); return them, read back.
+    """将每个参数组的 lr 设为 ``base_lr · frac``（``sched.lr_frac``），并回读返回。
 
-    Log the returned values (`IterSchedule.log_fields(applied=...)`).
+    返回的值应记入日志（`IterSchedule.log_fields(applied=...)`）。
     """
     out: dict[str, float] = {}
     for i, g in enumerate(opt.param_groups):
@@ -1474,10 +1447,10 @@ def set_lr(opt: torch.optim.Optimizer, frac: float) -> dict[str, float]:
 
 
 def clip_and_step(opt: torch.optim.Optimizer, max_norm: float = 1.0) -> torch.Tensor:
-    """One clip_grad_norm over every parameter with a gradient, then one step.
+    """对所有带有梯度的参数执行一次 clip_grad_norm，然后执行一步优化器更新。
 
-    Call it once per minibatch, after the gradients of all chunks are
-    accumulated and all-reduced. Returns the pre-clip norm (a tensor, no sync).
+    每个 minibatch 在所有 chunk 的梯度累积并完成 all-reduce 之后调用一次。
+    返回裁剪前的梯度范数（张量形式，不触发同步）。
     """
     params = [p for g in opt.param_groups for p in g["params"] if p.grad is not None]
     gn = torch.nn.utils.clip_grad_norm_(params, max_norm)
@@ -1485,11 +1458,11 @@ def clip_and_step(opt: torch.optim.Optimizer, max_norm: float = 1.0) -> torch.Te
     return gn
 
 
-# ── state for state.pt ───────────────────────────────────────────────────
+# ── state.pt 持久化状态 ──────────────────────────────────────────────────
 
 
 def _pack(a: np.ndarray) -> dict[str, Any]:
-    """A numpy array as types ``torch.load(weights_only=True)`` accepts."""
+    """将 numpy 数组封装为 ``torch.load(weights_only=True)`` 可接受的类型。"""
     a = np.ascontiguousarray(a)
     if a.dtype.kind not in "biuf":
         raise TypeError(f"cannot pack dtype {a.dtype}")
@@ -1502,18 +1475,16 @@ def _unpack(d: Mapping[str, Any]) -> np.ndarray:
 
 
 class AlgoState:
-    """Every piece of learner algorithm state that must survive a restart (``state.pt``).
+    """所有需要跨重启持久化的 learner 算法状态（``state.pt``）。
 
-    Holds the clocks (iteration, decisions, λ_KS hold and pass), the KL
-    factor, the entropy-collapse counters, the per-type advantage moments and
-    the hold-back queue. `to_dict` returns only types that
-    ``torch.load(weights_only=True)`` reads back; save it between iterations
-    (after `end`). EMA shadows, weights and the optimizer are saved by the
-    learner (`Ema.state_dict`). A resumed session calls ``hold.resume()``
-    (`HoldBack`).
+    保存时钟（迭代轮次、决策数、λ_KS 保持与通过状态）、KL 因子、熵坍塌计数器、
+    按决策类型的 advantage 矩以及 hold-back 队列。`to_dict` 仅返回能被
+    ``torch.load(weights_only=True)`` 读回的类型；应在两次迭代之间（`end` 之后）
+    保存。EMA 影子、模型权重与优化器状态由 learner 另行保存（`Ema.state_dict`）。
+    恢复会话需调用 ``hold.resume()``（见 `HoldBack`）。
 
-    VERSION 2 added the advantage moments' per-type row counts, the clocks'
-    ``ks_passed`` and the held rows' ``waited``; a version-1 state is refused.
+    VERSION 2 新增了 advantage 矩的按类型行数计数、时钟的 ``ks_passed`` 以及
+    暂存行的 ``waited``；拒绝加载 version 1 的状态。
     """
 
     VERSION = 2
@@ -1545,14 +1516,14 @@ class AlgoState:
         self.hold = HoldBack(hold_iters)
         self.sched: IterSchedule | None = None
         self._normalized = False
-        # The advantage filter's running max |advantage| (`adv_filter_keep`); None
-        # until a filtered update has run, and then saved under "adv_max".
+        # advantage 过滤器的滑动最大 |advantage|（`adv_filter_keep`）；在执行过
+        # 过滤更新之前为 None，之后以 "adv_max" 键持久化。
         self.adv_max: float | None = None
 
-    # The iteration protocol (see the module docstring).
+    # 单次迭代协议（见模块文档字符串）。
 
     def begin(self, n_collected: int, t_wall: float) -> IterSchedule:
-        """Count the batch's stored rows, then fix this update's schedule."""
+        """累计本批次存储的决策行数，并确定本次更新的 schedule。"""
         if self.sched is not None:
             raise RuntimeError("end() the previous iteration first")
         self.clocks.decisions += int(n_collected)
@@ -1571,9 +1542,9 @@ class AlgoState:
         )
 
     def normalize(self, table: Mapping[str, Any], ret: Returns) -> np.ndarray:
-        """Normalised advantages of ``ret.pi`` rows (NaN elsewhere); updates the moments once.
+        """计算 ``ret.pi`` 行的归一化 advantage（其余为 NaN），并更新一次矩统计。
 
-        The rows' ``is_combat`` picks the family pool of a type still warming up (`AdvNorm`).
+        使用行的 ``is_combat`` 为尚在预热期的决策类型选择对应大类池（见 `AdvNorm`）。
         """
         if self._normalized:
             raise RuntimeError("normalize() runs once per iteration")
@@ -1583,8 +1554,8 @@ class AlgoState:
         )
 
     def filter_rows(self, ret: Returns, frac: float) -> tuple[np.ndarray, float]:
-        """The trained rows the advantage filter keeps and its threshold (`adv_filter_keep`);
-        advances the running maximum. Call it once per iteration, after `normalize`."""
+        """返回 advantage 过滤器保留的训练行及阈值（`adv_filter_keep`），并推进滑动最大值。
+        每次迭代应在 `normalize` 之后调用一次。"""
         keep, a_max, eta = adv_filter_keep(ret.adv, ret.trained, self.adv_max, frac=frac)
         if math.isfinite(a_max):
             self.adv_max = a_max
@@ -1598,7 +1569,7 @@ class AlgoState:
         probe_kl: float | None = None,
         entropy_per_type: np.ndarray | None = None,
     ) -> dict[str, Any]:
-        """Close the iteration: carry held rows, adapt m, count collapses, advance ``it``."""
+        """结束本次迭代：暂存未释放行、自适应更新 m、统计熵坍塌并递增 ``it``。"""
         s = self.sched
         if s is None:
             raise RuntimeError("begin() first")
@@ -1610,7 +1581,7 @@ class AlgoState:
         self.sched = None
         return {"kl_m_before": m0, "kl_m": m1, "collapsed_types": fired.tolist()}
 
-    # Serialisation.
+    # 序列化。
 
     def to_dict(self) -> dict[str, Any]:
         if self.sched is not None:
@@ -1628,14 +1599,14 @@ class AlgoState:
             "adv": self.adv.to_dict(),
             "hold": self.hold.to_dict(),
         }
-        # Optional, so a state no filtered update touched equals an older one's.
+        # 可选字段，保证未经任何过滤更新修改的状态与旧版格式完全一致。
         if self.adv_max is not None:
             d["adv_max"] = float(self.adv_max)
         return d
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any], cfg: ScheduleCfg | None = None) -> AlgoState:
-        """Restore a saved state. ``cfg`` overrides the saved schedule constants (a deliberate change)."""
+        """恢复已保存的状态。传入 ``cfg`` 可覆盖已保存的 schedule 常量（用于有意调整配置）。"""
         if int(d["version"]) != cls.VERSION:
             raise ValueError(f"state version {d['version']}, this code reads {cls.VERSION}")
         s = cls(
@@ -1647,8 +1618,8 @@ class AlgoState:
         )
         s.clocks = Clocks.from_dict(d["clocks"])
         s.kl = KLControl.from_dict(d["kl"])
-        # A resume under a narrower [kl_m_min, kl_m_max] (a deliberate lr change)
-        # starts m inside it; otherwise the closed-form lr check refuses the row.
+        # 当在更窄的 [kl_m_min, kl_m_max] 下恢复（有意调整学习率范围）时，将 m 钳位至
+        # 区间内，否则闭式学习率校验会拒绝该行。
         s.kl.m = min(s.cfg.kl_m_max, max(s.cfg.kl_m_min, s.kl.m))
         s.collapse = EntropyCollapse.from_dict(d["collapse"])
         s.adv = AdvNorm.from_dict(d["adv"])

@@ -1,63 +1,53 @@
-"""The e2e rollout worker: `n_envs` env slots of `ppo.e2e.env.E2EEnv`, tokenized on the CPU.
+"""e2e rollout worker：管理 `n_envs` 个 `ppo.e2e.env.E2EEnv` 环境槽位（env slots），并在 CPU 上执行 tokenization。
 
-Each slot plays segments back to back. `ppo.e2e.practice.SegmentSource` picks
-the next one: a practice segment (plan §3.3) when the slot is a practice slot
-at the learner's decision clock and a cell is active, else a full campaign
-run (`E2EEnv(seed)`, which builds its run with `ppo.e2e.factory.new_run`).
-Full runs feed the worker's practice queues. Every slot has its own
-`SegmentSource` over the worker's one `PracticeQueues`, so each slot keeps its
-own run-seed sequence.
+每个槽位连续游玩各个 segment。由 `ppo.e2e.practice.SegmentSource` 决定下一个 segment：
+当该槽位在 learner 的决策时钟下属于 practice slot 且存在激活的 cell 时，运行 practice
+segment（plan §3.3）；否则运行完整 campaign 对局（`E2EEnv(seed)`，内部通过
+`ppo.e2e.factory.new_run` 构造对局）。完整对局会向 worker 的 practice 队列输送捕获快照。
+每个槽位拥有各自绑定到 worker 共享 `PracticeQueues` 上的 `SegmentSource`，从而各自维护
+独立的 run-seed 序列。
 
-Protocol on the worker's duplex pipe (spawn context; worker code lives here,
-never in `python -c`):
+worker 双工管道（duplex pipe）通信协议（使用 spawn 上下文；worker 代码驻留于此模块，
+绝不放在 `python -c` 中）：
 
-* worker -> learner: `("obs", wid, meta, r_prev, rows, extra, ends)`. One
-  stored decision per env slot, every round. `meta[i]` is `META_COLS` (int64);
-  `r_prev[i]` is the reward the env just assigned to the same segment's row
-  `t - 1` (`E2EDecision.reward`; ignored at `t == 0`). `rows` is the round's
-  `contracts` row batch (SCHEMA.md section 9), built by WP3b's tokenizer
-  (`tokens.encode`, `tokens.row_batch`): `run_uid` is the segment uid below,
-  `t` the row's index in its segment, `cell` the practice cell, `bootstrap`
-  a practice segment's value-only end row; the acting-time fields keep their
-  defaults (the learner fills them). The combat S_ctx block carries the
-  combat teacher's RareMap (`cfg["teacher_rare"]`), so the teacher reads its
-  input straight from the rows (X-C). `extra` holds the worker's `stamps`
-  (wheel and py_src; the learner refuses the batch of a worker whose stamps
-  differ from its own), every 64th round the worker's counters (`stats`:
-  practice queues and segment sources) and, when the learner asks for them,
-  `feats` (`run_teacher_features` of OOC rows), None elsewhere. `ends` holds
-  a dict per segment that ended since the last message (`end_record`); a
-  practice segment's value-only bootstrap row (`meta.boot`) and its end ride
-  in the same message.
-* learner -> worker: `("act", [merged class per row], info)` or `("stop",)`.
-  `info["decisions"]` is the learner's decision clock (practice schedule, queue
-  ages and, in a mix lane, each new run's character: `cfg["mix"]`,
-  `mix.draw_character`); `info["feats"]` asks for the run teacher's inputs.
+* worker -> learner：`("obs", wid, meta, r_prev, rows, extra, ends)`。每轮为每个 env
+  slot 产生一条存储决策。`meta[i]` 为 `META_COLS`（int64）；`r_prev[i]` 是环境刚刚分配给
+  同一 segment 中 `t - 1` 行的奖励（`E2EDecision.reward`；`t == 0` 时忽略）。`rows` 是
+  本轮的 `contracts` 行批次（SCHEMA.md section 9），由 WP3b 的 tokenizer（`tokens.encode`、
+  `tokens.row_batch`）构建：`run_uid` 为下述 segment uid，`t` 为该行在 segment 内的索引，
+  `cell` 为 practice cell，`bootstrap` 标识 practice segment 的仅价值结束行；acting-time
+  字段保留默认值（由 learner 填充）。战斗 `S_ctx` 块携带 combat teacher 的 RareMap
+  （`cfg["teacher_rare"]`），使 teacher 可直接从行中读取输入（X-C）。`extra` 包含 worker
+  的 `stamps`（wheel 与 py_src；learner 会拒绝 stamps 与自身不一致的 worker 批次），
+  每隔 64 轮附带 worker 计数器（`stats`：practice 队列与 segment sources），并在 learner
+  请求时附带 `feats`（OOC 行的 `run_teacher_features`），其余情况为 None。`ends` 保存自
+  上次消息以来结束的每个 segment 的字典（`end_record`）；practice segment 的仅价值
+  bootstrap 行（`meta.boot`）及其结束记录随同一条消息发出。
+* learner -> worker：`("act", [每行的合并类别索引], info)` 或 `("stop",)`。
+  `info["decisions"]` 为 learner 的决策时钟（用于驱动 practice 调度、队列过期时间，
+  以及在 mix lane 中决定每局新 run 的角色：`cfg["mix"]`、`mix.draw_character`）；
+  `info["feats"]` 指示是否需要生成 run teacher 的输入特征。
 
-Run seeds follow #1081's slot layout (plan §3.1 "Other seeds"):
-`run_seed_base + 7 * start_it + (wid * n_envs + slot) * 100,000 + run count`.
-Segment uids (the row batch's `run_uid`) are the learner's, unique across
-sessions: `(session << 48) | (wid << 40) | (slot << 24) | segment count`,
-where `session` is the iteration the learner started at. A resumed learner
-keeps its held rows, so a new run must never reuse a held run's uid; the
-env's own `run_uid` (the run seed) does not have that property.
+run seed 遵循 #1081 的槽位布局（plan §3.1 "Other seeds"）：
+`run_seed_base + 7 * start_it + (wid * n_envs + slot) * 100,000 + run count`。
+segment uid（行批次中的 `run_uid`）由 learner 分配，跨会话唯一：
+`(session << 48) | (wid << 40) | (slot << 24) | segment count`，其中 `session` 是
+learner 启动时的迭代号。断点续训的 learner 会保留未完结的暂存行（held rows），因此
+新对局绝不能复用暂存对局的 uid；env 自带的 `run_uid`（即 run seed）不具备该性质。
 
-What a failure outside the env does follows the env's own rule (`env.ends_segment`,
-GH #1097 A2): an exception or a Rust panic (a `BaseException`) while a segment starts
-(the env's and run's construction, a practice start, the env's first `run.reset()`),
-while the tokenizer reads a decision (its Rust getters) or while the env steps ends the
-segment as an error record (`error/<type>`); a start fails at most `MAX_START_FAILS`
-times in a row. A `sts2_client.GameVersionMismatch` (the process or the engine is on
-the wrong build, so every segment would fail alike), `KeyboardInterrupt`, `SystemExit`
-and every other `BaseException` leave the worker, which the learner reports as a dead
-worker.
+环境外部发生故障时的处理遵循环境自身规则（`env.ends_segment`，GH #1097 A2）：在启动
+segment 期间（构造 env 与 run、practice 启动、env 的首次 `run.reset()`）、tokenizer
+读取决策期间（调用 Rust getters）或环境 step 期间发生的异常或 Rust panic（`BaseException`）
+都会将该 segment 结束为一条错误记录（`error/<type>`）；启动连续失败上限为
+`MAX_START_FAILS` 次。`sts2_client.GameVersionMismatch`（进程或引擎 build 错误，所有
+segment 都会以同样方式失败）、`KeyboardInterrupt`、`SystemExit` 及其他所有
+`BaseException` 会直接终止 worker，并由 learner 报告为 worker 死亡。
 
-Rows come from `tokens.encode(d)` on each `env.E2EDecision`: the env's own
-intent log and combat view, and the open selection's picks (`d.sel`).
-WP3b's test checks that it equals the `tokens.Tokenizer` path the env can
-drive (`EnvConfig.tokenizer`). A slot's new segment drops its last run's entry from
-the tokenizer's run-static cache, which would otherwise keep finished runs'
-RunManagers alive; the other slots' entries stay.
+样本行通过对每个 `env.E2EDecision` 调用 `tokens.encode(d)` 生成：使用环境自身的意图日志
+与战斗视图，以及当前打开选择界面的已选项（`d.sel`）。WP3b 的测试会校验其结果与环境驱动
+`tokens.Tokenizer` 的路径（`EnvConfig.tokenizer`）完全一致。每当槽位开始新 segment 时，
+会从 tokenizer 的 run-static 缓存中清除其上一局的条目，以免已结束对局的 RunManager 无法
+释放；其他槽位的缓存条目保持不变。
 """
 
 from __future__ import annotations
@@ -88,9 +78,9 @@ META_COLS = (
 )
 M = {k: i for i, k in enumerate(META_COLS)}
 UNIT_KIND = {"fight": 0, "act": 1}
-#: Consecutive failed segment starts before the worker gives up (a broken engine).
+#: worker 放弃前允许连续启动 segment 失败的最大次数（超过则视为引擎异常）。
 MAX_START_FAILS = 20
-#: Bit layout of a segment uid.
+#: segment uid 的位域布局。
 UID_SESSION_SHIFT, UID_WID_SHIFT, UID_SLOT_SHIFT = 48, 40, 24
 UID_SESSION_MASK = (1 << 14) - 1
 
@@ -115,13 +105,13 @@ def segment_uid(session: int, wid: int, slot: int, count: int) -> int:
     )
 
 
-F9_SAMPLES = 8  # F9 violation texts an end record carries (`E2EEnv.f9_violations` keeps as many)
+F9_SAMPLES = 8  # 单条结束记录携带的 F9 违规文本条数（`E2EEnv.f9_violations` 保留同等上限）
 F9_SAMPLE_CHARS = 600
 
 
 def f9_samples(env: Any) -> list[str]:
-    """The first F9 violation texts of a segment's env (`E2EEnv.f9_violations`), cut to
-    what an end record carries: with the seed they say which invariant broke and where."""
+    """提取某 segment 对应 env 的前若干条 F9 违规文本（`E2EEnv.f9_violations`），截断至
+    结束记录可携带的长度：配合 seed 可定位哪条不变量在何处被破坏。"""
     return [str(v)[:F9_SAMPLE_CHARS] for v in (getattr(env, "f9_violations", None) or [])][
         :F9_SAMPLES
     ]
@@ -141,11 +131,11 @@ def end_record(
     forced_card: str | None = None,
     human_start: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """What the learner needs from an `E2ETerminal` (plain types only). `f9_texts` are
-    the segment's first F9 violation texts (`f9_samples`); `character` is the segment's
-    run's (`E2EEnv.character`: a mix lane's runs differ, `ppo.e2e.mix`); `forced_card`
-    its forced card (GH #1541, `ppo.e2e.forced`), None for an ordinary run; `human_start`
-    its human start (`ppo.e2e.human`), of which the record keeps the key and act."""
+    """从 `E2ETerminal` 提取 learner 所需字段（仅包含基础类型）。`f9_texts` 为该 segment
+    的前若干条 F9 违规文本（`f9_samples`）；`character` 为该 segment 对局的角色
+    （`E2EEnv.character`：mix lane 中各局角色不同，`ppo.e2e.mix`）；`forced_card` 为
+    强制起始牌（GH #1541，`ppo.e2e.forced`），普通对局为 None；`human_start` 为其真人
+    中途开局（`ppo.e2e.human`），记录中只保留其 key 和 act。"""
     counts = dict(term.counts) if term.counts is not None else {}
     return {
         "uid": uid,
@@ -185,11 +175,11 @@ _RUN_FEATURES: list[Any] = []
 
 
 def run_teacher_features(d: Any, *, honest: bool = False) -> Any:
-    """The run teacher's input for an OOC decision, worker side: `featurize_row` of the
-    raw `run_obs` (what R2 and R3 were measured on), or with `honest` of
-    `contracts.honest_obs(run_obs)` (SCHEMA.md open question 15's fallback, the
-    learner's `run_teacher_honest`). `teachers.RunTeacher.featurize_decision` with the
-    same `honest_previews` gives the same features."""
+    """在 worker 侧构造 OOC 决策对应的 run teacher 输入特征：对原始 `run_obs`（R2 与 R3
+    评测所用口径）调用 `featurize_row`；若开启 `honest`，则改用
+    `contracts.honest_obs(run_obs)`（SCHEMA.md 开放问题 15 的回退方案，对应 learner 的
+    `run_teacher_honest`）。与使用相同 `honest_previews` 的
+    `teachers.RunTeacher.featurize_decision` 产出完全一致的特征。"""
     from ppo.encoder import featurize_row
 
     from . import contracts as C
@@ -219,12 +209,11 @@ def error_record(
     f9_texts: list[str] | None = None,
     character: str | None = None,
 ) -> dict[str, Any]:
-    """A segment the worker ended on an exception of its own (outside the env, which
-    ends a segment as an `error` terminal itself); `etype` is counted as
-    `error/<etype>`, the env's name for an error segment's reason. `env_counts` and
-    `seed` are the segment's env's so far (`E2EEnv.counts`, `E2EEnv.seed`), so an F9
-    violation it sampled before the error still reaches the learner, and the seed
-    replays it; `character` is its run's (None when no env was built)."""
+    """记录由 worker 自身异常终止的 segment（发生在 env 之外；env 内部异常会自行产出
+    `error` 终态）；`etype` 会记入 `error/<etype>`，与 env 记录错误原因的命名一致。
+    `env_counts` 和 `seed` 取自该 segment 已有的 env 状态（`E2EEnv.counts`、
+    `E2EEnv.seed`），以确保出错前采样到的 F9 违规仍能上报给 learner，且可用 seed 复现；
+    `character` 为该局角色（尚未构造 env 时为 None）。"""
     counts: Counter = Counter({str(k): int(v) for k, v in (env_counts or {}).items()})
     if etype:
         counts[f"error/{etype}"] += 1
@@ -260,14 +249,14 @@ def error_record(
 
 
 class Slot:
-    """One env slot: its segment source, the pending decision and the segment's bookkeeping."""
+    """单个 env 槽位：持有其 segment source、待处理决策以及当前 segment 的状态账本。"""
 
     def __init__(self, wid: int, k: int, source: Any) -> None:
         self.wid, self.k = wid, k
         self.source = source
-        self.count = -1  # segments started (the uid counter)
+        self.count = -1  # 已启动的 segment 计数（uid 计数器）
         self.env: Any = None
-        self.d: Any = None  # the pending E2EDecision or E2ETerminal; None = start anew
+        self.d: Any = None  # 待处理的 E2EDecision 或 E2ETerminal；None 表示重新开局
         self.uid = -1
         self.t = 0
         self.kind = "run"
@@ -276,17 +265,17 @@ class Slot:
 
 
 def _char(env: Any) -> dict[str, str]:
-    """An action-log record's `extra` character (`actionlog._segment_env` replays the run
-    as it): the env's run's, when it differs from the process's (a mix lane's run), so a
-    one-character lane's records stay as they were; and a forced run's `forced_card`."""
+    """构造动作日志记录的 `extra` 角色字段（供 `actionlog._segment_env` 按原角色回放）：
+    仅当 env 对局的角色与进程默认角色不同时才写入（mix lane 对局），以保持单角色 lane 的
+    日志格式不变；同时写入 forced run 的 `forced_card`。"""
     from . import factory
 
     c = getattr(env, "character", None)
     out = {} if c is None or c == factory.CHARACTER else {"character": str(c)}
-    # GH #1541: a forced run's card, which its replay adds to the starting deck.
+    # GH #1541：forced run 的指定卡牌，回放时会将其加入初始牌组。
     if card := getattr(env, "forced_card", None):
         out["forced_card"] = str(card)
-    # A human start, whole: its replay rebuilds it without the bank (`ppo.e2e.human`).
+    # 完整记录真人中途开局：回放时无需依赖题库即可重建（`ppo.e2e.human`）。
     if start := getattr(env, "human_start", None):
         out["human_start"] = dict(start)
     return out
@@ -302,9 +291,9 @@ def _seeds(cfg: dict[str, Any], wid: int, slot: int) -> Iterator[int]:
 def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
     import faulthandler
 
-    faulthandler.enable()  # a native crash still leaves a trace
-    # The learner handles SIGINT/SIGTERM and stops its workers itself (`("stop",)`);
-    # a worker whose learner died sees its pipe close.
+    faulthandler.enable()  # 原生崩溃时仍保留调用栈追踪
+    # learner 负责处理 SIGINT/SIGTERM 并主动发送 `("stop",)` 停止 worker；
+    # 若 learner 意外退出，worker 会感知到管道关闭。
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     os.environ.setdefault("RAYON_NUM_THREADS", "1")
@@ -321,8 +310,8 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
     from .rsenv import RsDecision
 
     stamps = {"wheel": wheel_identity(), "py_src": python_source_digest()}
-    # Action logs (plan §3.2, review finding ENVR-1): every segment this worker ends is
-    # offered; `actionlog.LogSink` keeps boss-2, capped and error segments and 2% of runs.
+    # 动作日志（plan §3.2，评审发现 ENVR-1）：本 worker 结束的每个 segment 都会提交给
+    # `actionlog.LogSink`，其会保留双 Boss 第二个 Boss、达到步数上限、报错以及 2% 的常规对局。
     sink = None
     if cfg.get("action_log_dir"):
         from .actionlog import LogSink
@@ -370,12 +359,12 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
         distill_shadow=tuple(cfg.get("distill_shadow") or ()),
         distill_rare=distill_rare,
     )
-    # An all-character lane (GH #1197): each full run draws its character at the
-    # learner's decision clock (`mix.draw_character`); None plays the process's.
+    # 全角色 lane（GH #1197）：每局完整对局在 learner 的决策时钟下抽取角色
+    # （`mix.draw_character`）；为 None 时使用进程默认角色。
     mix_cfg = MixCfg.from_dict(cfg["mix"]) if cfg.get("mix") else None
-    # GH #1541: a share of full runs start with a never-picked card (`forced.draw_forced`).
+    # GH #1541：按一定比例让完整对局以一张从未选过的卡牌开局（`forced.draw_forced`）。
     forced_cfg = ForcedCfg.from_dict(cfg["forced"]) if cfg.get("forced") else None
-    # A share of full runs start from a real player's mid-run state (`human.draw_start`).
+    # 按一定比例让完整对局从真人玩家的中途状态开局（`human.draw_start`）。
     human_cfg = HumanCfg.from_dict(cfg["human"]) if cfg.get("human") else None
 
     def now() -> int:
@@ -407,10 +396,9 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
         s.uid = segment_uid(session, wid, s.k, s.count)
         s.t = 0
         s.t0 = time.time()
-        # The tokenizer's run-static cache keys an env decision by its RunManager
-        # (`id(d.rm)`: E2EDecision has no `run_key`) and holds it alive. Drop this
-        # slot's last run only: the other slots' entries stay warm, and the cache
-        # holds at most one run per slot.
+        # tokenizer 的 run-static 缓存以 RunManager 标识（`id(d.rm)`：E2EDecision 没有
+        # `run_key`）为键并持有其引用。此处仅清除本槽位上一局的缓存条目，保证其他槽位的
+        # 缓存保持预热，同时缓存中每个槽位最多保留一局。
         old = s.env
         s.env, s.kind, s.cell = None, "run", None
         if old is not None and not getattr(old, "rust", False):
@@ -420,7 +408,7 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
         s.kind, s.cell = seg.kind, seg.cell
         s.d = s.env.reset()
 
-    # Segment ends not yet sent; a step error lands here and goes out with the next round.
+    # 尚未发送的 segment 结束记录；step 报错会暂存于此并随下一轮一并发出。
     ends: list[dict[str, Any]] = []
     slot = None
     if cfg.get("shm_rounds"):
@@ -428,12 +416,12 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
 
         from .roundshm import RoundSlot
 
-        slot = RoundSlot(owner=os.getppid())  # named after the learner (`rowstore.sweep`)
-        mp_util.Finalize(slot, slot.close, exitpriority=10)  # also when the loop raises
+        slot = RoundSlot(owner=os.getppid())  # 以 learner 进程命名（供 `rowstore.sweep` 清理）
+        mp_util.Finalize(slot, slot.close, exitpriority=10)  # 循环抛出异常退出时也确保关闭
 
     def log_end(s: Slot, term: Any) -> None:
-        """Offer an ended segment to the action log. A log that fails (a full disk) is
-        counted (`log_errors`), never a segment error."""
+        """将已结束的 segment 提交给动作日志。日志写入失败（如磁盘满）仅计入
+        `log_errors`，绝不视为 segment 错误。"""
         if sink is None:
             return
         try:
@@ -447,9 +435,9 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
         counters["errors"] += 1
         err, ex = traceback.format_exc(limit=8), sys.exc_info()[1]
         etype = type(ex).__name__ if ex is not None else None
-        env = s.env  # None when the segment failed before its env existed
+        env = s.env  # 在 env 创建之前就失败时为 None
         if sink is not None and hasattr(env, "log_idx") and not getattr(env, "_done", False):
-            # The choices so far replay to the decision that failed (#1097): keep them.
+            # 截至目前的决策序列可重放到出错的决策点（#1097）：予以保留。
             try:
                 from .actionlog import worker_error_record
 
@@ -489,7 +477,7 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
         metas: list[tuple[int, ...]] = []
         r_prev: list[float] = []
         feats: list[Any] = []
-        t_idx: list[int] = []  # rows (positions in `toks`) with a distill shadow row
+        t_idx: list[int] = []  # 带有蒸馏 shadow 行的位置索引（对应 `toks` 中的下标）
         t_toks: list[Any] = []
         for s in slots:
             while True:
@@ -497,8 +485,8 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                     try:
                         start(s)
                         fails["start"] = 0
-                    except BaseException as ex:  # a Rust panic is a BaseException
-                        if not ends_segment(ex):  # a build mismatch, an interrupt
+                    except BaseException as ex:  # Rust panic 属于 BaseException
+                        if not ends_segment(ex):  # 版本不匹配或进程中断
                             raise
                         fails["start"] += 1
                         if fails["start"] > MAX_START_FAILS:
@@ -506,7 +494,7 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                         fail(s, -1)
                         continue
                 d = s.d
-                if not isinstance(d, (E2EDecision, RsDecision)):  # an E2ETerminal
+                if not isinstance(d, (E2EDecision, RsDecision)):  # E2ETerminal 终态
                     ends.append(
                         end_record(
                             s.uid,
@@ -530,7 +518,7 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                     if tk.n_classes != d.n_classes:
                         raise C.SchemaError(f"{tk.n_classes} token classes for {d.n_classes}")
                     f = feats_of(d) if (want["feats"] and not d.is_combat) else None
-                except BaseException as ex:  # the tokenizer's getters are Rust calls
+                except BaseException as ex:  # tokenizer 的 getters 会调用 Rust
                     if not ends_segment(ex):
                         raise
                     fail(s, s.t - 1)
@@ -563,7 +551,7 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                     t_idx.append(len(toks) - 1)
                     t_toks.append(tt)
                 s.t += 1
-                if d.bootstrap:  # a practice segment's value-only end row
+                if d.bootstrap:  # practice segment 的仅价值结束行
                     ends.append(
                         end_record(
                             s.uid,
@@ -602,8 +590,8 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
             }
         extra = {"feats": feats if want["feats"] else None, "stats": stats, "stamps": stamps}
         if t_toks:
-            # GH #1197: the chars-off shadow rows the learner's distill teacher scores,
-            # each the row at `idx` of this round's batch (same run uid and t).
+            # GH #1197：供 learner 蒸馏 teacher 打分的 chars-off shadow 行，每行对应本轮
+            # 批次中 `idx` 位置的行（拥有相同的 run uid 和 t）。
             extra["distill"] = {
                 "idx": np.asarray(t_idx, np.int64),
                 "rb": TK.row_batch(
@@ -611,9 +599,9 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                 ),
             }
         rb = TK.row_batch(toks, run_uid=uids, t=ts, cell=cells, bootstrap=boots)
-        if cfg.get("compact_rows"):  # the learner stores, serves and trains on these
+        if cfg.get("compact_rows"):  # learner 存储、推理与训练均直接使用紧凑行格式
             rb = C.compact_rows(rb)
-        if slot is not None:  # `shm_rounds`: the rows go by reference (`roundshm`)
+        if slot is not None:  # `shm_rounds`：通过共享内存引用传递行数据（`roundshm`）
             rb = slot.write(rb)
         rounds += 1
         sent, ends = ends, []
@@ -645,11 +633,11 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
         for s, a in zip(slots, acts, strict=True):
             d = s.d
             if d.bootstrap:
-                s.d = None  # the segment ended at this row; its end is already sent
+                s.d = None  # 该 segment 已在此行结束，其结束记录已随本轮发送
                 continue
             try:
                 s.d = s.env.step(int(a))
             except BaseException as ex:
                 if not ends_segment(ex):
                     raise
-                fail(s, s.t - 1)  # its end goes out with the next round
+                fail(s, s.t - 1)  # 结束记录将随下一轮一并发送

@@ -1,45 +1,41 @@
-"""The data-parallel update (plan §6, §8 L1) on WP4a's algorithm core.
+"""基于 WP4a 算法核心的数据并行更新（plan §6，§8 L1）。
 
-Every rank holds an identical replica of the net, the AdamW optimizer and the
-`ppo.e2e.algo.AlgoState` (clocks, KL factor, entropy-collapse counters,
-advantage moments, hold-back queue). One update follows the protocol of
-`ppo.e2e.algo`:
+每个 rank 都持有完全一致的网络、AdamW 优化器以及 `ppo.e2e.algo.AlgoState`
+副本（包含时钟、KL 因子、熵坍塌计数器、advantage 矩以及 hold-back 队列）。
+一次更新遵循 `ppo.e2e.algo` 的协议：
 
-1. ``algo.hold.drop(errored segments)``, ``sched = algo.begin(n, t_wall)``,
-   ``table = algo.join(fresh)``. The learner made the same join on its copy
-   and sent every table row in that order, as one `contracts` row batch in
-   shared memory (`rowstore`); the rank checks the order (the ``ref``
-   column). Each forward pads its rows with WP4b's `net.to_batch`.
-2. The masks (trained, student-acted, held, dormant) do not depend on the
-   values, so `length_strata` cuts the trained rows first. The pre-pass then
-   runs every stratum (owner: stratum index mod world) and every other
-   non-dormant row once, with no gradient: V of every row, log π_prox of the
-   taken class, the raw entropy per type of student-acted trained rows and
-   the π_prox logits of the probe strata (`probe_strata`). One all-reduce
-   assembles them.
-3. ``ret = algo.returns(table, values)``, ``adv = algo.normalize(table, ret)``,
-   ``set_lr(opt, sched.lr_frac)``.
-4. E epochs of `epoch_minibatches` (24 strata per minibatch, `24 / world` per
-   rank, redrawn every epoch). Each stratum is one micro-chunk, padded on its
-   own: forward, `ppo_losses` with the minibatch's global trained-row count as
-   the denominator, backward. Then one all-reduce of the flat gradient and
-   one `clip_and_step`. After each epoch the exact probe KL; ``algo.kl.stop``
-   skips the remaining epochs (U1 and U2 only).
-5. ``algo.end(table, ret, probe_kl, entropy_per_type)``, then the EMAs (rank 0).
-6. On the learner's jobs (``pack_held``) rank 0 copies the rows the hold-back
-   now keeps out of the row block into a block of their own
-   (`rowstore.take_to_shm`) and names it in the result (``held``: the block,
-   its layout, the rows' table positions). The learner maps it, removes its
-   name and points its held rows there, so they keep no other row alive and
-   the learner's serving loop never copies them (WP4c's stall: 2-5 s per
-   iteration). Not on a non-finite update: the learner saves nothing then.
+1. ``algo.hold.drop(出错的 segments)``、``sched = algo.begin(n, t_wall)``、
+   ``table = algo.join(fresh)``。learner 在其自身副本上执行相同的 join，
+   并按该顺序将所有 table 行作为一个 `contracts` row batch 放入共享内存
+   （`rowstore`）；rank 会校验顺序（通过 ``ref`` 列）。每次前向传播使用
+   WP4b 的 `net.to_batch` 对行进行 padding。
+2. 掩码（trained、student-acted、held、dormant）不依赖于价值，因此先用
+   `length_strata` 对训练行切分 strata。随后 pre-pass 以无梯度模式对每个
+   stratum（归属：stratum 索引 mod world）以及其余所有非休眠行执行一次
+   前向传播：计算每行的 V、所选类别的 log π_prox、student 执行的训练行的
+   按类型原始熵，以及 probe strata（`probe_strata`）的 π_prox logits。
+   通过一次 all-reduce 汇总结果。
+3. ``ret = algo.returns(table, values)``、``adv = algo.normalize(table, ret)``、
+   ``set_lr(opt, sched.lr_frac)``。
+4. 执行 E 个 epoch 的 `epoch_minibatches`（每个 minibatch 24 个 strata，每个
+   rank 分得 `24 / world` 个，每个 epoch 重新抽取）。每个 stratum 作为一个
+   micro-chunk 单独 padding：执行前向传播、以该 minibatch 的全局训练行数为
+   分母计算 `ppo_losses`，然后反向传播。接着对展平后的梯度执行一次
+   all-reduce 并调用一次 `clip_and_step`。每个 epoch 结束后计算精确的
+   probe KL；``algo.kl.stop`` 会跳过剩余 epoch（仅 U1 和 U2）。
+5. ``algo.end(table, ret, probe_kl, entropy_per_type)``，然后更新 EMA（rank 0）。
+6. 对于 learner 的任务（``pack_held``），rank 0 将 hold-back 本轮保留的行
+   从 row block 中复制到独立的共享内存块（`rowstore.take_to_shm`），并在
+   结果中给出其标识（``held``：块名、布局及这些行在 table 中的位置）。
+   learner 映射该块、移除其名称并将暂存行指向此处，这样就不会保活其他行，
+   且 learner 的 serving 循环无需复制它们（避免 WP4c 的每次迭代 2-5 秒卡顿）。
+   若更新出现非有限值（non-finite），则跳过此步：此时 learner 不会保存任何内容。
 
-Rank 0 answers ``("done", 0, result)`` with the new weights, the AlgoState
-and the statistics. The other ranks answer only on an error. A non-finite
-gradient skips its step (on every rank: the gradient is all-reduced first) and
-the result names it (``nonfinite``); the learner then saves nothing and exits
-(ops contract item 6). Rank 0 writes states on a ``("save", job)`` message,
-through `ppo.e2e.ckpt` (`save`). `Rank` also runs in-process (`world == 1`).
+Rank 0 返回 ``("done", 0, result)``，附带新权重、AlgoState 和统计数据。
+其余 rank 仅在出错时回复。遇到非有限梯度时会跳过该 step（所有 rank 行为一致：
+梯度先经过 all-reduce）并在结果中记录（``nonfinite``）；随后 learner 不保存
+任何状态并退出（ops contract 第 6 条）。Rank 0 收到 ``("save", job)`` 消息时
+通过 `ppo.e2e.ckpt`（`save`）写出状态。`Rank` 也支持进程内运行（`world == 1`）。
 """
 
 from __future__ import annotations
@@ -79,8 +75,8 @@ from .net import (
 )
 from .rowstore import Chunk, axis_rows, batch_from_shm, take, take_to_shm
 
-#: The update's micro-chunks pad each axis to their own maximum (no buckets: the
-#: update is not compiled, and a length-sorted stratum pads by about 1%).
+#: 更新阶段的 micro-chunk 各自按自身各轴最大值进行 padding（不使用分桶：
+#: 更新过程未编译，且按长度排序的 stratum 的 padding 开销仅约 1%）。
 NO_BUCKETS = {
     "len_buckets": None,
     "opt_buckets": None,
@@ -92,13 +88,12 @@ LEARNER_FORMATS = ("ppo.e2e.learner/3",)
 
 
 class LossScale:
-    """Dynamic loss scaling for an fp16 update (`Cfg.update_amp`): fp16's range
-    (max 65504, normals from 6e-5) underflows small gradients, so the loss is
-    multiplied by `scale` before backward and the summed gradient divided by it.
-    A non-finite sum skips the step and halves the scale; `GROW_EVERY` clean
-    steps in a row double it. The ranks all-reduce before `unscale`, so every
-    rank sees the same sum and takes the same decision. bf16 and fp32 updates
-    need none (`Rank.loss_scale` is None)."""
+    """用于 fp16 更新（`Cfg.update_amp`）的动态 loss scaling：fp16 的动态范围
+    （最大值 65504，正规数下界约 6e-5）容易导致小梯度下溢，因此在反向传播前
+    将 loss 乘以 `scale`，并对汇总后的梯度除以 `scale`。若汇总梯度出现非有限值，
+    则跳过该 step 并将 `scale` 减半；连续 `GROW_EVERY` 次正常 step 后将其加倍。
+    各 rank 在 `unscale` 之前先执行 all-reduce，从而每个 rank 看到的汇总梯度
+    完全一致并做出相同决策。bf16 和 fp32 更新不需要此机制（`Rank.loss_scale` 为 None）。"""
 
     INIT = 2.0**16
     GROW_EVERY = 200
@@ -106,12 +101,12 @@ class LossScale:
 
     def __init__(self, state: dict[str, Any] | None = None) -> None:
         self.scale, self.clean, self.skipped = self.INIT, 0, 0
-        if state is not None:  # a state saved by an fp16 update
+        if state is not None:  # 由 fp16 更新保存的状态
             self.scale = float(state["scale"])
             self.clean, self.skipped = int(state["clean"]), int(state["skipped"])
 
     def unscale(self, g: torch.Tensor) -> torch.Tensor | None:
-        """The true gradient of the summed scaled one `g`, or None (skip the step)."""
+        """从缩放后的汇总梯度 `g` 还原真实梯度；若溢出则返回 None（跳过该 step）。"""
         if not bool(torch.isfinite(g).all()):
             self.scale = max(self.scale / 2.0, self.MIN)
             self.clean = 0
@@ -129,11 +124,10 @@ class LossScale:
 
 
 def ahead(make: Callable[[Any], Any], items: Iterable[Any], depth: int = 2) -> Iterator[Any]:
-    """`make(item)` for each of `items`, in order, built by one thread up to `depth`
-    results ahead of the consumer (#1550): the update's steps wait on the device,
-    and the host builds the next micro-batches meanwhile instead of in between.
-    An error in `make` is raised where its result would have come. Closing the
-    iterator (or dropping it) ends the thread."""
+    """按顺序对 `items` 中的每一项调用 `make(item)`，由单个后台线程提前构建最多
+    `depth` 个结果（#1550）：更新步骤在等待设备计算时，主机端可并行构造接下来的
+    micro-batch，而非在步骤间隙串行构建。`make` 中抛出的异常会在对应结果到达
+    消费处时重新抛出。关闭或销毁该迭代器会终止后台线程。"""
     out: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=max(1, depth))
     stop = threading.Event()
     done = object()
@@ -153,7 +147,7 @@ def ahead(make: Callable[[Any], Any], items: Iterable[Any], depth: int = 2) -> I
                 if not put((True, make(it))):
                     return
             put((True, done))
-        except BaseException as e:  # handed to the consumer
+        except BaseException as e:  # 传递给消费者处理
             put((False, e))
 
     t = threading.Thread(target=run, name="e2e-batch-ahead", daemon=True)
@@ -172,16 +166,16 @@ def ahead(make: Callable[[Any], Any], items: Iterable[Any], depth: int = 2) -> I
 
 
 def upload(x: np.ndarray, dev: torch.device) -> torch.Tensor:
-    """`x` on `dev` without a host sync: a CUDA copy goes through pinned memory
-    and does not block, so the host builds the next batch while the device runs
-    (a pageable copy waits for every queued kernel). Same values either way."""
+    """在不触发主机同步的情况下将 `x` 传输到 `dev`：CUDA 拷贝经由 pinned memory
+    异步执行，不会阻塞，从而允许主机在设备运算时构建下一个 batch（普通 pageable
+    拷贝会等待所有已排队的 kernel 完成）。两种方式得到的数值完全相同。"""
     t = torch.from_numpy(np.ascontiguousarray(x))
     if dev.type != "cuda":
         return t.to(dev)
     return t.pin_memory().to(dev, non_blocking=True)
 
 
-#: `ppo_losses` statistics (scalars, then per-type vectors), summed over chunks and ranks.
+#: `ppo_losses` 的统计项（先标量，后按类型向量），在各 chunk 与各 rank 之间求和。
 STAT_SCALARS = (
     "n_v",
     "vloss",
@@ -205,11 +199,11 @@ STAT_SCALARS = (
     "fl_below",
 )
 STAT_VECTORS = ("n_pi_t", "ent_t", "kl_t", "n_v_t", "vloss_t", "n_ks_t", "ks_kl_t")
-#: The update bins its per-type statistics by (character, type), `char * n_types +
-#: type` with the character from each row's X_CHAR (`rowstore.row_chars`), and folds
-#: the bins back to per-type sums: pooled per type, and split by character (GH #1197).
+#: 更新阶段按 (character, type) 分桶统计各类指标，桶索引为 `char * n_types + type`
+#: （角色取自每行的 X_CHAR，见 `rowstore.row_chars`），随后折叠回按类型汇总：
+#: 既提供按类型合并的结果，也提供按角色拆分的统计（GH #1197）。
 N_CHARS = len(C.CHARACTERS)
-#: The value module's parameter-name prefix (`E2ENet.value`): the 3e-4 AdamW group.
+#: 价值模块的参数名前缀（`E2ENet.value`）：对应 3e-4 的 AdamW 参数组。
 VALUE_PREFIXES = ("value.",)
 
 
@@ -224,16 +218,16 @@ def loss_cfg(cfg: Any) -> A.LossCfg:
 
 
 def fold_chars(v: Any, n_types: int) -> np.ndarray:
-    """(character, type) bins summed over the characters: the per-type sums."""
+    """将 (character, type) 分桶沿角色维度求和，得到按类型的总和。"""
     return np.asarray(v, np.float64).reshape(-1, n_types).sum(0)
 
 
 def char_type_means(
     s: Any, n: Any, dtypes: tuple[str, ...], n_types: int | None = None
 ) -> dict[str, dict[str, float]]:
-    """{character: {type: s / n}} of (character, type) bin sums `s` over counts `n`
-    (`n_types` types per character, default `len(dtypes)`), for the bins with rows;
-    characters without any are left out."""
+    """根据 (character, type) 分桶之和 `s` 与计数 `n`（每个角色含 `n_types` 种类型，
+    默认为 `len(dtypes)`）计算 {character: {type: s / n}}；仅包含存在样本的分桶，
+    无任何样本的角色会被省略。"""
     nt = int(n_types or len(dtypes))
     s2 = np.asarray(s, np.float64).reshape(-1, nt)
     n2 = np.asarray(n, np.float64).reshape(-1, nt)
@@ -247,8 +241,8 @@ def char_type_means(
 
 
 def distill_char_ids(names: Any) -> np.ndarray:
-    """`ScheduleCfg.distill_chars` as indices into `contracts.CHARACTERS` (what
-    `rowstore.row_chars` returns); ValueError on a name that is not a character."""
+    """将 `ScheduleCfg.distill_chars` 转换为 `contracts.CHARACTERS` 的索引数组
+    （与 `rowstore.row_chars` 返回值一致）；遇到无效角色名时抛出 ValueError。"""
     bad = [c for c in names if c not in C.CHARACTERS]
     if bad or not len(names):
         raise ValueError(f"distill_chars {list(names)!r}: each must be one of {C.CHARACTERS}")
@@ -256,7 +250,7 @@ def distill_char_ids(names: Any) -> np.ndarray:
 
 
 def checkpoint_filled(path: str) -> tuple[str, ...]:
-    """The fill events a checkpoint's net was trained on (its `stamps["filled"]`)."""
+    """返回 checkpoint 中网络训练时启用的 fill 事件列表（即其 `stamps["filled"]`）。"""
     ck = torch.load(str(path), map_location="cpu", weights_only=True)
     return tuple(sorted((ck.get("cfg") or {}).get("stamps", {}).get("filled") or ()))
 
@@ -264,13 +258,13 @@ def checkpoint_filled(path: str) -> tuple[str, ...]:
 def check_distill_teacher_inputs(
     teacher_filled: Any, lane_filled: Any, source: str, where: str = "distill_ckpt"
 ) -> None:
-    """Refuse a teacher fed inputs it was not trained on (GH #1197, the 791 -> 728 case).
+    """拒绝向 teacher 喂入其训练时未见过的输入格式（GH #1197，即 791 -> 728 案例）。
 
-    The "chars" fill event does not only add inputs: on an Ironclad row it rewrites
-    existing ones (live damage previews, tactical columns), so a teacher trained without
-    it must never read a "chars" lane's rows. `source` "update" feeds it the lane's own
-    rows, so its "chars" must match the lane's; "acting" feeds it the workers' chars-off
-    shadow rows, so it must be a teacher without "chars"."""
+    "chars" fill 事件不仅会新增输入：在 Ironclad 行上还会改写已有输入（实时伤害
+    预览、战术列），因此未开启该事件训练的 teacher 绝不能直接读取开启了 "chars"
+    的 lane 行。`source` 为 "update" 时直接喂入 lane 自身的行，因此其 "chars" 必须
+    与 lane 一致；为 "acting" 时喂入的是 worker 生成的 chars-off 影子行（shadow rows），
+    因此 teacher 必须未启用 "chars"。"""
     t_chars = C.FILL_CHARS in set(teacher_filled or ())
     l_chars = C.FILL_CHARS in set(lane_filled or ())
     if source == "acting":
@@ -293,10 +287,10 @@ def check_distill_teacher_inputs(
 
 
 def check_distill_cfg(cfg: S.ScheduleCfg, lane_filled: Any = None) -> None:
-    """Fail fast on a bad distillation config (the learner calls it before any worker
-    starts): the characters exist, the checkpoint's file sha256 is the declared one and,
-    with `lane_filled` (the lane's `--filled`), its inputs fit the distill source
-    (`check_distill_teacher_inputs`)."""
+    """对错误的蒸馏配置快速失败（learner 在启动任何 worker 之前调用）：
+    校验角色存在、checkpoint 文件的 sha256 与声明一致，以及在提供 `lane_filled`
+    （lane 的 `--filled`）时，其输入与 distill source 匹配
+    （`check_distill_teacher_inputs`）。"""
     if cfg.distill_ckpt is None:
         return
     distill_char_ids(cfg.distill_chars)
@@ -315,9 +309,9 @@ def check_distill_cfg(cfg: S.ScheduleCfg, lane_filled: Any = None) -> None:
 
 
 def load_distill_rare(cfg: S.ScheduleCfg) -> Any:
-    """The RareMap JSON the shadow applies (`ScheduleCfg.distill_rare`: a #1081 combat
-    checkpoint's `ck["rare"]`), None without one. Refuses a map whose
-    `teachers.rare_sha256` is not `distill_rare_sha256`."""
+    """加载影子行应用的 RareMap JSON（`ScheduleCfg.distill_rare`：#1081 combat
+    checkpoint 的 `ck["rare"]`），未配置时返回 None。若映射的 `teachers.rare_sha256`
+    与 `distill_rare_sha256` 不符则拒绝加载。"""
     if cfg.distill_rare is None:
         return None
     from .teachers import rare_sha256
@@ -343,11 +337,11 @@ def load_distill_teacher(
     student: E2ENet | None = None,
     lane_filled: Any = None,
 ) -> E2ENet:
-    """The frozen distillation teacher of `cfg` (`ScheduleCfg.distill_ckpt`) on `device`,
-    in eval mode with no parameter requiring a gradient. Refuses a file whose sha256 is
-    not `distill_sha256`, a different schema or vocab, (with `student`) a different
-    `NetConfig` or content prior, and (with `lane_filled`) inputs that do not fit the
-    distill source (`check_distill_teacher_inputs`)."""
+    """在 `device` 上加载 `cfg` 指定的冻结蒸馏 teacher（`ScheduleCfg.distill_ckpt`），
+    置为 eval 模式且所有参数不计算梯度。拒绝 sha256 不等于 `distill_sha256` 的文件、
+    不匹配的 schema 或 vocab、（当提供 `student` 时）不同的 `NetConfig` 或 content prior，
+    以及（当提供 `lane_filled` 时）与 distill source 不兼容的输入
+    （`check_distill_teacher_inputs`）。"""
     check_distill_cfg(cfg, lane_filled)
     net, _ = load_checkpoint(
         str(cfg.distill_ckpt), schema_sha256=schema_sha256, vocab_sha256=vocab_sha256
@@ -372,12 +366,12 @@ def load_distill_teacher(
 def distill_teacher_probs(
     t_logits: torch.Tensor, n_classes: torch.Tensor, sel: torch.Tensor, width: int
 ) -> torch.Tensor:
-    """[B, width] fp32 teacher probabilities for `ppo_losses`' teacher term: row
-    `sel[j]` gets the softmax of `t_logits[j]` (the teacher's logits of the selected
-    rows, in order) over its `n_classes` merged classes, masked exactly like the
-    student's log-softmax (`algo.class_mask`, `algo.NEG`); every other row is NaN
-    (no teacher). `n_classes` is that of all B rows; `t_logits` may be narrower or
-    wider than `width` (it pads its own sub-batch), as long as it covers the classes."""
+    """构造用于 `ppo_losses` teacher 项的 [B, width] fp32 teacher 概率矩阵：
+    被选中的行 `sel[j]` 填入 `t_logits[j]`（按顺序对应选中行的 teacher logits）
+    在其 `n_classes` 个合并类别上的 softmax，掩码方式与 student 的 log-softmax
+    完全一致（`algo.class_mask`、`algo.NEG`）；其余行填充 NaN（无 teacher）。
+    `n_classes` 对应全部 B 行；`t_logits` 的宽度可以小于或大于 `width`
+    （其按自身子 batch padding），只要能覆盖所有有效类别即可。"""
     b = int(sel.shape[0])
     out = torch.full((b, width), math.nan, dtype=torch.float32, device=t_logits.device)
     if not int(t_logits.shape[0]):
@@ -394,7 +388,7 @@ def distill_teacher_probs(
 
 
 def type_dict(v: np.ndarray, dtypes: tuple[str, ...]) -> dict[str, float]:
-    """A per-type vector as {type name: value} for the types that had rows."""
+    """将按类型向量转换为仅包含有效（有样本）类型的 {类型名: 数值} 字典。"""
     out = {}
     for i, x in enumerate(np.asarray(v, np.float64)):
         if math.isfinite(x):
@@ -402,7 +396,7 @@ def type_dict(v: np.ndarray, dtypes: tuple[str, ...]) -> dict[str, float]:
     return out
 
 
-#: `_adv_diag`'s candidate filter thresholds, as fractions of the iteration's max |advantage|.
+#: `_adv_diag` 的候选过滤阈值，表示为本轮迭代最大 |advantage| 的比例。
 ADV_DIAG_FRACS = (0.001, 0.003, 0.01, 0.03, 0.1)
 
 
@@ -416,15 +410,14 @@ def _adv_diag(
     dtype: np.ndarray,
     dtypes: tuple[str, ...],
 ) -> dict[str, Any]:
-    """`Cfg.adv_diag` (stats only, GH #1538 / #1550): what the advantage filter and the
-    reused pre-pass would do to this iteration, without doing it.
+    """`Cfg.adv_diag`（仅统计，GH #1538 / #1550）：在不实际启用的前提下，评估
+    advantage 过滤器与 pre-pass 复用对本次迭代的影响。
 
-    - ``below``: per candidate fraction of the max |advantage|, the share of trained
-      rows under it, overall and per decision type; ``q``: quantiles of |advantage|.
-    - ``reuse``: this iteration's rows take ``v_behav`` for their value, the returns
-      are computed again, and the two sets of advantages are compared on the
-      student rows (correlation, sign agreement, mean absolute difference), next
-      to the value gap itself.
+    - ``below``：对每个最大 |advantage| 的候选比例，统计低于该阈值的训练行占比
+      （总体及按决策类型）；``q``：|advantage| 的各分位数。
+    - ``reuse``：将本次迭代新行的价值替换为 ``v_behav`` 后重新计算回报，并在
+      student 行上对比两组 advantage（相关性、符号一致率、平均绝对差），同时
+      给出价值差异本身的统计。
     """
     tr = ret.trained
     out: dict[str, Any] = {}
@@ -465,7 +458,7 @@ def _adv_diag(
 
 
 class Rank:
-    """One update rank. `world == 1` needs no torch.distributed."""
+    """单个更新 rank。`world == 1` 时无需 torch.distributed。"""
 
     def __init__(
         self, rank: int, world: int, device: str, cfg: SimpleNamespace, init: dict[str, Any]
@@ -482,7 +475,7 @@ class Rank:
         amp = getattr(cfg, "update_amp", "") or ("bf16" if cfg.bf16 else "fp32")
         self.net.bf16 = amp != "fp32" and self.dev.type == "cuda"
         self.net.amp_dtype = torch.float16 if amp == "fp16" else torch.bfloat16
-        # An fp16 update scales its loss; a state without a scale starts a fresh one.
+        # fp16 更新会对 loss 进行缩放；不含 scale 的旧状态将从初始值重新开始。
         self.loss_scale = (
             LossScale(init.get("loss_scale")) if amp == "fp16" and self.net.bf16 else None
         )
@@ -496,19 +489,19 @@ class Rank:
             weight_decay=float(cfg.weight_decay),
         )
         if init.get("opt") is not None:
-            # A state saved with or without the "input" group (lr_input) loads either way.
+            # 无论保存时是否包含 "input" 参数组（lr_input），均可兼容加载。
             A.load_opt_state(
                 self.opt, init["opt"], self.net, VALUE_PREFIXES, input_roots=INPUT_ROOTS
             )
-            # A resume restores the moments, not the saved hyperparameters: the cfg's
-            # base lrs (what LrWatch checks) and weight decay hold (review finding LRN-4).
+            # 恢复时仅还原优化器矩，不沿用保存的超参数：以当前 cfg 的 base lr
+            # （LrWatch 校验目标）和 weight decay 为准（review finding LRN-4）。
             base = self.algo.cfg.base_lrs()
             for g in self.opt.param_groups:
                 g["base_lr"] = float(base[g["name"]])
                 g["weight_decay"] = float(cfg.weight_decay)
         self.ema: A.Ema | None = None
         if rank == 0:
-            # Buffers (the frozen prior) are copied into the shadows, not averaged.
+            # Buffer（冻结的 prior）直接复制到影子权重中，不参与滑动平均。
             state = self.net.state_dict()
             buffers = {k for k, _ in self.net.named_buffers() if k in state}
             self.ema = A.Ema(state, tuple(cfg.ema_decays), copy=buffers)
@@ -516,14 +509,13 @@ class Rank:
                 self.ema.load_state_dict(init["ema"])
                 self.ema.copy_from(state)
         self.loss_cfg = loss_cfg(cfg)
-        self._packed: Any = None  # `_fwd_packed`'s forward
+        self._packed: Any = None  # `_fwd_packed` 对应的前向函数
         self.params = [p for p in self.net.parameters() if p.requires_grad]
-        # The distillation teacher (`ScheduleCfg.distill_ckpt`): a plain attribute, never
-        # a submodule of `net`, so the optimizer, the EMA, the sync check and every save
-        # leave it out. Loaded whenever a checkpoint is named with distill_source
-        # "update" (its sha is checked even at lambda 0); it only runs at lambda > 0.
-        # With "acting" the learner scored the rows when it served them (`tprob`): the
-        # rank loads no teacher.
+        # 蒸馏 teacher（`ScheduleCfg.distill_ckpt`）：作为普通属性挂载，绝不作为
+        # `net` 的子模块，从而优化器、EMA、同步校验和所有保存逻辑都会自动忽略它。
+        # 当指定 checkpoint 且 distill_source 为 "update" 时即加载（即使 lambda 为 0
+        # 也会校验 sha）；但仅在 lambda > 0 时运行。使用 "acting" 时，learner 在
+        # serving 阶段已对行打分（`tprob`），因此 rank 无需加载 teacher。
         self.distill: E2ENet | None = None
         self.distill_ids = np.zeros(0, np.int64)
         dc = self.algo.cfg
@@ -540,7 +532,7 @@ class Rank:
                 )
                 self.distill.bf16 = self.net.bf16
 
-    # ── collectives ─────────────────────────────────────────────────────
+    # ── 集合通信 ────────────────────────────────────────────────────────
 
     def _sum(self, x: torch.Tensor) -> torch.Tensor:
         if self.world > 1:
@@ -565,7 +557,7 @@ class Rank:
             o += k
 
     def _check_in_sync(self) -> None:
-        """Every rank holds bit-identical weights (a broken all-reduce would drift them)."""
+        """校验每个 rank 持有按位一致的权重（若 all-reduce 异常则权重会漂移）。"""
         if self.world == 1:
             return
         import torch.distributed as dist
@@ -578,7 +570,7 @@ class Rank:
         if len(set(vals)) != 1:
             raise RuntimeError(f"update ranks out of sync: weight checksums {vals}")
 
-    # ── one update ──────────────────────────────────────────────────────
+    # ── 单次更新 ────────────────────────────────────────────────────────
 
     def _batch(self, rows: Chunk, idx: np.ndarray) -> Any:
         return to_batch(take(rows, idx), self.dev, pin=True, **NO_BUCKETS)
@@ -587,16 +579,16 @@ class Rank:
         return self.net(self._batch(rows, idx))
 
     def _distill_logits(self, rows: Chunk, idx: np.ndarray) -> torch.Tensor:
-        """The distillation teacher's policy logits of rows `idx` (no gradient, the
-        student's autocast). The serving path: the teacher's value module never runs."""
+        """计算蒸馏 teacher 在行 `idx` 上的策略 logits（无梯度，复用 student 的 autocast）。
+        走 serving 路径：不运行 teacher 的价值模块。"""
         assert self.distill is not None
         with torch.no_grad():
             b = to_batch(take(rows, idx), self.dev, pin=True, **NO_BUCKETS)
             return self.distill.policy(b)
 
     def _fwd_packed(self, rows: Chunk, idx: np.ndarray) -> Any:
-        """The pre-pass's forward of `idx` on the packed (pad-free) path, compiled
-        once per rank on CUDA as the learner's serving is (`Cfg.compile_serve`)."""
+        """在 packed（无 padding）路径上执行 `idx` 的 pre-pass 前向传播，
+        在 CUDA 上每个 rank 仅编译一次，方式与 learner 的 serving 一致（`Cfg.compile_serve`）。"""
         if self._packed is None:
             self._packed = self.net.forward_packed
             if self.dev.type == "cuda":
@@ -633,17 +625,16 @@ class Rank:
         finally:
             try:
                 shm.close()
-            except BufferError:  # a view outlived an error; the mapping goes with the process
+            except BufferError:  # 异常导致某个 view 仍存活；映射会随进程退出自动释放
                 pass
         return res
 
     def _pack_held(
         self, table: dict[str, np.ndarray], rows: Chunk, owner: int | None = None
     ) -> tuple[dict[str, Any] | None, float]:
-        """The rows the hold-back keeps (`HoldBack.carry`), copied out of the row
-        block into a block of their own for the learner (step 6), and the copy's
-        wall time. None when it keeps no row. The block's name carries `owner`
-        (the learner's pid, `rowstore.shm_name`): it is the learner's to unlink."""
+        """将 hold-back 保留的行（`HoldBack.carry`）从 row block 复制到独立共享内存块
+        供 learner 使用（第 6 步），并返回该拷贝的耗时。无保留行时返回 None。块名携带
+        `owner`（learner 的 pid，见 `rowstore.shm_name`）：由 learner 负责 unlink。"""
         t0 = time.time()
         hold = self.algo.hold
         if not len(hold):
@@ -652,7 +643,7 @@ class Rank:
         if len(pos) != len(hold):
             raise RuntimeError(f"{len(hold)} held rows, {len(pos)} of them in the table")
         shm, layout = take_to_shm(rows, pos, owner=owner)
-        shm.close()  # the learner maps it by name and owns it from then on
+        shm.close()  # 随后由 learner 按名称映射并接管其所有权
         return {"shm": shm.name, "layout": layout, "pos": pos}, time.time() - t0
 
     def _update(
@@ -680,7 +671,7 @@ class Rank:
         dt_all = np.asarray(table["dtype"], np.int64)
         comb_all = np.asarray(table["is_combat"], bool)
         n_types = a.n_types
-        # GH #1197: the statistics' (character, type) bins (see N_CHARS).
+        # GH #1197：按 (character, type) 划分的统计分桶（见 N_CHARS）。
         n_ct = N_CHARS * n_types
         ct_all = rowstore.row_chars(rows.rb) * n_types + dt_all
 
@@ -690,35 +681,33 @@ class Rank:
         lp_prox = torch.zeros(n, dtype=torch.float32, device=dev)
         ent_s = torch.zeros(n_types, device=dev)
         ent_c = torch.zeros(n_types, device=dev)
-        ent_n = torch.zeros(n_types, device=dev)  # normalised entropy (stats only)
-        ent_n_ct = torch.zeros(n_ct, device=dev)  # the same by (character, type)
+        ent_n = torch.zeros(n_types, device=dev)  # 归一化熵（仅统计）
+        ent_n_ct = torch.zeros(n_ct, device=dev)  # 按 (character, type) 的归一化熵
         probe_prox: dict[int, tuple[np.ndarray, torch.Tensor]] = {}
         other = np.flatnonzero(~masks.trained & ~masks.dormant)
         other = other[np.argsort(n_tok[other], kind="stable")]
         step = max(1, int(cfg.fwd_chunk))
         chunks = [other[i : i + step] for i in range(0, len(other), step)]
-        # `packed_prepass` (#1550): the trained rows go through the packed forward in
-        # length-sorted chunks of `fwd_chunk` rows, instead of one padded forward per
-        # stratum (~340 rows): 20 s -> 11 s of the lane's update. Only the probe
-        # strata keep their padded forward, whose logits `_probe_kl` compares with
-        # the same forward after the epoch.
+        # `packed_prepass`（#1550）：训练行按长度排序切分为 `fwd_chunk` 大小的块走
+        # packed 前向，取代每个 stratum（约 340 行）一次 padded 前向：将 lane 更新的
+        # pre-pass 从 20 s 降至 11 s。仅 probe strata 保留 padded 前向，供 `_probe_kl`
+        # 在 epoch 结束后以相同路径对比 logits。
         packed = bool(getattr(cfg, "packed_prepass", False))
         fwd = self._fwd_packed if packed else self._fwd
-        # `prepass_reuse` (GH #1550): this iteration's rows keep what the serving net
-        # wrote, so only the carried rows and the teacher-acted ones get a forward.
-        # The probe strata then get their own forward (as with `packed_prepass`),
-        # which is also the entropy sample: a random 24 strata of the trained rows.
+        # `prepass_reuse`（GH #1550）：本次迭代的新行直接复用 serving 网络写出的值，
+        # 仅对暂存行和 teacher 执行的行做前向。此时 probe strata 单独做一次前向
+        # （与 `packed_prepass` 相同），同时也作为熵估计样本：从训练行中随机抽取的 24 个 strata。
         reuse = bool(getattr(cfg, "prepass_reuse", False))
         v_behav = np.asarray(table["v_behav"], np.float32)
         lp_behav = np.asarray(table["logp_behav"], np.float32)
-        served = np.zeros(n, bool)  # rows that take the serving net's value and log-prob
+        served = np.zeros(n, bool)  # 直接采用 serving 网络的价值与对数概率的行
         if reuse:
             fresh_rows = np.asarray(table["iter"], np.int64) == it
             student = np.asarray(table["actor"], np.int64) == A.ACTOR_STUDENT
             served = fresh_rows & (student | ~masks.trained)
             other = other[~served[other]]
             chunks = [other[i : i + step] for i in range(0, len(other), step)]
-        own_probe = packed or reuse  # the probe strata get a forward of their own
+        own_probe = packed or reuse  # probe strata 单独执行前向
         if own_probe:
             tr = trained_idx[~served[trained_idx]]
             tr = tr[np.argsort(n_tok[tr], kind="stable")]
@@ -779,8 +768,8 @@ class Rank:
         if reuse:
             values_np[served] = v_behav[served]
             lp_prox_np[served] = lp_behav[served]
-        # The pre-pass covers the strata, i.e. the trained rows: their counts per bin.
-        # (With `prepass_reuse` the entropy sample is the probe strata's rows.)
+        # pre-pass 覆盖所有 strata（即所有训练行），此处统计每个分桶的行数。
+        # （启用 `prepass_reuse` 时，熵样本为 probe strata 中的行。）
         ent_rows = (
             np.concatenate([strata[j] for j in sorted(probe)] or [trained_idx[:0]])
             if reuse
@@ -796,14 +785,14 @@ class Rank:
         if not np.isfinite(lp_prox_np[masks.pi]).all():
             nonfinite.append(f"log pi_prox (it {it})")
 
-        # ── returns, advantages, lr ──
+        # ── 回报、advantage 与学习率 ──
         ret = a.returns(table, values_np)
         if not (np.array_equal(ret.trained, masks.trained) and np.array_equal(ret.pi, masks.pi)):
             raise RuntimeError("the loss masks moved with the values")
         adv = a.normalize(table, ret)
-        # `adv_filter` (GH #1538), after the moments: the rows under the threshold lose
-        # their policy terms ("pi") or leave the minibatches ("pi+v"). `ret` itself
-        # stays whole for the hold-back, the probe and the statistics.
+        # `adv_filter`（GH #1538），在更新矩之后执行：低于阈值的行将去掉策略项
+        # （"pi"）或整个移出 minibatch（"pi+v"）。`ret` 本身保持完整，供 hold-back、
+        # probe 与统计使用。
         flt = str(getattr(cfg, "adv_filter", "off"))
         if flt not in A.ADV_FILTER_MODES:
             raise ValueError(f"adv_filter {flt!r}: one of {A.ADV_FILTER_MODES}")
@@ -838,10 +827,9 @@ class Rank:
         applied = A.set_lr(self.opt, sched.lr_frac)
         has_t = np.asarray(table["has_t"], bool)
         beta = sched.beta_rows(dt_all, comb_all)
-        # `adv_filter_beta_rescale`: the filter takes the entropy bonus away with the
-        # rows it drops (the screen's arm C lost a quarter of its combat entropy). Scale
-        # the kept rows' coefficient per decision type by policy rows / kept policy rows,
-        # so each type's summed coefficient is what it is without the filter.
+        # `adv_filter_beta_rescale`：过滤会连同丢弃的行一并拿走其熵奖励（筛选实验中的
+        # arm C 损失了四分之一的战斗熵）。此处按决策类型将保留行的熵系数乘以
+        # (策略行数 / 保留策略行数)，使每种类型的总熵系数与未过滤时保持一致。
         if flt_stats is not None and bool(getattr(cfg, "adv_filter_beta_rescale", False)):
             n_pi_t = np.bincount(dt_all[ret.pi], minlength=n_types).astype(np.float64)
             n_kept_t = np.bincount(dt_all[ret.pi & keep], minlength=n_types).astype(np.float64)
@@ -861,12 +849,11 @@ class Rank:
             floor_p = None
         target = ret.target
         use_teacher = bool(np.any(sched.ks_types > 0))
-        # Learner-side distillation (ScheduleCfg.distill_*): the frozen teacher's probs
-        # on the trained rows of the distill characters, through the same teacher term.
+        # learner 侧蒸馏（ScheduleCfg.distill_*）：通过相同的 teacher 项，在蒸馏角色
+        # 的训练行上施加冻结 teacher 的概率分布约束。
         dcfg = a.cfg
-        # "acting": the probs are the rows' own `tprob` (scored at serving time on the
-        # chars-off shadow rows); a distill row without them (its shadow was lost) gets
-        # no term and is counted.
+        # "acting"：概率直接取自行自带的 `tprob`（在 serving 时对 chars-off 影子行
+        # 打分得到）；缺失该概率的蒸馏行（影子丢失）不计算该项并计入缺失统计。
         acting = bool(dcfg.distill_acting)
         distill_live = bool(
             dcfg.distill_on and sched.policy_on and (acting or self.distill is not None)
@@ -926,12 +913,12 @@ class Rank:
                 v=ret.trained[idx],
                 beta=beta[idx],
                 ks=ks_i,
-                dtype=ct_all[idx],  # the statistics' bins; the loss itself reads no type
+                dtype=ct_all[idx],  # 仅用于统计分桶；loss 本身不读取类型
                 teacher=teacher,
                 floor_p=None if floor_p is None else floor_p[idx],
                 floor_w=None if floor_w is None else floor_w[idx],
             )
-            if d_teacher is not None:  # already on the device (from_numpy copies numpy)
+            if d_teacher is not None:  # 已在目标设备上（from_numpy 仅拷贝 numpy 数组）
                 lr_ = dataclasses.replace(lr_, teacher=d_teacher)
             return lr_
 
@@ -942,13 +929,11 @@ class Rank:
         steps = epochs_run = 0
         stopped = False
         tu = time.time()
-        # This rank's forwards of the epoch, built ahead of the steps. With
-        # `packed_update` a step's strata go through ONE packed (pad-free)
-        # forward instead of one padded forward each (#1550): the lane's
-        # micro-batches (~340 rows) are small enough that launching their
-        # kernels costs more than computing them, and merged padded strata
-        # would pad every row to the longest. The loss is a sum over rows, so
-        # the step's gradient is the same up to float rounding.
+        # 本 rank 在该 epoch 内的前向 batch，提前在后台构建。启用 `packed_update` 时，
+        # 单个 step 的所有 strata 合并为一次 packed（无 padding）前向，而非每个 stratum
+        # 单独执行 padded 前向（#1550）：lane 的 micro-batch（约 340 行）太小，kernel
+        # 启动开销高于计算本身，而若以 padded 方式合并则会把每行都填充到最长行。由于
+        # loss 按行求和，合并后每步梯度在浮点舍入误差内完全一致。
         merged = bool(getattr(cfg, "packed_update", False))
         chunk = max(1, int(getattr(cfg, "update_chunk", 3072)))
 
@@ -956,8 +941,8 @@ class Rank:
             own = [idx for idx in mb[rank] if len(idx)]
             if not (merged and own):
                 return own
-            # At most `update_chunk` rows a forward: with fewer ranks a rank gets more
-            # of the step, and one forward of it all does not fit a 24 GB device.
+            # 每次前向最多 `update_chunk` 行：当 rank 数较少时单 rank 分担更多行，
+            # 一次性全部前向会超出 24 GB 显存。
             rows_ = np.concatenate(own)
             return np.array_split(rows_, -(-len(rows_) // chunk))
 
@@ -993,7 +978,7 @@ class Rank:
                 g = self._sum(self._flat_grads())
                 if self.loss_scale is not None:
                     unscaled = self.loss_scale.unscale(g)
-                    if unscaled is None:  # an fp16 overflow: skip the step, not a NaN stop
+                    if unscaled is None:  # fp16 溢出：跳过本步，不触发 NaN 中止
                         self.opt.zero_grad(set_to_none=True)
                         continue
                     g = unscaled
@@ -1078,8 +1063,8 @@ class Rank:
         stats["ent_prox_t"] = type_dict(ent_mean, self.dtypes)
         ent_norm = np.where(ent_c_np > 0, ent_n_np / np.maximum(ent_c_np, 1.0), np.nan)
         stats["ent_norm_t"] = type_dict(ent_norm, self.dtypes)
-        # GH #1197, by character: the same normalised entropy and k3 KL per type, and
-        # the value loss over all types (the learner's `by_char`).
+        # GH #1197，按角色统计：同样的按类型归一化熵与 k3 KL，以及所有类型合并的
+        # 价值损失（对应 learner 的 `by_char`）。
         dts = self.dtypes
         stats["ent_norm_ct"] = char_type_means(ent_n_ct_np, ent_c_ct_np, dts, n_types)
         stats["kl_ct"] = char_type_means(sums_ct["kl_t"], sums_ct["n_pi_t"], dts, n_types)
@@ -1089,20 +1074,20 @@ class Rank:
             C.CHARACTERS[c]: float(vl_c[c] / nv_c[c]) for c in range(N_CHARS) if nv_c[c] > 0
         }
         if dcfg.distill_on:
-            # Learner-side distillation (its loss is the teacher term: also ks_kl/ks_loss).
+            # learner 侧蒸馏（其损失走 teacher 项，因此也记入 ks_kl / ks_loss）。
             n_v_all = float(sums["n_v"])
             stats.update(
                 {
                     "distill_lambda": d_lam,
                     "distill_source": dcfg.distill_source,
-                    # Teacher rows over epochs: forwards ("update"), stored probs ("acting").
+                    # 跨 epoch 的 teacher 行数：前向推理（"update"）或已存储概率（"acting"）。
                     "distill_rows": distill_rows,
-                    # "acting": distill rows the table trained without probs (shadow lost).
+                    # "acting"：table 参与训练但缺少概率的蒸馏行数（影子丢失）。
                     "distill_rows_missing": distill_missing,
                     "distill_fwd_s": distill_s,
                     "distill_kl": means.get("ks_kl", math.nan),
                     "distill_loss": means.get("ks_loss", math.nan),
-                    # Its share of the minibatch-mean loss (sum over the trained rows).
+                    # 在 minibatch 平均损失中的占比（按所有训练行摊分）。
                     "distill_loss_per_row": (
                         float(sums["ks_loss"]) / n_v_all if n_v_all > 0 else math.nan
                     ),
@@ -1129,8 +1114,8 @@ class Rank:
             age = it - np.asarray(table["iter"], np.int64)[tr]
             stats["row_age_mean"] = float(age.mean())
             stats["row_age_max"] = int(age.max())
-            # This iteration's own rows: the serving lag of the async loop (at most 1 by
-            # construction), apart from the held-back run rows' age (review LRN-3).
+            # 本次迭代自身的新行：反映异步循环的 serving 延迟（按构造至多为 1），
+            # 与暂存 run 行的龄期区分开（review LRN-3）。
             fresh = age == 0
             if fresh.any():
                 stats["staleness_fresh_mean"] = float(stale[fresh].mean())
@@ -1165,10 +1150,10 @@ class Rank:
         s = self._sum(s)
         return float(s[0] / s[1]) if float(s[1]) > 0 else math.nan
 
-    # ── checkpoints (rank 0) ────────────────────────────────────────────
+    # ── 检查点（rank 0） ────────────────────────────────────────────────
 
     def full_state(self, job: dict[str, Any]) -> dict[str, Any]:
-        """Everything a resume needs (the learner's `STATE_FORMAT`)."""
+        """组装恢复训练所需的全部状态（对应 learner 的 `STATE_FORMAT`）。"""
         stamps = dict(job["stamps"])
         return {
             "format": job["format"],
@@ -1180,8 +1165,8 @@ class Rank:
             ),
             "opt": self.opt.state_dict(),
             "ema": None if self.ema is None else self.ema.state_dict(),
-            # fp16 only (`update_amp`); a bf16 or fp32 resume ignores it and an fp16
-            # resume of a state without it starts a fresh scale.
+            # 仅用于 fp16（`update_amp`）；bf16 或 fp32 恢复时忽略该项，
+            # 而 fp16 恢复不含该项的状态时会从初始 scale 重新开始。
             "loss_scale": None if self.loss_scale is None else self.loss_scale.state(),
             "algo": self.algo.to_dict(),
             "learner": job["learner_state"],
@@ -1190,7 +1175,7 @@ class Rank:
         }
 
     def slim_state(self, job: dict[str, Any]) -> dict[str, Any]:
-        """The weights and every EMA (ops contract: a slim state)."""
+        """仅包含模型权重与所有 EMA（ops contract 中的 slim state）。"""
         kw = {
             "schema_sha256": self.schema_sha256,
             "vocab_sha256": self.vocab_sha256,
@@ -1205,8 +1190,8 @@ class Rank:
         }
 
     def save(self, job: dict[str, Any]) -> list[str]:
-        """Write what `job` asks for through `ppo.e2e.ckpt`: state.pt, a rolling full
-        state, pinned states (one per reason) and a slim state."""
+        """按 `job` 要求通过 `ppo.e2e.ckpt` 写出状态文件：state.pt、滚动全量状态、
+        固定保留状态（pinned states，按原因各一份）以及 slim 状态。"""
         sd = ckpt.SaveDir(job["save_dir"])
         d = int(job["learner_state"]["decisions"])
         it = int(job["learner_state"]["it"])
@@ -1240,7 +1225,7 @@ def normalized_entropy_by_type(
     mask: np.ndarray,
     n_types: int,
 ) -> torch.Tensor:
-    """Entropy / log(n_classes) summed per decision type over ``mask`` rows (stats only)."""
+    """按决策类型累加 ``mask`` 行的归一化熵 Entropy / log(n_classes)（仅用于统计）。"""
     dev = logits.device
     m = upload(np.asarray(mask, bool), dev)
     nc = torch.where(m, n_classes.long(), torch.full_like(n_classes.long(), 2))
@@ -1257,8 +1242,8 @@ def normalized_entropy_by_type(
 def is_tails(
     lp_prox: np.ndarray, lp_behav: np.ndarray, pi: np.ndarray, cap: float
 ) -> dict[str, float]:
-    """IS weight pi_prox / pi_behav over student-acted trained rows: p01, p99, max and the
-    share above the clamp (ops contract `is_tails`)."""
+    """统计 student 执行的训练行上 IS weight（pi_prox / pi_behav）的尾部指标：
+    p01、p99、最大值以及超过截断上限的比例（ops contract 中的 `is_tails`）。"""
     m = np.asarray(pi, bool)
     if not m.any():
         return {"p01": math.nan, "p99": math.nan, "max": math.nan, "frac_clamped": math.nan}
@@ -1272,9 +1257,9 @@ def is_tails(
 
 
 def held_blob(h: dict[str, Any] | None) -> dict[str, Any] | None:
-    """The held rows (a `contracts` row batch: tokens, teacher probabilities, acting-time
-    fields) from the learner's shm, as tensors a `weights_only` load reads back
-    (`learner.held_from_state`)."""
+    """从 learner 的共享内存中读取暂存行（一个 `contracts` row batch：包含 Token、
+    teacher 概率与行动时字段），转为可供 `weights_only` 加载读回的张量字典
+    （见 `learner.held_from_state`）。"""
     if not h:
         return None
     shm = shared_memory.SharedMemory(name=h["shm"], track=False)
@@ -1291,7 +1276,7 @@ def held_blob(h: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def variant_decay(variant: str) -> float | None:
-    """ "raw" -> None; "ema0996" -> 0.996 (the ops contract's eval variant names)."""
+    """将评估变体名解析为衰减率："raw" -> None；"ema0996" -> 0.996（ops contract 约定）。"""
     if variant == "raw":
         return None
     digits = variant.removeprefix("ema")
@@ -1301,8 +1286,8 @@ def variant_decay(variant: str) -> float | None:
 
 
 def export_variant(state_path: str, variant: str, out: str) -> str:
-    """Write one variant (raw weights or an EMA) of a full or slim state as a WP4b net
-    checkpoint (`net.save_checkpoint`, what an evaluator loads); returns its sha256."""
+    """从全量或 slim 状态中导出一个变体（原始权重或某个 EMA）为 WP4b 网络 checkpoint
+    （`net.save_checkpoint`，供评估器加载）；返回导出文件的 sha256。"""
     st = torch.load(state_path, map_location="cpu", weights_only=True)
     if st.get("format") not in (*LEARNER_FORMATS, SLIM_FORMAT):
         raise ValueError(f"{state_path}: not an e2e learner or slim state")
@@ -1343,11 +1328,11 @@ def rank_main(
     inq: Any,
     outq: Any,
 ) -> None:
-    """A spawned update rank: ``("update", job)``, ``("save", job)`` or ``("stop",)``.
+    """子进程更新 rank 的入口：处理 ``("update", job)``、``("save", job)`` 或 ``("stop",)``。
 
-    It ignores SIGINT and SIGTERM: a signal sent to the whole process group (a
-    Ctrl-C, `timeout`) reaches the learner, which finishes the update in flight,
-    has rank 0 save, then stops the ranks. A rank whose learner died exits.
+    该进程忽略 SIGINT 和 SIGTERM：发送到整个进程组的信号（如 Ctrl-C、`timeout`）
+    由 learner 接收，learner 完成当前在途更新并让 rank 0 保存状态后，再通知各 rank 停止。
+    若所属 learner 异常退出，rank 会自动退出。
     """
     import faulthandler
 
@@ -1375,7 +1360,7 @@ def rank_main(
             try:
                 msg = inq.get(timeout=5.0)
             except queue.Empty:
-                if os.getppid() != parent:  # the learner died without a stop
+                if os.getppid() != parent:  # learner 未发送 stop 即已退出
                     break
                 continue
             if msg[0] == "stop":
