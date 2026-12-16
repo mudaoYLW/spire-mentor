@@ -218,7 +218,7 @@ impl PyE2eTrainEnv {
     /// Raises:
     ///     ValueError: an unknown cap key or build.
     #[new]
-    #[pyo3(signature = (rm, seed, *, first_ooc = false, capture = false, f9_seed = 0, f9_rate = 0.0, encode = true, priv_ = false, rare = None, caps = None, game_version = None, f9_queue_max = sts2_e2e::train::F9_QUEUE_MAX, detail = false, chars = false))]
+    #[pyo3(signature = (rm, seed, *, first_ooc = false, capture = false, f9_seed = 0, f9_rate = 0.0, encode = true, priv_ = false, rare = None, caps = None, game_version = None, f9_queue_max = sts2_e2e::train::F9_QUEUE_MAX, detail = false, chars = false, run_history = false))]
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     fn new(
         rm: &PyRunManager,
@@ -235,6 +235,7 @@ impl PyE2eTrainEnv {
         f9_queue_max: usize,
         detail: bool,
         chars: bool,
+        run_history: bool,
     ) -> PyResult<Self> {
         let mut c = Caps::default();
         for (k, v) in caps.unwrap_or_default() {
@@ -273,8 +274,10 @@ impl PyE2eTrainEnv {
             ),
             cache: {
                 // `factory.fill_chars()`: Ironclad rows carry the "chars" event.
+                // `factory.fill_run_history()`: rows carry the "run-history" event.
                 let mut cache = TokCache::new();
                 cache.set_chars(chars);
+                cache.set_run_history(run_history);
                 cache
             },
             encode,

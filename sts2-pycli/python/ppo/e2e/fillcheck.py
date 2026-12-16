@@ -213,7 +213,7 @@ def check(rb: Mapping[str, np.ndarray], filled: Iterable[str]) -> FillCheck:
     opt = (rb["tok_flags"] & np.uint8(C.TF_OPTION)) != 0
     for ev in C.FILL_EVENTS:
         if ev in key:
-            if ev not in (WP, CHARS, FOOL):
+            if ev not in (WP, CHARS, FOOL, C.FILL_RUN_HISTORY):
                 unchecked.append(ev)
             continue
         cols = reserved_cols(ev)
@@ -224,7 +224,14 @@ def check(rb: Mapping[str, np.ndarray], filled: Iterable[str]) -> FillCheck:
         ptok = _nonzero(pcat, pcont, cols)
         if ev == WP:  # PRIV_ENEMY is `cs.peek_intents`, a WP-ENG-1 getter
             ptok |= psec == C.SEC["PRIV_ENEMY"]
-        hits = int(_nonzero(cat, cont, cols).sum()) + int(ptok.sum())
+        tok_nz = _nonzero(cat, cont, cols)
+        if ev == CHARS:
+            # HIST_CTX shares spare continuous columns X_C_RES0..5 under "run-history".
+            tok_nz &= sec != C.SEC["HIST_CTX"]
+        elif ev == C.FILL_RUN_HISTORY:
+            tok_nz &= np.isin(sec, list(C.RUN_HISTORY_SECTION_IDS))
+            ptok &= False
+        hits = int(tok_nz.sum()) + int(ptok.sum())
         if secs := C.FILL_SLOTS.get(ev, {}).get("sections"):
             hits += int(np.isin(sec, list(secs)).sum())
         if ev == FOOL:  # the Wuppy rides in "chars"' ALLY section
@@ -237,6 +244,15 @@ def check(rb: Mapping[str, np.ndarray], filled: Iterable[str]) -> FillCheck:
         if hits:
             stray[ev] = hits
             problems.append(f"{ev} is not declared but {hits} token(s) or row(s) carry it")
+    if C.FILL_RUN_HISTORY in key and n:
+        hist_row = np.zeros(n, bool)
+        hist_row[tok_row[sec == C.SEC["HIST_CTX"]]] = True
+        nh = int(hist_row.sum())
+        if nh < CHAR_MIN * n:
+            problems.append(
+                f"{C.FILL_RUN_HISTORY} declared but HIST_CTX is present on {nh}/{n} rows "
+                f"(< {CHAR_MIN:.0%}): the workers do not tokenize with it (factory.fill_run_history)"
+            )
     if combat_rows < MIN_ROWS:
         problems.append(f"inconclusive: {combat_rows} combat rows < {MIN_ROWS}")
     elif WP in key:

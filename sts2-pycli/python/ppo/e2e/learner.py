@@ -1137,6 +1137,8 @@ class Learner:
         factory.set_fill_reward_screen(C.FILL_REWARD_SCREEN in cfg.filled)
         # ……以及选牌界面（GH #1790）。
         factory.set_fill_deck_select(C.FILL_DECK_SELECT in cfg.filled)
+        # ……以及诚实局内历史（已遇怪/精英/事件与问号概率）。
+        factory.set_fill_run_history(C.FILL_RUN_HISTORY in cfg.filled)
         try:
             from .practice import check_practice_mix
 

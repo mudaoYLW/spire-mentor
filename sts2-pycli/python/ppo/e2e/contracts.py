@@ -341,7 +341,18 @@ RESERVED_SECTIONS: Final = frozenset(
     i
     for i, s in enumerate(SECTIONS)
     if s.startswith("RES_")
-    and s not in ("RES_44", "RES_45", "RES_46", "RES_47", "RES_OPT_POTION_USE", "RES_OPT_REWARD")
+    and s
+    not in (
+        "RES_44",
+        "RES_45",
+        "RES_46",
+        "RES_47",
+        "RES_56",
+        "RES_57",
+        "RES_58",
+        "RES_OPT_POTION_USE",
+        "RES_OPT_REWARD",
+    )
 )
 SUMMARY_SECTIONS: Final = (24, 25, 26, 27, 28)
 OOC_OPTION_SECTIONS: Final = frozenset(range(32, 39)) | frozenset({39, 40, 41, 42, 43})
@@ -1001,6 +1012,35 @@ def deck_select_declared() -> bool:
     return os.environ.get(DECK_SELECT_ENV, "") == "1"
 
 
+# 4f. "run-history" 填充事件：诚实的局内历史（本幕已遇普通怪/精英、本局已遇事件及
+# 问号房动态概率），别名占用 RES_56..58 与 X_C_RES0..5，不改变 schema_sha256。
+FILL_RUN_HISTORY: Final = "run-history"
+RUN_HISTORY_SECTIONS: Final[Mapping[str, str]] = {
+    "HIST_CTX": "RES_56",
+    "HIST_ENCOUNTERS": "RES_57",
+    "HIST_EVENTS": "RES_58",
+}
+RUN_HISTORY_CONT: Final[Mapping[str, str]] = {
+    "H_MONSTERS": "X_C_RES0",
+    "H_ELITES": "X_C_RES1",
+    "H_EVENTS": "X_C_RES2",
+    "H_UNK_MONSTER": "X_C_RES3",
+    "H_UNK_SHOP": "X_C_RES4",
+    "H_UNK_TREASURE": "X_C_RES5",
+}
+SEC.update({a: SEC[r] for a, r in RUN_HISTORY_SECTIONS.items()})  # type: ignore[attr-defined]
+XF.update({a: XF[r] for a, r in RUN_HISTORY_CONT.items()})  # type: ignore[attr-defined]
+RUN_HISTORY_SECTION_IDS: Final = tuple(SEC[a] for a in ("HIST_CTX", "HIST_ENCOUNTERS", "HIST_EVENTS"))
+_RUN_HISTORY_LIVE: Final[Mapping[int, tuple[tuple[int, ...], tuple[int, ...]]]] = {
+    SEC["HIST_CTX"]: (
+        (XC["X_ID_MAIN"], XC["X_ID_AUX"]),
+        tuple(XF[a] for a in RUN_HISTORY_CONT),
+    ),
+    SEC["HIST_ENCOUNTERS"]: ((), ()),
+    SEC["HIST_EVENTS"]: ((), ()),
+}
+
+
 # 每个 Section 的完整活跃列集合：冻结基础表加上各填充事件追加的槽位。
 # `schema_sha256` 仅对 `_SECTION_LIVE_BASE` 计算哈希。
 _FOOL_LIVE: Final[Mapping[int, tuple[tuple[int, ...], tuple[int, ...]]]] = {
@@ -1010,10 +1050,13 @@ _FOOL_LIVE: Final[Mapping[int, tuple[tuple[int, ...], tuple[int, ...]]]] = {
 }
 SECTION_LIVE: Final[Mapping[int, tuple[tuple[int, ...], tuple[int, ...]]]] = _with_fill(
     _with_fill(
-        _with_fill(_with_fill(_SECTION_LIVE_BASE, _CHARS_LIVE), _OOC_POTION_LIVE),
-        _REWARD_SCREEN_LIVE,
+        _with_fill(
+            _with_fill(_with_fill(_SECTION_LIVE_BASE, _CHARS_LIVE), _OOC_POTION_LIVE),
+            _REWARD_SCREEN_LIVE,
+        ),
+        _with_fill(_FOOL_LIVE, _DECK_SELECT_LIVE),
     ),
-    _with_fill(_FOOL_LIVE, _DECK_SELECT_LIVE),
+    _RUN_HISTORY_LIVE,
 )
 # 各填充事件在列状态之外额外占用的预留输入槽位（对于声明了该事件的启动配置，
 # `net.layout(filled)` 会将这些槽位初始化为活跃状态）。
@@ -1036,9 +1079,17 @@ FILL_SLOTS: Final[Mapping[str, Mapping[str, tuple[int, ...]]]] = {
         "cat": tuple(XC[a] for a in FOOL_CAT),
         "cont": (),
     },
+    FILL_RUN_HISTORY: {
+        "sections": RUN_HISTORY_SECTION_IDS,
+        "cat": (),
+        "cont": tuple(XF[a] for a in RUN_HISTORY_CONT),
+    },
 }
 # 填充事件向策略门面（policy facade）额外开放的 `rm.*` 读取接口（`POLICY_CALLS` 已参与哈希）。
-FILL_POLICY_CALLS: Final[Mapping[str, frozenset[str]]] = {FILL_CHARS: frozenset({"rm.character"})}
+FILL_POLICY_CALLS: Final[Mapping[str, frozenset[str]]] = {
+    FILL_CHARS: frozenset({"rm.character"}),
+    FILL_RUN_HISTORY: frozenset({"rm.run_history"}),
+}
 
 
 def char_id(character: Any) -> int:
@@ -1398,6 +1449,7 @@ FILL_EVENTS: Final = (
     FILL_OOC_POTION,
     FILL_FOOL,
     FILL_DECK_SELECT,
+    FILL_RUN_HISTORY,
 )
 
 
@@ -2216,6 +2268,16 @@ def _check_row(
     if not 1 <= nb <= MAX_BOSS_TOKENS:
         _fail(f"{where}: {nb} BOSS tokens after the summaries (want 1-{MAX_BOSS_TOKENS})")
     body0 = h + nb
+    # "run-history" 填充事件（第 4f 节）：位于 BOSS 之后的 3 个头部 Token（战斗与 OOC 行均有）。
+    if (
+        body0 + 3 <= nt
+        and sec[body0] == SEC["HIST_CTX"]
+        and sec[body0 + 1] == SEC["HIST_ENCOUNTERS"]
+        and sec[body0 + 2] == SEC["HIST_EVENTS"]
+    ):
+        body0 += 3
+    if np.isin(sec[body0:], RUN_HISTORY_SECTION_IDS).any():
+        _fail(f"{where}: HIST_* tokens may appear only as a triple right after BOSS")
     # "chars" 填充事件（第 4b 节）：战斗行的 ALLY 与 ORB Token 位于头部与 S_ctx 块之间；
     # 仅当设置了 X_CHAR（其余角色的对局或显式声明）时，行内才允许携带该事件的输入。
     n_ext = 0
@@ -2234,7 +2296,9 @@ def _check_row(
         _fail(f"{where}: more than one MELODY token")
     if _IS_EXT_SEC[sec[body0 + n_ext :]].any():
         _fail(f"{where}: an ALLY, ORB, ARROW or MELODY token outside a combat row's head")
-    if cat[0, XC["X_CHAR"]] == 0 and (n_ext or (b["cont"][t0:t1][:, XF["E_DOOMED"]] != 0).any()):
+    if cat[0, XC["X_CHAR"]] == 0 and (
+        n_ext or ((sec != SEC["HIST_CTX"]) & (b["cont"][t0:t1][:, XF["E_DOOMED"]] != 0)).any()
+    ):
         _fail(f'{where}: "chars" inputs on a row without X_CHAR')
     body0 += n_ext
     if cat[0, XC["X_DTYPE"]] != dtype:
@@ -2318,10 +2382,10 @@ def _check_row(
         n_map = int((body == SEC["MAPNODE"]).sum())
         if n_map > MAX_MAPNODES or (n_map and dtype != DT["MAP"]):
             _fail(f"{where}: MAPNODE tokens only on MAP rows, at most {MAX_MAPNODES}")
-    # 池化条目：TF_POOLED 精确标记 5 个 SUM_* Token（空牌堆对应的 Token 没有条目）。
-    is_sum = _IS_SUM_SEC[sec]
+    # 池化条目：TF_POOLED 精确标记 5 个 SUM_* Token 及可选的 HIST_ENCOUNTERS / HIST_EVENTS。
+    is_sum = _IS_SUM_SEC[sec] | (sec == SEC["HIST_ENCOUNTERS"]) | (sec == SEC["HIST_EVENTS"])
     if not np.array_equal((flags & TF_POOLED) != 0, is_sum):
-        _fail(f"{where}: TF_POOLED must mark exactly the SUM_* tokens")
+        _fail(f"{where}: TF_POOLED must mark exactly the SUM_* / HIST_ENCOUNTERS / HIST_EVENTS tokens")
     p0, p1 = int(off["pool"][i]), int(off["pool"][i + 1])
     _check_pool(
         b["pool_tok"][p0:p1].astype(np.int64),

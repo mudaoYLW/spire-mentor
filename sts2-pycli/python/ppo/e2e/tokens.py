@@ -876,9 +876,59 @@ def _head(
         cat[XC["X_ID_MAIN"]] = _vid("encounter", b)
         cont[XF["B_ORDER"]] = float(k)
         cont[XF["B_ACT"]] = act / 3.0
+    from . import factory
+
+    if factory.fill_run_history():
+        _run_history_tokens(buf, run)
     if player is not None:
         _chars_tokens(buf, player)
     return buf, deck, ench
+
+
+def _run_history_tokens(buf: _Buf, run: _Run) -> None:
+    """生成 "run-history" 填充事件的 3 个头部 Token（HIST_CTX、HIST_ENCOUNTERS、HIST_EVENTS），
+    与 Rust 侧 `sts2_e2e::tokens::run_history_tokens` 逐比特一致。"""
+    h = run.read("run_history") or {}
+    norm = list(h.get("act_normal_encounters") or ())
+    elites = list(h.get("act_elite_encounters") or ())
+    events = list(h.get("visited_events") or ())
+
+    cat, cont = buf.new("HIST_CTX")
+    cat[XC["X_ID_MAIN"]] = _vid("encounter", elites[-1]) if elites else 0
+    cat[XC["X_ID_AUX"]] = _vid("encounter", norm[-1]) if norm else 0
+    cont[XF["H_MONSTERS"]] = float(h.get("monster_combats_this_act", 0)) / 10.0
+    cont[XF["H_ELITES"]] = float(h.get("elite_combats_this_act", 0)) / 5.0
+    cont[XF["H_EVENTS"]] = float(h.get("events_visited_this_act", 0)) / 10.0
+    cont[XF["H_UNK_MONSTER"]] = float(h.get("unk_monster_prob", 0.0))
+    cont[XF["H_UNK_SHOP"]] = float(h.get("unk_shop_prob", 0.0))
+    cont[XF["H_UNK_TREASURE"]] = float(h.get("unk_treasure_prob", 0.0))
+
+    enc_counts: dict[int, float] = {}
+    for e in norm:
+        vid = _vid("encounter", e)
+        enc_counts[vid] = enc_counts.get(vid, 0.0) + 1.0
+    for e in elites:
+        vid = _vid("encounter", e)
+        enc_counts[vid] = enc_counts.get(vid, 0.0) + 2.0
+    p_enc = buf.n
+    buf.new("HIST_ENCOUNTERS", CT.TF_POOLED)
+    for vid, w in enc_counts.items():
+        if vid:
+            buf.pool_tok.append(p_enc)
+            buf.pool_vid.append(vid)
+            buf.pool_w.append(w)
+
+    ev_counts: dict[int, float] = {}
+    for e in events:
+        vid = _vid("event", e)
+        ev_counts[vid] = ev_counts.get(vid, 0.0) + 1.0
+    p_ev = buf.n
+    buf.new("HIST_EVENTS", CT.TF_POOLED)
+    for vid, w in ev_counts.items():
+        if vid:
+            buf.pool_tok.append(p_ev)
+            buf.pool_vid.append(vid)
+            buf.pool_w.append(w)
 
 
 # ── 战斗（combat） ───────────────────────────────────────────────────────

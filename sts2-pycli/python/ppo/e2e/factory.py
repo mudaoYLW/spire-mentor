@@ -77,6 +77,24 @@ def set_fill_chars(on: bool) -> None:
         os.environ.pop(CHARS_ENV, None)
 
 
+# 本进程的样本行是否携带 "run-history" fill event：本幕已遇怪/精英、本局已遇事件及
+# 问号房动态概率（严格诚实，不读取未来队列）。
+RUN_HISTORY_ENV = "STS2_E2E_RUN_HISTORY"
+
+
+def fill_run_history() -> bool:
+    """本进程的样本行是否携带 "run-history" 事件。"""
+    return os.environ.get(RUN_HISTORY_ENV, "") == "1"
+
+
+def set_fill_run_history(on: bool) -> None:
+    """为本进程及其子进程声明（或取消）"run-history" 事件。"""
+    if on:
+        os.environ[RUN_HISTORY_ENV] = "1"
+    else:
+        os.environ.pop(RUN_HISTORY_ENV, None)
+
+
 # 本进程的 run 是否提供药水弹窗（"ooc-potion" fill event，GH #1606，SCHEMA.md
 # section 14）：在战斗外饮用或丢弃药水。learner 在 spawn workers 之前根据 `--filled`
 # 进行设置；未设置时，run 既不提供也不触发这两种动作，样本行遵循冻结 schema。

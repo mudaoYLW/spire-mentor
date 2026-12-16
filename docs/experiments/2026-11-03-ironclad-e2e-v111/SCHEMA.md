@@ -1695,3 +1695,27 @@ reads its `kinds` and `dtypes`). `schema_sha256` does not move.
   first reward if a run offers it (`mask_rejectable`), which is the
   auto-collect order.
 
+## 18. The "run-history" fill event
+
+When `"run-history"` is declared (`STS2_E2E_RUN_HISTORY=1`,
+`factory.fill_run_history()`), every row appends three honest head tokens right
+after the `BOSS` tokens (and before any combat `"chars"`/`"fool"` tokens),
+aliased onto reserved sections `RES_56`, `RES_57`, and `RES_58` and spare
+continuous columns `X_C_RES0..5` without changing `schema_sha256`:
+
+- `HIST_CTX` (`RES_56`): scalar per-act progress and live `?`-room pity odds —
+  `X_ID_MAIN` = last elite encounter fought this act (`0` if none),
+  `X_ID_AUX` = last normal encounter fought this act (`0` if none),
+  `H_MONSTERS` (`X_C_RES0`) = `monster_combats_this_act / 10`,
+  `H_ELITES` (`X_C_RES1`) = `elite_combats_this_act / 5`,
+  `H_EVENTS` (`X_C_RES2`) = `events_visited_this_act / 10`,
+  `H_UNK_MONSTER` (`X_C_RES3`) = current `?`-room monster odds,
+  `H_UNK_SHOP` (`X_C_RES4`) = current `?`-room shop odds,
+  `H_UNK_TREASURE` (`X_C_RES5`) = current `?`-room treasure odds.
+- `HIST_ENCOUNTERS` (`RES_57`, `TF_POOLED`): pooled `encounter` vocab IDs
+  already fought in the current act (weight `1.0` per normal encounter, `2.0`
+  per elite encounter). Strictly reads only `[..visited]` — never future queues.
+- `HIST_EVENTS` (`RES_58`, `TF_POOLED`): pooled `event` vocab IDs already
+  visited in the current run (weight `1.0` each).
+
+

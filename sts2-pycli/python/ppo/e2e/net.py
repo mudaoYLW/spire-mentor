@@ -2001,6 +2001,11 @@ def check_serving(stamps: Mapping[str, Any], where: str = "checkpoint") -> None:
             f'{where}: it read "{C.FILL_CHARS}", which this {factory.CHARACTER} process does'
             f" not fill: set {factory.CHARS_ENV}=1"
         )
+    if C.FILL_RUN_HISTORY in set(stamps.get("filled") or ()) and not factory.fill_run_history():
+        raise SchemaMismatch(
+            f'{where}: it read "{C.FILL_RUN_HISTORY}", which this process does'
+            f" not fill: set {factory.RUN_HISTORY_ENV}=1"
+        )
 
 
 def check_prior(net: E2ENet, where: str = "checkpoint") -> None:

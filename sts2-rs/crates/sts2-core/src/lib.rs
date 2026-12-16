@@ -174,6 +174,7 @@ pub mod potion_effects;
 // hook channels in `relic_effects` mutate.
 pub mod runstate;
 pub use runstate::{
+    RunHistory,
     CardReward, PendingClawsSelection, PendingDeckEnchant, PendingDeckTransform,
     PendingEffectCounts, PotionReward, RelicRarity, RelicReward, Reward, Room, RoomType, RunState,
 };

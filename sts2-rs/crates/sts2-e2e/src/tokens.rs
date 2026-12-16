@@ -142,6 +142,10 @@ pub struct TokCache {
     /// (`factory.fill_chars()`): true for a net whose launch declared it.
     /// Another character's rows always carry it.
     chars: bool,
+    /// Whether rows carry the "run-history" fill event
+    /// (`factory.fill_run_history()`): honest per-act encounter & event history
+    /// plus live `?`-room pity odds.
+    run_history: bool,
 }
 
 impl TokCache {
@@ -157,6 +161,11 @@ impl TokCache {
     /// which carry the flag without a net.
     pub fn set_chars(&mut self, on: bool) {
         self.chars = on;
+    }
+
+    /// Declare (or drop) the "run-history" fill event.
+    pub fn set_run_history(&mut self, on: bool) {
+        self.run_history = on;
     }
 
     /// Drop the run-static reads (`tokens.clear_cache()` at a run start).
@@ -873,10 +882,67 @@ fn head(
         buf.f(t, const { xf("B_ORDER") }, k as f64);
         buf.f(t, const { xf("B_ACT") }, act / 3.0);
     }
+    if cache.run_history {
+        let hist = run.rm.run_state.run_history();
+        run_history_tokens(&mut buf, &hist);
+    }
     if let Some(p) = player {
         chars_tokens(&mut buf, p);
     }
     (buf, st)
+}
+
+fn run_history_tokens(buf: &mut Buf, h: &sts2_core::RunHistory) {
+    let t = buf.new_tok(const { schema::sec("HIST_CTX") }, 0);
+    buf.c(
+        t,
+        const { xc("X_ID_MAIN") },
+        vid_s(Reg::Encounter, h.act_elite_encounters.last().copied()),
+    );
+    buf.c(
+        t,
+        const { xc("X_ID_AUX") },
+        vid_s(Reg::Encounter, h.act_normal_encounters.last().copied()),
+    );
+    buf.f(t, const { xf("H_MONSTERS") }, f64::from(h.monster_combats_this_act) / 10.0);
+    buf.f(t, const { xf("H_ELITES") }, f64::from(h.elite_combats_this_act) / 5.0);
+    buf.f(t, const { xf("H_EVENTS") }, f64::from(h.events_visited_this_act) / 10.0);
+    buf.f(t, const { xf("H_UNK_MONSTER") }, f64::from(h.unk_monster_prob));
+    buf.f(t, const { xf("H_UNK_SHOP") }, f64::from(h.unk_shop_prob));
+    buf.f(t, const { xf("H_UNK_TREASURE") }, f64::from(h.unk_treasure_prob));
+
+    let mut enc = Members::default();
+    for &e in &h.act_normal_encounters {
+        enc.add(vocab::load().id(Reg::Encounter, Some(e)), 1.0);
+    }
+    for &e in &h.act_elite_encounters {
+        enc.add(vocab::load().id(Reg::Encounter, Some(e)), 2.0);
+    }
+    let p = buf.len();
+    let _ = buf.new_tok(const { schema::sec("HIST_ENCOUNTERS") }, TF_POOLED);
+    let p16 = u16::try_from(p).unwrap_or(u16::MAX);
+    for &(id, w) in &enc.v {
+        if id != 0 {
+            buf.pool_tok.push(p16);
+            buf.pool_vid.push(id);
+            buf.pool_w.push(w);
+        }
+    }
+
+    let mut ev = Members::default();
+    for &e in &h.visited_events {
+        ev.add(vocab::load().id(Reg::Event, Some(e)), 1.0);
+    }
+    let p = buf.len();
+    let _ = buf.new_tok(const { schema::sec("HIST_EVENTS") }, TF_POOLED);
+    let p16 = u16::try_from(p).unwrap_or(u16::MAX);
+    for &(id, w) in &ev.v {
+        if id != 0 {
+            buf.pool_tok.push(p16);
+            buf.pool_vid.push(id);
+            buf.pool_w.push(w);
+        }
+    }
 }
 
 // ── combat ───────────────────────────────────────────────────────────────
@@ -2311,6 +2377,7 @@ pub fn encode_for(
     cache: &mut TokCache,
 ) -> Result<TokRow, String> {
     cache.set_chars(net.fills("chars"));
+    cache.set_run_history(net.fills("run-history"));
     let _tables = crate::build::Scope::enter(net.build()?);
     let row = encode(d, rm, cache)?;
     dump_row(d, &row);

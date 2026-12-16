@@ -233,6 +233,7 @@ class RsE2EEnv:
             priv_=True,
             rare=rare,
             chars=factory.fill_chars(),
+            run_history=factory.fill_run_history(),
             caps=caps,
             game_version=factory.GAME_VERSION,
             detail=bool(detail),
