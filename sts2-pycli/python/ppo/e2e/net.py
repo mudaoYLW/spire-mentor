@@ -1809,12 +1809,16 @@ class E2ENet(nn.Module):
         span = hi - lo + 1
         with torch.autocast(cat0.device.type, enabled=False):
             c_i = cat0.to(torch.int64)
-            w_c = torch.arange(1, c_i.shape[-1] + 1, device=cat0.device, dtype=torch.int64) * 1315423911
+            w_c = (
+                torch.arange(1, c_i.shape[-1] + 1, device=cat0.device, dtype=torch.int64) * 1_000_003
+            )
             h = (c_i * w_c).sum(dim=-1)
             f_i = cont0.to(torch.float16).view(torch.int16).to(torch.int64)
-            w_f = torch.arange(1, f_i.shape[-1] + 1, device=cont0.device, dtype=torch.int64) * 2654435761
+            w_f = (
+                torch.arange(1, f_i.shape[-1] + 1, device=cont0.device, dtype=torch.int64) * 1_000_033
+            )
             h = h ^ (f_i * w_f).sum(dim=-1)
-            h = (h ^ (h >> 16)) & 0x7FFFFFFF
+            h = (h ^ (h >> 13) ^ (h >> 23)) & 0x7FFFFFFF
             return lo + (h % span)
 
     def _core_fuse(self, s: torch.Tensor, x0: torch.Tensor) -> torch.Tensor:
