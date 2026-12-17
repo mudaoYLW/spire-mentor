@@ -438,3 +438,55 @@ def test_a_double_boss_segment_plays_to_the_outcome(won_run_captures) -> None:
         assert t.total_reward == pytest.approx(
             1.0 + 0.05 + 0.002 * (t.floor - cap.snap.total_floor() - 1)
         )
+
+
+def test_prioritized_practice_mix_validation_and_eviction() -> None:
+    m = P.check_practice_mix({"fail_weight": 8.0, "hp_loss_weight": 4.0, "hp_loss_frac": 0.35})
+    assert m == {"fail_weight": 8.0, "hp_loss_weight": 4.0, "hp_loss_frac": 0.35}
+    for bad in (
+        {"fail_weight": 0.5},
+        {"hp_loss_weight": float("nan")},
+        {"hp_loss_frac": 0.0},
+        {"hp_loss_frac": 1.2},
+    ):
+        with pytest.raises(ValueError):
+            P.check_practice_mix(bad)
+
+    q = P.PracticeQueues(worker=0, seed=7, mix=m, queue_len=8, max_uses=4)
+    assert q.prioritized
+    e_fail = q.add(fake("BOSS_ACT3_DOUBLE", 100), now=1)
+    q.mark_outcome(e_fail, lost=True, hp_loss_frac=1.0)
+    e_heavy = q.add(fake("BOSS_ACT3_DOUBLE", 101), now=2)
+    q.mark_outcome(e_heavy, lost=False, hp_loss_frac=0.40)
+    e_easy = q.add(fake("BOSS_ACT3_DOUBLE", 102), now=3)
+    q.mark_outcome(e_easy, lost=False, hp_loss_frac=0.10)
+    assert e_fail is not None and e_fail.weight == pytest.approx(8.0)
+    assert e_heavy is not None and e_heavy.weight == pytest.approx(4.0)
+    assert e_easy is not None and e_easy.weight == pytest.approx(1.0)
+
+    # Flood with 20 easy wins: prioritized entries survive eviction!
+    for k in range(20):
+        q.add(fake("BOSS_ACT3_DOUBLE", 200 + k), now=10 + k)
+    seeds = {e.cap.seed for e in q.q["BOSS_ACT3_DOUBLE"]}
+    assert 100 in seeds and 101 in seeds
+    assert 102 not in seeds
+    assert q.stats["priority/fail/BOSS_ACT3_DOUBLE"] == 1
+    assert q.stats["priority/hp_loss/BOSS_ACT3_DOUBLE"] == 1
+
+
+def test_prioritized_take_oversamples_hard_entries() -> None:
+    q = P.PracticeQueues(
+        worker=0,
+        seed=42,
+        mix={"fail_weight": 10.0, "hp_loss_weight": 4.0},
+        queue_len=16,
+        max_uses=10_000,
+    )
+    hard = q.add(fake("BOSS_ACT2", 999), now=0)
+    q.mark_outcome(hard, lost=True)
+    for k in range(10):
+        q.add(fake("BOSS_ACT2", k), now=1)
+    # Expected draw probability of seed 999 is 10 / (10 + 10) = 0.50 (vs 1/11 = 9% uniform).
+    hits = sum(1 for _ in range(1000) if q.take("BOSS_ACT2").cap.seed == 999)
+    assert 420 <= hits <= 580
+    assert q.stats["taken_priority/BOSS_ACT2"] == hits

@@ -145,7 +145,17 @@ def is_practice_slot(slot: int, n_slots: int, t: float, share: float | None = No
     return int(slot) < practice_slots(n_slots, t, share)
 
 
-PRACTICE_MIX_KEYS = ("share", "boss", "boss_mix", "elite_mix", "characters")
+PRACTICE_MIX_KEYS = (
+    "share",
+    "boss",
+    "boss_mix",
+    "elite_mix",
+    "characters",
+    "fail_weight",
+    "hp_loss_weight",
+    "hp_loss_frac",
+)
+DEFAULT_HP_LOSS_FRAC = 0.35
 
 
 def _check_split(key: str, split: Any, cells: dict[str, float]) -> dict[str, float]:
@@ -174,6 +184,10 @@ def check_practice_mix(mix: dict[str, Any]) -> dict[str, Any]:
       默认拆分比例（会自动归一化；未列出的 cell 不会被直接抽中，但仍可作为回退目标）。
     * "characters"：`contracts.CHARACTERS` 的非空子集列表；队列只保留这些角色对局的
       捕获，因此 practice 也仅从这些角色启动。
+    * "fail_weight" / "hp_loss_weight"（均 >= 1.0，默认 1.0）与 "hp_loss_frac"（(0, 1]，
+      默认 0.35）：失败/重伤优先重打权重；任一权重 > 1.0 时，对应战斗失败或掉血比例达到
+      `hp_loss_frac` 的战前快照会提高抽样权重并在队列满时优先保留，直至用满 `max_uses`
+      次或过期。
     """
     bad = sorted(set(mix) - set(PRACTICE_MIX_KEYS))
     if bad:
@@ -196,6 +210,17 @@ def check_practice_mix(mix: dict[str, Any]) -> dict[str, Any]:
         if unknown:
             raise ValueError(f"characters: unknown {unknown} (known: {', '.join(C.CHARACTERS)})")
         out["characters"] = sorted({str(c) for c in chars}, key=C.CHARACTERS.index)
+    for k in ("fail_weight", "hp_loss_weight"):
+        if k in mix:
+            v = float(mix[k])
+            if not math.isfinite(v) or v < 1.0:
+                raise ValueError(f"{k} {v} must be finite and >= 1.0")
+            out[k] = v
+    if "hp_loss_frac" in mix:
+        v = float(mix["hp_loss_frac"])
+        if not math.isfinite(v) or not (0.0 < v <= 1.0):
+            raise ValueError(f"hp_loss_frac {v} must be in (0, 1]")
+        out["hp_loss_frac"] = v
     return out
 
 
@@ -204,6 +229,7 @@ class Entry:
     cap: Capture
     born: int  # 捕获时的决策时钟
     uses: int = 0
+    weight: float = 1.0
 
 
 @dataclass
@@ -243,33 +269,59 @@ class PracticeQueues:
         self.characters: frozenset[str] | None = (
             frozenset(m["characters"]) if "characters" in m else None
         )
+        self.fail_weight: float = float(m.get("fail_weight", 1.0))
+        self.hp_loss_weight: float = float(m.get("hp_loss_weight", 1.0))
+        self.hp_loss_frac: float = float(m.get("hp_loss_frac", DEFAULT_HP_LOSS_FRAC))
+        self.prioritized: bool = self.fail_weight > 1.0 or self.hp_loss_weight > 1.0
         self.queue_len = int(queue_len)
         self.max_age = int(max_age)
         self.max_uses = int(max_uses)
         self.min_active = int(min_active)
-        self.q: dict[str, collections.deque[Entry]] = {
-            c: collections.deque(maxlen=self.queue_len) for c in CELLS
-        }
+        self.q: dict[str, list[Entry]] = {c: [] for c in CELLS}
         ss = np.random.SeedSequence([int(seed) & 0xFFFFFFFF, self.worker, 0x9AC7])
         self.rng = np.random.Generator(np.random.PCG64(ss))
         self.stats: collections.Counter = collections.Counter()
 
     # ── 捕获 ───────────────────────────────────────────────────────────────
 
-    def add(self, cap: Capture, now: int) -> None:
+    def add(self, cap: Capture, now: int) -> Entry | None:
         if not self.enabled:
-            return
+            return None
         if cap.cell not in self.q:
             self.stats["capture/unknown_cell"] += 1
-            return
+            return None
         q = self.q[cap.cell]
-        if len(q) == q.maxlen:
+        if len(q) >= self.queue_len:
             self.stats[f"evict_full/{cap.cell}"] += 1
-        q.append(Entry(cap=cap, born=int(now)))
+            if self.prioritized:
+                # 队列满时优先淘汰权重最低且最旧的条目，保护失败/重伤战前快照不被简单胜局挤出。
+                evict_idx = min(range(len(q)), key=lambda i: (q[i].weight, i))
+                del q[evict_idx]
+            else:
+                del q[0]
+        entry = Entry(cap=cap, born=int(now))
+        q.append(entry)
         self.stats[f"captured/{cap.cell}"] += 1
+        return entry
+
+    def mark_outcome(
+        self, entry: Entry | None, *, lost: bool, hp_loss_frac: float = 0.0
+    ) -> None:
+        """在完整对局打完该精英/Boss 战后回标其战前快照权重（仅在开启优先重打时生效）。"""
+        if entry is None or not self.prioritized:
+            return
+        if lost and self.fail_weight > 1.0:
+            entry.weight = max(entry.weight, self.fail_weight)
+            self.stats[f"priority/fail/{entry.cap.cell}"] += 1
+        elif self.hp_loss_weight > 1.0 and hp_loss_frac >= self.hp_loss_frac:
+            entry.weight = max(entry.weight, self.hp_loss_weight)
+            self.stats[f"priority/hp_loss/{entry.cap.cell}"] += 1
 
     def sink(
-        self, clock: Callable[[], int], character: str | None = None
+        self,
+        clock: Callable[[], int],
+        character: str | None = None,
+        on_entry: Callable[[Entry], None] | None = None,
     ) -> Callable[[Capture], None] | None:
         """返回一个 `EnvConfig.on_capture` 回调，在 `clock()` 时刻归档捕获；当 practice
         关闭，或该局 `character` 不在 lane 的 `practice_mix` "characters" 集合中时，返回
@@ -279,7 +331,13 @@ class PracticeQueues:
         if self.characters is not None and character not in self.characters:
             self.stats[f"capture/skipped_character/{character}"] += 1
             return None
-        return lambda cap: self.add(cap, clock())
+
+        def _capture(cap: Capture) -> None:
+            entry = self.add(cap, clock())
+            if entry is not None and on_entry is not None:
+                on_entry(entry)
+
+        return _capture
 
     def wants_practice(self, slot: int, n_slots: int, t: float) -> bool:
         """判断 env slot `slot` 下次是否启动 practice segment（关闭时恒为 False）。"""
@@ -288,7 +346,7 @@ class PracticeQueues:
     def expire(self, now: int) -> None:
         for cell, q in self.q.items():
             while q and int(now) - q[0].born > self.max_age:
-                q.popleft()
+                del q[0]
                 self.stats[f"expired/{cell}"] += 1
 
     def size(self, cell: str) -> int:
@@ -310,8 +368,14 @@ class PracticeQueues:
 
     def take(self, cell: str) -> Entry:
         q = self.q[cell]
-        k = int(self.rng.integers(len(q)))
+        if self.prioritized:
+            w = np.asarray([e.weight for e in q], dtype=float)
+            k = int(self.rng.choice(len(q), p=w / w.sum()))
+        else:
+            k = int(self.rng.integers(len(q)))
         e = q[k]
+        if e.weight > 1.0:
+            self.stats[f"taken_priority/{cell}"] += 1
         e.uses += 1
         if e.uses >= self.max_uses:
             del q[k]
@@ -394,6 +458,7 @@ class SegmentSource:
         mix: MixCfg | None = None,
         forced: ForcedCfg | None = None,
         human: HumanCfg | None = None,
+        on_entry: Callable[[Entry], None] | None = None,
     ) -> None:
         self.queues = queues
         self.seeds = seeds
@@ -401,6 +466,7 @@ class SegmentSource:
         self.mix = mix
         self.forced = forced
         self.human = human
+        self.on_entry = on_entry
         self.cfg = cfg or EnvConfig()
         if mix is not None:
             self.cfg = dataclasses.replace(self.cfg, characters=tuple(mix.characters))
@@ -424,7 +490,9 @@ class SegmentSource:
             char = draw_character(seed, self.t, self.mix)
             cfg = dataclasses.replace(cfg, character=char)
             self.stats[f"run/{char}"] += 1
-        cfg = dataclasses.replace(cfg, on_capture=self.queues.sink(self.clock, char))
+        cfg = dataclasses.replace(
+            cfg, on_capture=self.queues.sink(self.clock, char, on_entry=self.on_entry)
+        )
         start = draw_start(seed, char, self.human)
         if start is not None:
             cfg = dataclasses.replace(cfg, human_start=start, on_capture=None)

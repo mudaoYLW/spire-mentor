@@ -248,6 +248,17 @@ def error_record(
     }
 
 
+def _snap_hp(rm: Any) -> tuple[int, int] | None:
+    """读取 RunManager 的 (current_hp, max_hp)；无法读取时返回 None。"""
+    if rm is None:
+        return None
+    hp = getattr(rm, "current_hp", None)
+    mhp = getattr(rm, "max_hp", None)
+    if hp is None or mhp is None:
+        return None
+    return int(hp), max(1, int(mhp))
+
+
 class Slot:
     """单个 env 槽位：持有其 segment source、待处理决策以及当前 segment 的状态账本。"""
 
@@ -262,6 +273,8 @@ class Slot:
         self.kind = "run"
         self.cell: str | None = None
         self.t0 = time.time()
+        # 开启失败/重伤优先重打时，记录当前进行中的精英/Boss 战前快照：(entry, entry_hp, entry_max_hp, seen_combat)
+        self.pending_cap: tuple[Any, int, int, bool] | None = None
 
 
 def _char(env: Any) -> dict[str, str]:
@@ -387,6 +400,18 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
         )
         for k in range(n_envs)
     ]
+    if queues.prioritized:
+        for slot_item in slots:
+
+            def _bind_on_entry(slot_obj: Slot) -> Any:
+                def _on_entry(entry: Any) -> None:
+                    hp_pair = _snap_hp(entry.cap.snap)
+                    ehp, emhp = hp_pair if hp_pair is not None else (0, 1)
+                    slot_obj.pending_cap = (entry, ehp, emhp, False)
+
+                return _on_entry
+
+            slot_item.source.on_entry = _bind_on_entry(slot_item)
     fails = {"start": 0}
     counters: Counter = Counter()
     rounds = 0
@@ -396,6 +421,7 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
         s.uid = segment_uid(session, wid, s.k, s.count)
         s.t = 0
         s.t0 = time.time()
+        s.pending_cap = None
         # tokenizer 的 run-static 缓存以 RunManager 标识（`id(d.rm)`：E2EDecision 没有
         # `run_key`）为键并持有其引用。此处仅清除本槽位上一局的缓存条目，保证其他槽位的
         # 缓存保持预热，同时缓存中每个槽位最多保留一局。
@@ -433,6 +459,7 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
 
     def fail(s: Slot, t_last: int) -> None:
         counters["errors"] += 1
+        s.pending_cap = None
         err, ex = traceback.format_exc(limit=8), sys.exc_info()[1]
         etype = type(ex).__name__ if ex is not None else None
         env = s.env  # 在 env 创建之前就失败时为 None
@@ -495,6 +522,20 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                         continue
                 d = s.d
                 if not isinstance(d, (E2EDecision, RsDecision)):  # E2ETerminal 终态
+                    if s.pending_cap is not None and s.kind == "run":
+                        entry, entry_hp, entry_max_hp, _ = s.pending_cap
+                        s.pending_cap = None
+                        if d.outcome != "error" and d.cap is None:
+                            if not d.won:
+                                queues.mark_outcome(entry, lost=True, hp_loss_frac=1.0)
+                            else:
+                                cur = _snap_hp(getattr(s.env, "rm", None))
+                                loss = (
+                                    max(0, entry_hp - cur[0]) / max(1, entry_max_hp)
+                                    if cur is not None
+                                    else 0.0
+                                )
+                                queues.mark_outcome(entry, lost=False, hp_loss_frac=loss)
                     ends.append(
                         end_record(
                             s.uid,
@@ -513,6 +554,20 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                     log_end(s, d)
                     s.d = None
                     continue
+                if s.pending_cap is not None and s.kind == "run":
+                    entry, entry_hp, entry_max_hp, seen_combat = s.pending_cap
+                    if d.is_combat:
+                        if not seen_combat:
+                            s.pending_cap = (entry, entry_hp, entry_max_hp, True)
+                    elif seen_combat:
+                        s.pending_cap = None
+                        cur = _snap_hp(getattr(s.env, "rm", None))
+                        loss = (
+                            max(0, entry_hp - cur[0]) / max(1, entry_max_hp)
+                            if cur is not None
+                            else 0.0
+                        )
+                        queues.mark_outcome(entry, lost=False, hp_loss_frac=loss)
                 try:
                     tk = d.tok if rust else TK.encode(d, rare=rare, priv=True)
                     if tk.n_classes != d.n_classes:
