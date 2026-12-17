@@ -82,6 +82,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import os
 import pathlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -323,10 +324,35 @@ class NetConfig:
     valve: bool = False
     #: 也使用 fp32 运行 policy heads 的隐藏层（X-B 的回退方案，plan §9）。
     fp32_heads: bool = False
+    #: 注意力 Q/K 逐头 RMSNorm（稳定长程 PPO 注意力 logits）。
+    qk_norm: bool = False
+    #: 注意力 G1 逐维 Sigmoid 门控（SDPA 输出后乘 `sigmoid(h @ W_g)`，消除 Attention Sink）。
+    attn_gate: bool = False
+    #: 追加到每条决策序列末尾的可学习空白思考卡（Think Tokens）数量；0 表示关闭。
+    n_think: int = 0
+    #: 循环深度潜空间思考三段式主干：Prelude -> Core(循环) -> Coda + x0 输入锚定。
+    #: 当 `n_core > 0` 时启用，否则沿用原版 `n_layers` 层线性主干。
+    n_prelude: int = 0
+    n_core: int = 0
+    n_coda: int = 0
+    train_loops_min: int = 1
+    train_loops_max: int = 4
+    eval_loops: int = 4
 
     def __post_init__(self) -> None:
         if self.dim % self.n_heads:
             raise ValueError(f"dim {self.dim} is not a multiple of n_heads {self.n_heads}")
+        if self.n_think < 0:
+            raise ValueError(f"n_think must be >= 0, got {self.n_think}")
+        if self.n_core > 0:
+            if self.n_prelude < 0 or self.n_coda < 0:
+                raise ValueError("n_prelude and n_coda must be >= 0")
+            if self.train_loops_min < 1 or self.train_loops_max < self.train_loops_min:
+                raise ValueError(
+                    f"invalid train_loops [{self.train_loops_min}, {self.train_loops_max}]"
+                )
+            if self.eval_loops < 1:
+                raise ValueError(f"eval_loops must be >= 1, got {self.eval_loops}")
 
     def to_dict(self) -> dict[str, Any]:
         """仅包含纯基础类型，便于 `torch.load(weights_only=True)` 读回。"""
@@ -1307,35 +1333,66 @@ class NumStem(nn.Module):
 
 
 class Block(nn.Module):
-    """Pre-norm Transformer block：RMSNorm、Attention、RMSNorm、SwiGLU；无偏置。"""
+    """Pre-norm Transformer block：RMSNorm、Attention（可选 QK-Norm 与 G1 逐维门控）、RMSNorm、SwiGLU；无偏置。"""
 
-    def __init__(self, dim: int, heads: int, ffn: int) -> None:
+    def __init__(
+        self,
+        dim: int,
+        heads: int,
+        ffn: int,
+        *,
+        qk_norm: bool = False,
+        attn_gate: bool = False,
+    ) -> None:
         super().__init__()
         self.heads = heads
+        hd = dim // heads
         self.n1 = nn.RMSNorm(dim)
         self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.q_norm = nn.RMSNorm(hd) if qk_norm else None
+        self.k_norm = nn.RMSNorm(hd) if qk_norm else None
+        self.gate = nn.Linear(dim, dim, bias=False) if attn_gate else None
         self.out = nn.Linear(dim, dim, bias=False)
         self.n2 = nn.RMSNorm(dim)
         self.w1 = nn.Linear(dim, ffn, bias=False)
         self.v = nn.Linear(dim, ffn, bias=False)
         self.w2 = nn.Linear(ffn, dim, bias=False)
 
+    def _apply_qk_norm(
+        self, q: torch.Tensor, k: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+        if self.k_norm is not None:
+            k = self.k_norm(k)
+        return q, k
+
     def forward(self, x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
         """`x` `[B, T, D]`；`keep` `[B, 1, 1, T]`，True 表示可被注意的 key。"""
         b, t, d = x.shape
-        q, k, v = self.qkv(self.n1(x)).view(b, t, 3, self.heads, d // self.heads).unbind(2)
+        h1 = self.n1(x)
+        q, k, v = self.qkv(h1).view(b, t, 3, self.heads, d // self.heads).unbind(2)
+        q, k = self._apply_qk_norm(q, k)
         a = F.scaled_dot_product_attention(
             q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=keep
         )
-        x = x + self.out(a.transpose(1, 2).reshape(b, t, d))
+        a = a.transpose(1, 2).reshape(b, t, d)
+        if self.gate is not None:
+            a = a * torch.sigmoid(self.gate(h1))
+        x = x + self.out(a)
         h = self.n2(x)
         return x + self.w2(F.silu(self.w1(h)) * self.v(h))
 
     def forward_packed(self, x: torch.Tensor, attn: Varlen) -> torch.Tensor:
         """在紧排 token `x` `[N, D]` 上执行 `forward`（行划分由 `attn` 给出）。"""
         n, d = x.shape
-        q, k, v = self.qkv(self.n1(x)).view(n, 3, self.heads, d // self.heads).unbind(1)
-        x = x + self.out(attn(q, k, v).reshape(n, d))
+        h1 = self.n1(x)
+        q, k, v = self.qkv(h1).view(n, 3, self.heads, d // self.heads).unbind(1)
+        q, k = self._apply_qk_norm(q, k)
+        a = attn(q, k, v).reshape(n, d)
+        if self.gate is not None:
+            a = a * torch.sigmoid(self.gate(h1))
+        x = x + self.out(a)
         h = self.n2(x)
         return x + self.w2(F.silu(self.w1(h)) * self.v(h))
 
@@ -1345,14 +1402,18 @@ class Block(nn.Module):
         `forward(x, keep)[:, 0]` 相同。"""
         b, t, d = x.shape
         hd = d // self.heads
-        h = self.n1(x)
+        h1 = self.n1(x)
         w = self.qkv.weight
-        kv = F.linear(h, w[d:]).view(b, t, 2, self.heads, hd).unbind(2)
-        q = F.linear(h[:, :1], w[:d]).view(b, 1, self.heads, hd)
+        kv = F.linear(h1, w[d:]).view(b, t, 2, self.heads, hd).unbind(2)
+        q = F.linear(h1[:, :1], w[:d]).view(b, 1, self.heads, hd)
+        q, k = self._apply_qk_norm(q, kv[0])
         a = F.scaled_dot_product_attention(
-            q.transpose(1, 2), kv[0].transpose(1, 2), kv[1].transpose(1, 2), attn_mask=keep
+            q.transpose(1, 2), k.transpose(1, 2), kv[1].transpose(1, 2), attn_mask=keep
         )
-        y = x[:, 0] + self.out(a.reshape(b, d))
+        a = a.reshape(b, d)
+        if self.gate is not None:
+            a = a * torch.sigmoid(self.gate(h1[:, 0]))
+        y = x[:, 0] + self.out(a)
         return self._mlp_query(y)
 
     def forward_query(self, x: torch.Tensor, at: torch.Tensor, attn: Varlen) -> torch.Tensor:
@@ -1360,8 +1421,13 @@ class Block(nn.Module):
         所有 token 都作为 key，仅这些位置作为 query（`attn` 每行一个 query），
         且 MLP 仅在这些位置上运行。"""
         n, d = x.shape
-        q, k, v = self.qkv(self.n1(x)).view(n, 3, self.heads, d // self.heads).unbind(1)
-        y = x[at] + self.out(attn(q[at], k, v).reshape(len(at), d))
+        h1 = self.n1(x)
+        q, k, v = self.qkv(h1).view(n, 3, self.heads, d // self.heads).unbind(1)
+        q, k = self._apply_qk_norm(q, k)
+        a = attn(q[at], k, v).reshape(len(at), d)
+        if self.gate is not None:
+            a = a * torch.sigmoid(self.gate(h1[at]))
+        y = x[at] + self.out(a)
         return self._mlp_query(y)
 
     def _mlp_query(self, y: torch.Tensor) -> torch.Tensor:
@@ -1420,7 +1486,14 @@ class ValueModule(nn.Module):
     def __init__(self, cfg: NetConfig) -> None:
         super().__init__()
         self.blocks = nn.ModuleList(
-            Block(cfg.dim, cfg.n_heads, cfg.ffn) for _ in range(cfg.value_layers)
+            Block(
+                cfg.dim,
+                cfg.n_heads,
+                cfg.ffn,
+                qk_norm=cfg.qk_norm,
+                attn_gate=cfg.attn_gate,
+            )
+            for _ in range(cfg.value_layers)
         )
         self.norm = nn.RMSNorm(cfg.dim)
         self.v_combat = nn.Linear(cfg.dim, 1)
@@ -1566,7 +1639,34 @@ class E2ENet(nn.Module):
         self.small = nn.Embedding(L.small_rows, d, padding_idx=0)
         self.sec = nn.Embedding(L.n_section, d)
         self.num = NumStem(L.stem_in, cfg.num_hidden, d, L.zero_stem_cols)
-        self.blocks = nn.ModuleList(Block(d, cfg.n_heads, cfg.ffn) for _ in range(cfg.n_layers))
+        self.fixed_loops: int | None = None
+        blk_kw = {"qk_norm": cfg.qk_norm, "attn_gate": cfg.attn_gate}
+        if cfg.n_core > 0:
+            self.blocks = nn.ModuleList(
+                Block(d, cfg.n_heads, cfg.ffn, **blk_kw) for _ in range(cfg.n_prelude)
+            )
+            self.core_blocks: nn.ModuleList | None = nn.ModuleList(
+                Block(d, cfg.n_heads, cfg.ffn, **blk_kw) for _ in range(cfg.n_core)
+            )
+            self.coda_blocks: nn.ModuleList | None = nn.ModuleList(
+                Block(d, cfg.n_heads, cfg.ffn, **blk_kw) for _ in range(cfg.n_coda)
+            )
+            self.core_s_norm: nn.RMSNorm | None = nn.RMSNorm(d)
+            self.core_x0_norm: nn.RMSNorm | None = nn.RMSNorm(d)
+            self.core_adapter: nn.Linear | None = nn.Linear(2 * d, d, bias=False)
+        else:
+            self.blocks = nn.ModuleList(
+                Block(d, cfg.n_heads, cfg.ffn, **blk_kw) for _ in range(cfg.n_layers)
+            )
+            self.core_blocks = None
+            self.coda_blocks = None
+            self.core_s_norm = None
+            self.core_x0_norm = None
+            self.core_adapter = None
+        if cfg.n_think > 0:
+            self.think_emb: nn.Parameter | None = nn.Parameter(torch.empty(cfg.n_think, d))
+        else:
+            self.think_emb = None
         self.norm = nn.RMSNorm(d)
         self.kind = nn.Embedding(L.n_kind, d)
         self.head_combat = PolicyHead(d, cfg.head_hidden)
@@ -1580,6 +1680,8 @@ class E2ENet(nn.Module):
         with torch.no_grad():
             for emb in (self.ids, self.sec, self.kind, self.small):
                 nn.init.normal_(emb.weight, 0.0, cfg.emb_std)
+            if self.think_emb is not None:
+                nn.init.normal_(self.think_emb, 0.0, cfg.emb_std)
             self.ids.weight[0] = 0.0
             self.small.weight[0] = 0.0
             for off, size, absent, ok in zip(
@@ -1699,13 +1801,76 @@ class E2ENet(nn.Module):
                 prior = prior.index_add(0, pool_tok, pp)
         return x + self.num(torch.cat([cont, prior], -1))
 
+    def _row_loops(self, cat0: torch.Tensor, cont0: torch.Tensor) -> torch.Tensor:
+        """基于每行 RUNCTX（token 0）计算确定性循环次数 `loops` `[B]` ∈ [min, max]。
+        同一决策在 rollout 推理（serve）、prepass 与 update 中必然获得完全相同的循环轮数，
+        避免 PPO ratio 跨深度比较产生虚假 KL，同时在批内均匀覆盖 1..max 轮。"""
+        lo, hi = self.cfg.train_loops_min, self.cfg.train_loops_max
+        span = hi - lo + 1
+        with torch.autocast(cat0.device.type, enabled=False):
+            c_i = cat0.to(torch.int64)
+            w_c = torch.arange(1, c_i.shape[-1] + 1, device=cat0.device, dtype=torch.int64) * 1315423911
+            h = (c_i * w_c).sum(dim=-1)
+            f_i = cont0.to(torch.float16).view(torch.int16).to(torch.int64)
+            w_f = torch.arange(1, f_i.shape[-1] + 1, device=cont0.device, dtype=torch.int64) * 2654435761
+            h = h ^ (f_i * w_f).sum(dim=-1)
+            h = (h ^ (h >> 16)) & 0x7FFFFFFF
+            return lo + (h % span)
+
+    def _core_fuse(self, s: torch.Tensor, x0: torch.Tensor) -> torch.Tensor:
+        """Huginn 风格输入锚定融合：`Linear([RMSNorm(s); RMSNorm(x0)])`。"""
+        assert self.core_s_norm is not None
+        assert self.core_x0_norm is not None
+        assert self.core_adapter is not None
+        return self.core_adapter(torch.cat([self.core_s_norm(s), self.core_x0_norm(x0)], dim=-1))
+
     def trunk(self, b: TokenBatch) -> tuple[torch.Tensor, torch.Tensor]:
         """返回 `(residual stream, normed outputs)`，两者形状均为 `[B, T, D]`，
         仅基于 honest token 字段计算（不读取任何 PRIV 字段）。"""
         x = self.embed(b.cat, b.cont, b.sec, b.pool_t, b.pool_ok, b.pool_cnt)
+        bsz, t_orig, _ = x.shape
         keep = (~b.pad)[:, None, None, :]
+        if self.think_emb is not None:
+            m = self.think_emb.shape[0]
+            think = self.think_emb.to(x.dtype).unsqueeze(0).expand(bsz, m, -1)
+            x = torch.cat([x, think], dim=1)
+            keep_think = torch.ones((bsz, 1, 1, m), dtype=keep.dtype, device=keep.device)
+            keep = torch.cat([keep, keep_think], dim=-1)
         for blk in self.blocks:
             x = blk(x, keep)
+        if self.core_blocks is not None:
+            x0 = x
+            fixed = self.fixed_loops
+            if fixed is not None:
+                s = x0
+                for _ in range(fixed):
+                    s = self._core_fuse(s, x0)
+                    for blk in self.core_blocks:
+                        s = blk(s, keep)
+                x = s
+            elif self.cfg.train_loops_min == self.cfg.train_loops_max:
+                s = x0
+                for _ in range(self.cfg.train_loops_max):
+                    s = self._core_fuse(s, x0)
+                    for blk in self.core_blocks:
+                        s = blk(s, keep)
+                x = s
+            else:
+                loops = self._row_loops(b.cat[:, 0], b.cont[:, 0])
+                s = x0
+                out = x0
+                for step in range(1, self.cfg.train_loops_max + 1):
+                    s = self._core_fuse(s, x0)
+                    for blk in self.core_blocks:
+                        s = blk(s, keep)
+                    take = (loops == step)[:, None, None]
+                    out = torch.where(take, s, out)
+                x = out
+            if self.coda_blocks is not None:
+                for blk in self.coda_blocks:
+                    x = blk(x, keep)
+        if self.think_emb is not None:
+            x = x[:, :t_orig]
         return x, self.norm(x)
 
     def _logits(self, h: torch.Tensor, b: TokenBatch) -> torch.Tensor:
@@ -1756,10 +1921,72 @@ class E2ENet(nn.Module):
         """在 `PackedBatch` 上执行 `trunk`：返回 `[N, D]` 的 residual stream 与 normed
         outputs，仅基于 honest token 字段计算（不读取任何 PRIV 字段）。"""
         x = self.embed_packed(pb.cat, pb.cont, pb.sec, pb.pool_tok, pb.pool_cnt)
-        n = int(x.shape[0])
-        attn = Varlen(pb.cu, pb.cu, pb.max_len, pb.max_len, n, n, mode)
+        n = x.shape[0]
+        b = pb.n_real
+        orig_dst: torch.Tensor | None = None
+        if self.think_emb is not None:
+            m = self.think_emb.shape[0]
+            orig_idx = torch.arange(n, device=x.device)
+            row_of_tok = torch.searchsorted(pb.cu[1:].long(), orig_idx, right=True)
+            cu_ext = pb.cu + torch.arange(b + 1, device=x.device, dtype=pb.cu.dtype) * m
+            n_ext = n + b * m
+            orig_dst = orig_idx + row_of_tok * m
+            think_base = cu_ext[1:].long() - m
+            think_dst = (think_base[:, None] + torch.arange(m, device=x.device)[None, :]).reshape(-1)
+            x_ext = x.new_empty((n_ext, x.shape[1]))
+            x_ext[orig_dst] = x
+            x_ext[think_dst] = (
+                self.think_emb.to(x.dtype).unsqueeze(0).expand(b, m, -1).reshape(b * m, -1)
+            )
+            x = x_ext
+            cu_use = cu_ext
+            max_len_use = pb.max_len + m
+            n_use = n_ext
+        else:
+            cu_use = pb.cu
+            max_len_use = pb.max_len
+            n_use = n
+        attn = Varlen(cu_use, cu_use, max_len_use, max_len_use, n_use, n_use, mode)
         for blk in self.blocks:
             x = blk.forward_packed(x, attn)
+        if self.core_blocks is not None:
+            x0 = x
+            fixed = self.fixed_loops
+            if fixed is not None:
+                s = x0
+                for _ in range(fixed):
+                    s = self._core_fuse(s, x0)
+                    for blk in self.core_blocks:
+                        s = blk.forward_packed(s, attn)
+                x = s
+            elif self.cfg.train_loops_min == self.cfg.train_loops_max:
+                s = x0
+                for _ in range(self.cfg.train_loops_max):
+                    s = self._core_fuse(s, x0)
+                    for blk in self.core_blocks:
+                        s = blk.forward_packed(s, attn)
+                x = s
+            else:
+                r0 = pb.cu[:-1].long()
+                loops = self._row_loops(pb.cat[r0], pb.cont[r0])
+                row_of_tok_ext = torch.searchsorted(
+                    cu_use[1:].long(), torch.arange(n_use, device=x.device), right=True
+                )
+                tok_loops = loops[row_of_tok_ext]
+                s = x0
+                out = x0
+                for step in range(1, self.cfg.train_loops_max + 1):
+                    s = self._core_fuse(s, x0)
+                    for blk in self.core_blocks:
+                        s = blk.forward_packed(s, attn)
+                    take = (tok_loops == step)[:, None]
+                    out = torch.where(take, s, out)
+                x = out
+            if self.coda_blocks is not None:
+                for blk in self.coda_blocks:
+                    x = blk.forward_packed(x, attn)
+        if orig_dst is not None:
+            x = x[orig_dst]
         return x, self.norm(x)
 
     def _logits_packed(self, h: torch.Tensor, pb: PackedBatch) -> torch.Tensor:
@@ -1810,8 +2037,18 @@ class E2ENet(nn.Module):
 
     @torch.no_grad()
     def act_greedy(self, b: TokenBatch, *, bf16: bool | None = None) -> torch.Tensor:
-        """返回每个真实行的贪心（argmax）合并选项类别索引，`[n_real]` int64。"""
-        return self.policy(b, bf16=bf16)[: b.n_real].argmax(-1)
+        """返回每个真实行的贪心（argmax）合并选项类别索引，`[n_real]` int64。
+        循环深度网络在贪心推理时固定执行 `eval_loops`（可用环境变量 `STS2_E2E_EVAL_LOOPS` 覆盖以测试算力扩展）。"""
+        if self.core_blocks is None or self.fixed_loops is not None:
+            return self.policy(b, bf16=bf16)[: b.n_real].argmax(-1)
+        env_loops = os.environ.get("STS2_E2E_EVAL_LOOPS")
+        loops = int(env_loops) if env_loops else self.cfg.eval_loops
+        prev = self.fixed_loops
+        self.fixed_loops = loops
+        try:
+            return self.policy(b, bf16=bf16)[: b.n_real].argmax(-1)
+        finally:
+            self.fixed_loops = prev
 
     def param_groups(self, *, split_input: bool = False) -> dict[str, list[nn.Parameter]]:
         """返回 `{"trunk": ..., "value": ...}`：对应 plan §6 的两个优化器参数组
@@ -1845,6 +2082,18 @@ def param_breakdown(net: E2ENet) -> dict[str, int]:
     stems = n_params(net.sec) + n_params(net.small) + n_params(net.num)
     stems += n_params([net.id_gain, net.priv_id_gain, net.pool_gain])
     trunk = n_params(net.blocks) + n_params(net.norm)
+    if net.think_emb is not None:
+        trunk += n_params([net.think_emb])
+    if net.core_blocks is not None:
+        trunk += n_params(net.core_blocks)
+    if net.coda_blocks is not None:
+        trunk += n_params(net.coda_blocks)
+    if net.core_s_norm is not None:
+        trunk += n_params(net.core_s_norm)
+    if net.core_x0_norm is not None:
+        trunk += n_params(net.core_x0_norm)
+    if net.core_adapter is not None:
+        trunk += n_params(net.core_adapter)
     heads = n_params(net.kind) + n_params(net.head_combat) + n_params(net.head_ooc)
     out = {
         "id_table": n_params(net.ids),

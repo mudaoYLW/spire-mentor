@@ -1438,3 +1438,124 @@ def test_compiled_policy_matches_eager():
         for path in (pol, fwd_logits):
             xb = N.precision_gap(net, b, bf16_policy=path)
             assert xb["p99_abs_dlogp"] < 0.05 and xb["mean_kl"] < 1e-3, xb
+
+
+# ── G1 逐维门控 + QK-Norm + 循环深度潜空间思考 ──────────────────────────────
+
+
+def _gated_recurrent_cfg(**kw):
+    base = {
+        "dim": 64,
+        "n_heads": 4,
+        "ffn": 128,
+        "num_hidden": 64,
+        "head_hidden": 64,
+        "value_layers": 1,
+        "qk_norm": True,
+        "attn_gate": True,
+        "n_think": 4,
+        "n_prelude": 2,
+        "n_core": 2,
+        "n_coda": 2,
+        "train_loops_min": 1,
+        "train_loops_max": 4,
+        "eval_loops": 4,
+    }
+    base.update(kw)
+    return N.NetConfig(**base)
+
+
+def test_gated_qk_norm_block_query_paths_match():
+    torch.manual_seed(7)
+    blk = N.Block(64, 4, 128, qk_norm=True, attn_gate=True).eval()
+    x = torch.randn(3, 9, 64)
+    pad = torch.tensor(
+        [
+            [False, False, False, False, False, True, True, True, True],
+            [False, False, False, False, False, False, False, False, True],
+            [False, False, False, False, False, False, False, False, False],
+        ]
+    )
+    keep = (~pad)[:, None, None, :]
+    with torch.no_grad():
+        full = blk(x, keep)
+        first = blk.forward_first(x, keep)
+        torch.testing.assert_close(first, full[:, 0], rtol=0, atol=1e-5)
+
+        lens = (~pad).sum(dim=1).to(torch.int32)
+        cu = torch.cat([torch.zeros(1, dtype=torch.int32), lens.cumsum(0)])
+        xp = x[~pad]
+        n = int(xp.shape[0])
+        ml = int(lens.max())
+        at = cu[:-1].long()
+        packed = blk.forward_packed(xp, N.Varlen(cu, cu, ml, ml, n, n, "pad"))
+        one = torch.arange(len(lens) + 1, dtype=torch.int32)
+        queried = blk.forward_query(xp, at, N.Varlen(one, cu, 1, ml, len(lens), n, "pad"))
+        torch.testing.assert_close(packed[at], full[:, 0], rtol=0, atol=1e-5)
+        torch.testing.assert_close(queried, full[:, 0], rtol=0, atol=1e-5)
+
+
+def test_gated_recurrent_packed_matches_padded_and_eval_loops(monkeypatch):
+    cfg = _gated_recurrent_cfg()
+    net = _loud_heads(N.E2ENet(cfg, seed=11)).eval()
+    rb = _rows(12, seed=42, ppool=True)
+    # 1. Deterministic per-row hash loops (1..4): padded == packed
+    _assert_packed_matches(net, rb, bf16=False, atol=1e-4)
+    # 2. Fixed loops (e.g. eval_loops=4 and test-time scaling 6): padded == packed
+    for k in (1, 4, 6):
+        net.fixed_loops = k
+        _assert_packed_matches(net, rb, bf16=False, atol=1e-4)
+    net.fixed_loops = None
+    # 3. act_greedy uses eval_loops (or STS2_E2E_EVAL_LOOPS) and restores fixed_loops
+    b = N.to_batch(rb, "cpu")
+    g4 = net.act_greedy(b, bf16=False)
+    assert net.fixed_loops is None
+    net.fixed_loops = 4
+    torch.testing.assert_close(g4, net.policy(b, bf16=False)[: b.n_real].argmax(-1))
+    net.fixed_loops = None
+    monkeypatch.setenv("STS2_E2E_EVAL_LOOPS", "6")
+    g6 = net.act_greedy(b, bf16=False)
+    assert net.fixed_loops is None
+    net.fixed_loops = 6
+    torch.testing.assert_close(g6, net.policy(b, bf16=False)[: b.n_real].argmax(-1))
+
+
+def test_gated_recurrent_gradients_and_param_breakdown():
+    cfg = _gated_recurrent_cfg()
+    net = _loud_heads(N.E2ENet(cfg, seed=3)).train()
+    bd = N.param_breakdown(net)
+    assert bd["total"] == N.n_params(net)
+    b = N.to_batch(_rows(16, seed=99, ppool=True), "cpu")
+    out = net(b, bf16=False)
+    loss = out.logits[b.opt_mask].square().mean() + out.value.square().mean()
+    net.zero_grad(set_to_none=True)
+    loss.backward()
+    for name in (
+        "think_emb",
+        "core_adapter.weight",
+        "core_s_norm.weight",
+        "core_x0_norm.weight",
+        "blocks.0.q_norm.weight",
+        "blocks.0.k_norm.weight",
+        "blocks.0.gate.weight",
+        "core_blocks.0.gate.weight",
+        "coda_blocks.0.gate.weight",
+        "value.blocks.0.gate.weight",
+    ):
+        p = dict(net.named_parameters())[name]
+        assert p.grad is not None and float(p.grad.abs().sum()) > 0.0, name
+
+
+def test_gated_recurrent_checkpoint_roundtrip(tmp_path):
+    cfg = _gated_recurrent_cfg()
+    net = _loud_heads(N.E2ENet(cfg, seed=5)).eval()
+    ckpt = tmp_path / "gr.pt"
+    N.save_checkpoint(ckpt, net)
+    net2, _ = N.load_checkpoint(ckpt)
+    net2.eval()
+    assert net2.cfg == cfg
+    b = N.to_batch(_rows(8, seed=7, ppool=True), "cpu")
+    with torch.no_grad():
+        o1, o2 = net(b, bf16=False), net2(b, bf16=False)
+    torch.testing.assert_close(o1.logits[b.opt_mask], o2.logits[b.opt_mask], rtol=0, atol=0)
+    torch.testing.assert_close(o1.value, o2.value, rtol=0, atol=0)
