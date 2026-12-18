@@ -313,6 +313,10 @@ class Cfg:
     # 当 `prepass_reuse=False` 且 `adv_diag=False` 时 `v_behav` 不参与任何更新计算，
     # 开启后可省去推理服务与更新争抢单卡 GPU 时的 Value 前向开销。
     serve_policy_only: bool = False
+    # 覆盖循环深度网络（n_core > 0）的训练/评估思考轮数；<= 0 表示沿用 checkpoint 默认值。
+    train_loops_min: int = 0
+    train_loops_max: int = 0
+    eval_loops: int = 0
     # worker 通过复用的共享内存块而非管道发送每轮行数据（#1550，`roundshm`）：
     # Learner 的 reader 线程不再需要在 GIL 下拼接和反序列化每条 ~0.6 MB 的消息。
     shm_rounds: bool = True
@@ -1318,6 +1322,23 @@ class Learner:
                     "run with --rust-env false until its schedule ends"
                 )
         self.lr_watch = S.LrWatch(algo.cfg)
+        if cfg.train_loops_min > 0 or cfg.train_loops_max > 0 or cfg.eval_loops > 0:
+            ncfg = dict(net_ck["cfg"]["net"])
+            if int(ncfg.get("n_core", 0)) <= 0:
+                raise UsageError(
+                    "train_loops/eval_loops override requires a recurrent net (n_core > 0)"
+                )
+            if cfg.train_loops_min > 0:
+                ncfg["train_loops_min"] = int(cfg.train_loops_min)
+            if cfg.train_loops_max > 0:
+                ncfg["train_loops_max"] = int(cfg.train_loops_max)
+            if cfg.eval_loops > 0:
+                ncfg["eval_loops"] = int(cfg.eval_loops)
+            try:
+                NetConfig.from_dict(ncfg)
+            except ValueError as e:
+                raise UsageError(str(e)) from None
+            net_ck = {**net_ck, "cfg": {**net_ck["cfg"], "net": ncfg}}
         self.net_inf = net_from_state(
             net_ck, schema_sha256=SCHEMA_SHA256, vocab_sha256=self.stamps["vocab_sha256"]
         ).to(self.dev_i)
