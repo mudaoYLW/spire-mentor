@@ -238,8 +238,13 @@
 | 阶段 | 进阶 | 起点权重 | 零微调首轮 (`V-warm`) | 达标决策数 & 耗时 | 达标滚动 5 轮均胜率 | 状态 |
 |---|---|---|---:|---:|---:|---|
 | **`a4`** | **A4** | `GR-A0 158.18M raw` | **`63.5%`** (`floor 41.57`, 570 局) | **`4.46M` (~30 min)** | **`65.4% / 65%`** (`3/5 ≥ 65%`) | **已完成 → 晋级 A7** |
-| **`a7`** | **A7** | `GR-A4 4.20M raw` | 运行中 | — | 目标 `≥ 60%` | **训练中 (`sts2-a100`)** |
+| **`a7`** | **A7** | `GR-A4 4.20M raw` | `54.9%` (`it 4 U2`) | 进行中（`34.63M`，曾达 `roll5=59.9%`） | 目标 `≥ 60%` | **训练中 (`sts2-l4`, `2,636/s`)** |
 
+### GR 架构 `2.7×` 性能与显存大突破（2026-12-18，`6ab47d1` & `16fa726`）
+将 GR-A7 迁至 L4（72W / 23 GB）后吞吐跌至 `~985 dec/s`（`266s/轮`）且显存擦边 `20.5 GiB` 频发 CUDA OOM 告警，经全链路审计挖出 **5 项核心瓶颈并一次性落地**：
 
-
-
+1. **最大隐藏 Bug 根除（`16fa726` — 恢复真 BF16 FlashAttention）**：`Block._apply_qk_norm` 中 `nn.RMSNorm` 在 `bf16` autocast 下自动将输出升回 `fp32`，导致 `Varlen.__call__` 的 `q.dtype in (bfloat16, float16)` 判假，**此前 A100 与 L4 上全部 13 层注意力均静默退化为 FP32 Padded SDPA**。补上 `.to(q.dtype)` 后 13/13 层全部命中真正 BF16 FlashAttention varlen，仅此一项即大砍显存与耗时。
+2. **Core 前缀收缩（`6ab47d1` — 纯数学 100% 等价）**：`E2ENet._trunk_packed` 改为按每行 `loops` 降序重排（`4→3→2→1`），每轮仅切片连续活跃前缀（`100% → 75% → 50% → 25%`），已完成行立即退出后续 Core 前向与反向激活保存，Core 算力与激活显存直降 **`-37.5%`**（已过前向+反向梯度逐比特一致性单测）。
+3. **全路径编译融合（`6ab47d1`）**：开启 `--compile-serve true` 并在 `update.py` / `learner.py` 新增 `--compile-update true`（`torch.compile(dynamic=True)`），融合 GR 新增的 `qk_norm / attn_gate / core_fuse / SwiGLU` 逐元素算子；L4 独立微基准显示 `B=640` 训练前向+反向从 `3,369 rows/s (9.7 GiB)` 跃升至 **`5,571 rows/s (8.1 GiB)`（+65%）**，推理 `B=1024` 达 **`18,137 rows/s`（2×）**。
+4. **`--adv-filter pi+v --adv-filter-frac 0.01 --adv-filter-beta-rescale true`**：按 Gigaflow 方案过滤低信号战斗行（保留 ~80% 战斗行、~98% OOC 行），`kl` 与 `ev` 均完全稳定。
+5. **反面教训 — `--prepass-reuse true` 在 `staleness=1` 下不可用**：实测虽把单轮推至 `3,290/s`，但因 `lp_prox` 被锁定在滞后 1 步的 `lp_behav`，连续三轮引发 PPO 滞后锚点正反馈振荡（`kl: 0.0065 → 0.0203 → 0.0284`，逼迫 `KLControl` 把学习率压到 `m=0.30`）。关闭 `--prepass-reuse` 后 `kl` 一轮内瞬间回落至 **`0.0014–0.0028`**、`m` 迅速回满 **`1.00`**，且在 FlashAttention + 编译加持下稳态实测仍达 **`2,636 dec/s`（较优化前 `985/s` 净提速 `2.7×`！）**，峰值显存从 **`20.5 GiB`（OOM）直降至 `12.1 GiB`（`-8.4 GiB`，零 OOM）**。
