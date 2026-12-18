@@ -309,6 +309,10 @@ class Cfg:
     # eager 推理：lr 为 0 时，重要性采样比值的 p01/p99 从 0.986/1.014 放宽至 0.975/1.025
     # （相比之下，三分之一基础 lr 下的真实策略变化范围为 0.87/1.10）。
     compile_serve: bool = True
+    # 推理服务仅计算策略 logits（跳过 PRIV token embedding 与 ValueModule，v_behav 写 0）：
+    # 当 `prepass_reuse=False` 且 `adv_diag=False` 时 `v_behav` 不参与任何更新计算，
+    # 开启后可省去推理服务与更新争抢单卡 GPU 时的 Value 前向开销。
+    serve_policy_only: bool = False
     # worker 通过复用的共享内存块而非管道发送每轮行数据（#1550，`roundshm`）：
     # Learner 的 reader 线程不再需要在 GIL 下拼接和反序列化每条 ~0.6 MB 的消息。
     shm_rounds: bool = True
@@ -1344,11 +1348,17 @@ class Learner:
             self.distill_scorer = DistillScorer(
                 teacher, self.dev_i, int(algo.cfg.distill_flush_rows)
             )
+        if cfg.serve_policy_only and (cfg.prepass_reuse or cfg.adv_diag):
+            raise UsageError("serve_policy_only cannot be used with prepass_reuse or adv_diag")
         # 推理前向函数：仅编译一次，后续每次更新的 `load_state_dict` 原地覆写 `net_inf` 参数，
         # 编译产物会持续读取最新权重。
         self._fwd_packed = self.net_inf.forward_packed
+        self._policy_packed = self.net_inf.policy_packed
         if cfg.compile_serve and cfg.packed_serve and self.dev_i.type == "cuda":
-            self._fwd_packed = torch.compile(self.net_inf.forward_packed, dynamic=True)
+            if cfg.serve_policy_only:
+                self._policy_packed = torch.compile(self.net_inf.policy_packed, dynamic=True)
+            else:
+                self._fwd_packed = torch.compile(self.net_inf.forward_packed, dynamic=True)
         self.init_path = str(self.sd.p(f"{OC.CKPT_DIR}/rank_init.pt"))
         os.makedirs(os.path.dirname(self.init_path), exist_ok=True)
         ckpt.atomic_write(
@@ -1686,12 +1696,20 @@ class Learner:
         from .teachers import length_groups
 
         if self.cfg.packed_serve:
+            if self.cfg.serve_policy_only:
+                logits = self._policy_packed(to_packed(ch.rb, self.dev_i))
+                lp = torch.log_softmax(logits.float(), dim=-1)
+                return lp, torch.zeros(ch.n, dtype=torch.float32, device=self.dev_i)
             out = self._fwd_packed(to_packed(ch.rb, self.dev_i))
             return out.logp.float(), out.value.float()
         vis = np.concatenate([[0], np.cumsum(C.student_mask(ch.rb), dtype=np.int64)])
         off = ch.off["tok"]
         parts = length_groups(vis[off[1:]] - vis[off[:-1]], self.cfg.serve_groups)
         if len(parts) == 1:
+            if self.cfg.serve_policy_only:
+                logits = self.net_inf.policy(to_batch(ch.rb, self.dev_i))
+                lp = torch.log_softmax(logits[: ch.n].float(), dim=-1)
+                return lp, torch.zeros(ch.n, dtype=torch.float32, device=self.dev_i)
             out = self.net_inf(to_batch(ch.rb, self.dev_i))  # 无其他入队任务：无需 pin memory
             return out.logp[: ch.n].float(), out.value[: ch.n].float()
         # 使用 pinned memory：避免第 k + 1 组的上传等待第 k 组的在途前向。

@@ -522,6 +522,21 @@ def test_the_packed_serve_flag_parses_and_defaults_off() -> None:
     base = ["train", "--save-dir", "x"]
     assert not L.cfg_from_args(p.parse_args(base)).packed_serve
     assert L.cfg_from_args(p.parse_args([*base, "--packed-serve", "true"])).packed_serve
+    assert not L.cfg_from_args(p.parse_args(base)).serve_policy_only
+    assert L.cfg_from_args(p.parse_args([*base, "--serve-policy-only", "true"])).serve_policy_only
+
+
+def test_serve_policy_only_matches_packed_serving_logp_and_actions(tmp_path: Path) -> None:
+    """`serve_policy_only` skips Value/PRIV during serving: actions and `logp_behav`
+    agree identically with `packed_serve=True`, while `v_behav` is finite zeros."""
+    pk, st1 = _serve_round(tmp_path / "packed", 1, packed_serve=True)
+    po, st2 = _serve_round(tmp_path / "policy_only", 1, packed_serve=True, serve_policy_only=True)
+    for k in ("actor", "t_src", "tprob", "action", "iter"):
+        assert np.array_equal(pk[k], po[k], equal_nan=k == "tprob"), k
+    np.testing.assert_allclose(po["logp_behav"], pk["logp_behav"], rtol=0, atol=1e-5)
+    np.testing.assert_allclose(po["v_behav"], 0.0, rtol=0, atol=0)
+    for k in ("agree", "agree_n", "teacher_rows"):
+        assert st1[k] == st2[k], k
 
 
 def _meta(uid: int, t: int, *, boot: bool = False, practice: bool = False) -> np.ndarray:

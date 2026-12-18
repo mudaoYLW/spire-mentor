@@ -588,14 +588,18 @@ class Rank:
             b = to_batch(take(rows, idx), self.dev, pin=True, **NO_BUCKETS)
             return self.distill.policy(b)
 
-    def _fwd_packed(self, rows: Chunk, idx: np.ndarray) -> Any:
-        """在 packed（无 padding）路径上执行 `idx` 的 pre-pass 前向传播，
-        在 CUDA 上每个 rank 仅编译一次，方式与 learner 的 serving 一致（`Cfg.compile_serve`）。"""
+    def _run_packed(self, batch: Any) -> Any:
+        """在已构建的 `PackedBatch` 上执行 pre-pass 前向，CUDA 上每个 rank 仅编译一次。"""
         if self._packed is None:
             self._packed = self.net.forward_packed
             if self.dev.type == "cuda":
                 self._packed = torch.compile(self.net.forward_packed, dynamic=True)
-        return self._packed(self._packed_batch(rows, idx))
+        return self._packed(batch)
+
+    def _fwd_packed(self, rows: Chunk, idx: np.ndarray) -> Any:
+        """在 packed（无 padding）路径上执行 `idx` 的 pre-pass 前向传播，
+        在 CUDA 上每个 rank 仅编译一次，方式与 learner 的 serving 一致（`Cfg.compile_serve`）。"""
+        return self._run_packed(self._packed_batch(rows, idx))
 
     def _packed_batch(self, rows: Chunk, idx: np.ndarray) -> Any:
         return to_packed(take(rows, idx), self.dev, pin=True)
@@ -710,54 +714,94 @@ class Rank:
             other = other[~served[other]]
             chunks = [other[i : i + step] for i in range(0, len(other), step)]
         own_probe = packed or reuse  # probe strata 单独执行前向
+        # 当 `packed and not reuse` 时，probe strata 也是 `trained_idx` 的子集：将其从 `tr`
+        # 中扣除并在 probe 循环里只前向一次（同时写入 values/lp_prox/ent 与 probe_prox），
+        # 避免对 24 个 probe strata（约 6% 训练行）重复执行第二遍前向。
+        dedup_probe = packed and not reuse
         if own_probe:
-            tr = trained_idx[~served[trained_idx]]
+            if dedup_probe and probe:
+                in_probe = np.zeros(n, bool)
+                for j in probe:
+                    in_probe[strata[j]] = True
+                tr = trained_idx[~served[trained_idx] & ~in_probe[trained_idx]]
+            else:
+                tr = trained_idx[~served[trained_idx]]
             tr = tr[np.argsort(n_tok[tr], kind="stable")]
             pre = [tr[i : i + step] for i in range(0, len(tr), step)]
         else:
             pre = strata
-        n_fwd = int(sum(len(x) for x in pre) + sum(len(x) for x in chunks))
+        probe_list = [(j, strata[j]) for j in sorted(probe) if len(strata[j])] if own_probe else []
+        n_fwd = int(
+            sum(len(x) for x in pre)
+            + (sum(len(x) for _, x in probe_list) if dedup_probe else 0)
+            + sum(len(x) for x in chunks)
+        )
 
         def absorb(idx: np.ndarray, out: Any, *, store: bool = True, ent: bool = True) -> None:
             nonlocal ent_s, ent_c, ent_n, ent_n_ct
-            ti = upload(idx, dev)
             nc = upload(nc_all[idx], dev)
-            if store:
-                values[ti] = out.value.float()
-                lp_prox[ti] = A.logp_of(out.logits, nc, upload(act_all[idx], dev))
-            if not ent:
-                return
-            es, ec = A.entropy_by_type(
-                out.logits,
-                nc,
-                upload(dt_all[idx], dev),
-                upload(masks.pi[idx], dev),
-                n_types,
-            )
-            ent_s += es
-            ent_c += ec
-            ent_n += normalized_entropy_by_type(out.logits, nc, dt_all[idx], masks.pi[idx], n_types)
-            ent_n_ct += normalized_entropy_by_type(out.logits, nc, ct_all[idx], masks.pi[idx], n_ct)
+            lg = out.logits.float()
+            cm = A.class_mask(nc, lg.shape[-1])
+            if not store and ent:
+                # 仅算熵（reuse probe）：非 pi 行置 0，与 algo.entropy_by_type 防御一致
+                m = upload(masks.pi[idx], dev).bool()
+                lg = torch.where(m[:, None], lg, torch.zeros_like(lg))
+                lp = torch.log_softmax(lg.masked_fill(~cm, A.NEG), dim=-1)
+            else:
+                lp = torch.log_softmax(lg.masked_fill(~cm, A.NEG), dim=-1)
+                if store:
+                    ti = upload(idx, dev)
+                    values[ti] = out.value.float()
+                    act = upload(act_all[idx], dev).long()
+                    lp_prox[ti] = lp.gather(1, act[:, None]).squeeze(1)
+                if not ent:
+                    return
+                m = upload(masks.pi[idx], dev).bool()
+            mf = m.float()
+            h = -(torch.where(cm, lp.exp() * lp, torch.zeros_like(lp))).sum(-1) * mf
+            nc_safe = torch.where(m, nc.long(), torch.full_like(nc.long(), 2))
+            hn = h / torch.log(nc_safe.float().clamp(min=2.0))
+            dt = torch.where(m, upload(dt_all[idx], dev).long(), torch.zeros_like(nc.long()))
+            ct = torch.where(m, upload(ct_all[idx], dev).long(), torch.zeros_like(nc.long()))
+            ent_s.index_add_(0, dt, h)
+            ent_c.index_add_(0, dt, mf)
+            ent_n.index_add_(0, dt, hn)
+            ent_n_ct.index_add_(0, ct, hn)
 
+        pre_jobs: list[tuple[str, int, np.ndarray]] = []
+        for j, idx in enumerate(pre):
+            if j % world == rank and len(idx):
+                pre_jobs.append(("pre", j, idx))
+        if own_probe:
+            for j, idx in probe_list:
+                if j % world == rank:
+                    pre_jobs.append(("probe", j, idx))
+        for c, idx in enumerate(chunks):
+            if c % world == rank and len(idx):
+                pre_jobs.append(("chunk", c, idx))
+
+        pre_build = self._packed_batch if packed else self._batch
+        pre_run = self._run_packed if packed else self.net
         self.net.eval()
         with torch.no_grad():
-            for j, idx in enumerate(pre):
-                if j % world != rank or not len(idx):
-                    continue
-                out = fwd(rows, idx)
-                absorb(idx, out, ent=not reuse)
-                if not own_probe and j in probe:
-                    probe_prox[j] = (idx, out.logits.float())
-            if own_probe:
-                for j in sorted(probe):
-                    if j % world == rank and len(strata[j]):
-                        out = fwd(rows, strata[j])
-                        probe_prox[j] = (strata[j], out.logits.float())
-                        if reuse:
-                            absorb(strata[j], out, store=False)
-            for c, idx in enumerate(chunks):
-                if c % world == rank:
-                    values[upload(idx, dev)] = fwd(rows, idx).value.float()
+            pre_batches = ahead(lambda job: pre_build(rows, job[2]), pre_jobs)
+            try:
+                for kind, j, idx in pre_jobs:
+                    out = pre_run(next(pre_batches))
+                    if kind == "pre":
+                        absorb(idx, out, ent=not reuse)
+                        if not own_probe and j in probe:
+                            probe_prox[j] = (idx, out.logits.float())
+                    elif kind == "probe":
+                        probe_prox[j] = (idx, out.logits.float())
+                        if dedup_probe:
+                            absorb(idx, out, store=True, ent=True)
+                        elif reuse:
+                            absorb(idx, out, store=False, ent=True)
+                    else:
+                        values[upload(idx, dev)] = out.value.float()
+            finally:
+                pre_batches.close()
         self.net.train()
         flat = self._sum(torch.cat([values, lp_prox, ent_s, ent_c, ent_n, ent_n_ct]))
         values_np = flat[:n].double().cpu().numpy()
