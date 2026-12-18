@@ -376,6 +376,9 @@ class Cfg:
     # 跑一次 padded 前向（#1550，`update.Rank._update`）：空闲 GPU 上处理 340 行从 25 ms
     # 降至 17 ms。梯度在浮点舍入误差内一致。
     packed_update: bool = True
+    # 编译 packed 更新前向/反向（`torch.compile(dynamic=True)`，仅 CUDA 且开启 `packed_update`
+    # 时生效）：融合 RMSNorm、QK-Norm、G1 门控与 SwiGLU 等逐元素算子，缓解显存带宽瓶颈。
+    compile_update: bool = False
     # 单次 packed 更新前向的最大行数：每个 rank 单步负责的行会近似均分为不超过该上限的
     # 若干块。3 rank 的 lane 每步每卡约 ~2,730 行；单 rank 时整步 8,192 行无法一次塞进
     # 24 GB 显存。

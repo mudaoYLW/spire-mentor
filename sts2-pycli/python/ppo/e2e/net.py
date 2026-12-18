@@ -1358,9 +1358,7 @@ class Block(nn.Module):
         self.v = nn.Linear(dim, ffn, bias=False)
         self.w2 = nn.Linear(ffn, dim, bias=False)
 
-    def _apply_qk_norm(
-        self, q: torch.Tensor, k: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self.q_norm is not None:
             q = self.q_norm(q)
         if self.k_norm is not None:
@@ -1810,12 +1808,14 @@ class E2ENet(nn.Module):
         with torch.autocast(cat0.device.type, enabled=False):
             c_i = cat0.to(torch.int64)
             w_c = (
-                torch.arange(1, c_i.shape[-1] + 1, device=cat0.device, dtype=torch.int64) * 1_000_003
+                torch.arange(1, c_i.shape[-1] + 1, device=cat0.device, dtype=torch.int64)
+                * 1_000_003
             )
             h = (c_i * w_c).sum(dim=-1)
             f_i = cont0.to(torch.float16).view(torch.int16).to(torch.int64)
             w_f = (
-                torch.arange(1, f_i.shape[-1] + 1, device=cont0.device, dtype=torch.int64) * 1_000_033
+                torch.arange(1, f_i.shape[-1] + 1, device=cont0.device, dtype=torch.int64)
+                * 1_000_033
             )
             h = h ^ (f_i * w_f).sum(dim=-1)
             h = (h ^ (h >> 13) ^ (h >> 23)) & 0x7FFFFFFF
@@ -1936,7 +1936,9 @@ class E2ENet(nn.Module):
             n_ext = n + b * m
             orig_dst = orig_idx + row_of_tok * m
             think_base = cu_ext[1:].long() - m
-            think_dst = (think_base[:, None] + torch.arange(m, device=x.device)[None, :]).reshape(-1)
+            think_dst = (think_base[:, None] + torch.arange(m, device=x.device)[None, :]).reshape(
+                -1
+            )
             x_ext = x.new_empty((n_ext, x.shape[1]))
             x_ext[orig_dst] = x
             x_ext[think_dst] = (
@@ -1970,22 +1972,61 @@ class E2ENet(nn.Module):
                     for blk in self.core_blocks:
                         s = blk.forward_packed(s, attn)
                 x = s
-            else:
+            elif b > 0 and n_use > 0:
                 r0 = pb.cu[:-1].long()
                 loops = self._row_loops(pb.cat[r0], pb.cont[r0])
-                row_of_tok_ext = torch.searchsorted(
-                    cu_use[1:].long(), torch.arange(n_use, device=x.device), right=True
+                hi = self.cfg.train_loops_max
+                # 按循环轮数降序重排行（4→3→2→1），使每轮活跃行成为连续前缀：
+                # 已完成行直接退出后续 Core 前向与反向激活保存，数学上与全量跑满完全等价。
+                order = torch.argsort(loops, descending=True, stable=True)
+                lens = (cu_use[1:] - cu_use[:-1]).long()
+                lens_ord = lens[order]
+                cu_ord = torch.zeros(b + 1, dtype=torch.int32, device=x.device)
+                cu_ord[1:] = torch.cumsum(lens_ord, dim=0).to(torch.int32)
+                sorted_row = torch.repeat_interleave(
+                    torch.arange(b, device=x.device), lens_ord, output_size=n_use
                 )
-                tok_loops = loops[row_of_tok_ext]
-                s = x0
-                out = x0
-                for step in range(1, self.cfg.train_loops_max + 1):
-                    s = self._core_fuse(s, x0)
+                pos_in_row = torch.arange(n_use, device=x.device) - cu_ord[sorted_row].long()
+                src_tok = cu_use[order[sorted_row]].long() + pos_in_row
+                inv_tok = torch.empty_like(src_tok)
+                inv_tok[src_tok] = torch.arange(n_use, device=x.device)
+
+                loops_ord = loops[order]
+                steps_t = torch.arange(1, hi + 1, device=x.device)
+                b_act_t = (loops_ord[None, :] >= steps_t[:, None]).sum(dim=1)
+                n_act_t = cu_ord[b_act_t].long()
+                meta = torch.stack([b_act_t, n_act_t], dim=1).tolist()
+
+                x0_ord = x[src_tok]
+                s = x0_ord
+                done_parts: list[torch.Tensor] = []
+                for step_idx in range(hi):
+                    b_cur, n_cur = int(meta[step_idx][0]), int(meta[step_idx][1])
+                    if b_cur == 0 or n_cur == 0:
+                        break
+                    if step_idx == 0 and b_cur == b:
+                        attn_cur = Varlen(
+                            cu_ord, cu_ord, max_len_use, max_len_use, n_use, n_use, mode
+                        )
+                        x0_cur = x0_ord
+                    else:
+                        cu_cur = cu_ord[: b_cur + 1]
+                        attn_cur = Varlen(
+                            cu_cur, cu_cur, max_len_use, max_len_use, n_cur, n_cur, mode
+                        )
+                        x0_cur = x0_ord[:n_cur]
+                    s = self._core_fuse(s, x0_cur)
                     for blk in self.core_blocks:
-                        s = blk.forward_packed(s, attn)
-                    take = (tok_loops == step)[:, None]
-                    out = torch.where(take, s, out)
-                x = out
+                        s = blk.forward_packed(s, attn_cur)
+                    n_next = int(meta[step_idx + 1][1]) if step_idx + 1 < hi else 0
+                    if n_cur > n_next:
+                        done_parts.append(s[n_next:n_cur])
+                    if n_next > 0:
+                        s = s[:n_next]
+                    else:
+                        break
+                s_done = torch.cat(list(reversed(done_parts)), dim=0)
+                x = s_done[inv_tok]
             if self.coda_blocks is not None:
                 for blk in self.coda_blocks:
                     x = blk.forward_packed(x, attn)

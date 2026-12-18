@@ -509,7 +509,8 @@ class Rank:
                 self.ema.load_state_dict(init["ema"])
                 self.ema.copy_from(state)
         self.loss_cfg = loss_cfg(cfg)
-        self._packed: Any = None  # `_fwd_packed` 对应的前向函数
+        self._packed: Any = None  # `_fwd_packed` 对应的 pre-pass 前向函数
+        self._packed_train: Any = None  # `compile_update` 对应的训练前向/反向函数
         self.params = [p for p in self.net.parameters() if p.requires_grad]
         # 蒸馏 teacher（`ScheduleCfg.distill_ckpt`）：作为普通属性挂载，绝不作为
         # `net` 的子模块，从而优化器、EMA、同步校验和所有保存逻辑都会自动忽略它。
@@ -946,6 +947,12 @@ class Rank:
             rows_ = np.concatenate(own)
             return np.array_split(rows_, -(-len(rows_) // chunk))
 
+        compile_upd = bool(getattr(cfg, "compile_update", False)) and merged and dev.type == "cuda"
+        if compile_upd and self._packed_train is None:
+            self._packed_train = torch.compile(self.net.forward_packed, dynamic=True)
+        upd_fwd = (
+            self._packed_train if compile_upd else (self.net.forward_packed if merged else self.net)
+        )
         build = self._packed_batch if merged else self._batch
         for epoch in range(int(cfg.epochs)):
             if not trained_idx.size or nonfinite:
@@ -961,7 +968,7 @@ class Rank:
                     continue
                 for idx in groups(mb):
                     batch = next(batches)
-                    out = self.net.forward_packed(batch) if merged else self.net(batch)
+                    out = upd_fwd(batch)
                     lo = A.ppo_losses(
                         out.logits,
                         out.value,

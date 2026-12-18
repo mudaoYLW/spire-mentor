@@ -1525,11 +1525,15 @@ def test_gated_recurrent_gradients_and_param_breakdown():
     net = _loud_heads(N.E2ENet(cfg, seed=3)).train()
     bd = N.param_breakdown(net)
     assert bd["total"] == N.n_params(net)
-    b = N.to_batch(_rows(16, seed=99, ppool=True), "cpu")
+    rb = _rows(16, seed=99, ppool=True)
+    b = N.to_batch(rb, "cpu")
     out = net(b, bf16=False)
     loss = out.logits[b.opt_mask].square().mean() + out.value.square().mean()
     net.zero_grad(set_to_none=True)
     loss.backward()
+    grads_padded = {
+        name: p.grad.detach().clone() for name, p in net.named_parameters() if p.grad is not None
+    }
     for name in (
         "think_emb",
         "core_adapter.weight",
@@ -1544,6 +1548,27 @@ def test_gated_recurrent_gradients_and_param_breakdown():
     ):
         p = dict(net.named_parameters())[name]
         assert p.grad is not None and float(p.grad.abs().sum()) > 0.0, name
+
+    # Prefix-shrinking packed forward + backward must match padded reference exactly
+    pb = N.to_packed(rb, "cpu")
+    net.zero_grad(set_to_none=True)
+    out_p = net.forward_packed(pb, bf16=False)
+    opt_valid = torch.isfinite(out_p.logits)
+    loss_p = out_p.logits[opt_valid].square().mean() + out_p.value.square().mean()
+    loss_p.backward()
+    for name, g_pad in grads_padded.items():
+        p = dict(net.named_parameters())[name]
+        assert p.grad is not None, name
+        torch.testing.assert_close(p.grad, g_pad, rtol=1e-4, atol=1e-4)
+
+    # Also verify non-1 min loops (train_loops_min=2..4) and tiny 1-row batch edge cases
+    for lo, hi, n_rows in ((2, 4, 10), (1, 4, 1), (1, 4, 3)):
+        net_e = _loud_heads(
+            N.E2ENet(_gated_recurrent_cfg(train_loops_min=lo, train_loops_max=hi), seed=19)
+        ).eval()
+        _assert_packed_matches(
+            net_e, _rows(n_rows, seed=31 + n_rows, ppool=True), bf16=False, atol=1e-4
+        )
 
 
 def test_gated_recurrent_checkpoint_roundtrip(tmp_path):
