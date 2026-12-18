@@ -1419,10 +1419,13 @@ class Block(nn.Module):
         所有 token 都作为 key，仅这些位置作为 query（`attn` 每行一个 query），
         且 MLP 仅在这些位置上运行。"""
         n, d = x.shape
+        hd = d // self.heads
         h1 = self.n1(x)
-        q, k, v = self.qkv(h1).view(n, 3, self.heads, d // self.heads).unbind(1)
-        q, k = self._apply_qk_norm(q, k)
-        a = attn(q[at], k, v).reshape(len(at), d)
+        w = self.qkv.weight
+        kv = F.linear(h1, w[d:]).view(n, 2, self.heads, hd).unbind(1)
+        q = F.linear(h1[at], w[:d]).view(len(at), self.heads, hd)
+        q, k = self._apply_qk_norm(q, kv[0])
+        a = attn(q, k, kv[1]).reshape(len(at), d)
         if self.gate is not None:
             a = a * torch.sigmoid(self.gate(h1[at]))
         y = x[at] + self.out(a)

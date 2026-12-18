@@ -487,6 +487,7 @@ class Rank:
             cfg=self.algo.cfg,
             input_roots=INPUT_ROOTS,
             weight_decay=float(cfg.weight_decay),
+            fused=(self.dev.type == "cuda"),
         )
         if init.get("opt") is not None:
             # 无论保存时是否包含 "input" 参数组（lr_input），均可兼容加载。
@@ -750,7 +751,7 @@ class Rank:
             if own_probe:
                 for j in sorted(probe):
                     if j % world == rank and len(strata[j]):
-                        out = self._fwd(rows, strata[j])
+                        out = fwd(rows, strata[j])
                         probe_prox[j] = (strata[j], out.logits.float())
                         if reuse:
                             absorb(strata[j], out, store=False)
@@ -982,24 +983,40 @@ class Rank:
                     (lo.loss if ls is None else lo.loss * ls.scale).backward()
                     for k, v in lo.stats.items():
                         acc[k] = acc[k] + v
-                g = self._sum(self._flat_grads())
-                if self.loss_scale is not None:
-                    unscaled = self.loss_scale.unscale(g)
-                    if unscaled is None:  # fp16 溢出：跳过本步，不触发 NaN 中止
+                if self.world == 1 and self.loss_scale is None:
+                    gparams = [p for p in self.params if p.grad is not None]
+                    gn = (
+                        torch.nn.utils.clip_grad_norm_(gparams, float(cfg.grad_clip))
+                        if gparams
+                        else torch.zeros((), device=dev)
+                    )
+                    if not bool(torch.isfinite(gn)):
+                        nonfinite.append(f"gradient (it {it}, epoch {epoch})")
                         self.opt.zero_grad(set_to_none=True)
                         continue
-                    g = unscaled
-                if not bool(torch.isfinite(g).all()):
-                    nonfinite.append(f"gradient (it {it}, epoch {epoch})")
+                    self.opt.step()
+                    gnorms.append(gn.detach())
                     self.opt.zero_grad(set_to_none=True)
-                    continue
-                self._set_grads(g)
-                gnorms.append(A.clip_and_step(self.opt, float(cfg.grad_clip)).detach())
-                self.opt.zero_grad(set_to_none=True)
-                steps += 1
+                    steps += 1
+                else:
+                    g = self._sum(self._flat_grads())
+                    if self.loss_scale is not None:
+                        unscaled = self.loss_scale.unscale(g)
+                        if unscaled is None:  # fp16 溢出：跳过本步，不触发 NaN 中止
+                            self.opt.zero_grad(set_to_none=True)
+                            continue
+                        g = unscaled
+                    if not bool(torch.isfinite(g).all()):
+                        nonfinite.append(f"gradient (it {it}, epoch {epoch})")
+                        self.opt.zero_grad(set_to_none=True)
+                        continue
+                    self._set_grads(g)
+                    gnorms.append(A.clip_and_step(self.opt, float(cfg.grad_clip)).detach())
+                    self.opt.zero_grad(set_to_none=True)
+                    steps += 1
             batches.close()
             epochs_run += 1
-            kl = self._probe_kl(rows, probe_prox, nc_all, masks.pi)
+            kl = self._probe_kl(rows, probe_prox, nc_all, masks.pi, packed=packed)
             kls.append(kl)
             if a.kl.stop(kl, sched, a.cfg):
                 stopped = True
@@ -1140,13 +1157,16 @@ class Rank:
         probe_prox: dict[int, tuple[np.ndarray, torch.Tensor]],
         nc_all: np.ndarray,
         pi: np.ndarray,
+        *,
+        packed: bool = False,
     ) -> float:
         s = torch.zeros(2, device=self.dev)
+        fwd = self._fwd_packed if packed else self._fwd
         self.net.eval()
         with torch.no_grad():
             for idx, lg_prox in probe_prox.values():
                 ks, kc = A.probe_kl(
-                    self._fwd(rows, idx).logits,
+                    fwd(rows, idx).logits,
                     lg_prox,
                     upload(nc_all[idx], self.dev),
                     upload(pi[idx], self.dev),
