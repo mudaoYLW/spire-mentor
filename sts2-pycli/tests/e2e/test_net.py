@@ -1494,6 +1494,13 @@ def test_gated_qk_norm_block_query_paths_match():
         torch.testing.assert_close(packed[at], full[:, 0], rtol=0, atol=1e-5)
         torch.testing.assert_close(queried, full[:, 0], rtol=0, atol=1e-5)
 
+    # QK-Norm must preserve autocast dtype so CUDA Varlen activates FlashAttention
+    q_bf = torch.randn(4, 4, 16, dtype=torch.bfloat16)
+    k_bf = torch.randn(4, 4, 16, dtype=torch.bfloat16)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        qn, kn = blk._apply_qk_norm(q_bf, k_bf)
+    assert qn.dtype == torch.bfloat16 and kn.dtype == torch.bfloat16
+
 
 def test_gated_recurrent_packed_matches_padded_and_eval_loops(monkeypatch):
     cfg = _gated_recurrent_cfg()

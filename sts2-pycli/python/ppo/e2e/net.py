@@ -1360,9 +1360,9 @@ class Block(nn.Module):
 
     def _apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self.q_norm is not None:
-            q = self.q_norm(q)
+            q = self.q_norm(q).to(q.dtype)
         if self.k_norm is not None:
-            k = self.k_norm(k)
+            k = self.k_norm(k).to(k.dtype)
         return q, k
 
     def forward(self, x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
