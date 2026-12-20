@@ -323,6 +323,11 @@ class Cfg:
     # 当本轮无 teacher 打分时，先将前向计算与动作采样入队，再执行本轮记账，
     # 设备计算完成后立即回复 worker，随后再回填本轮的动作时字段（`collect`）。
     serve_overlap: bool = True
+    # 推理微批合包（Plan A.2）：异步采集时至少等待 `serve_min_workers` 个 worker 就绪
+    # （最长等待 `serve_coalesce_ms` 毫秒，防止慢 worker 拖尾），将碎小推理批合并成
+    # 大批送 GPU，显著降低 kernel 启动与 D2H 同步次数；默认 (1, 0.0) 保持原行为。
+    serve_min_workers: int = 1
+    serve_coalesce_ms: float = 0.0
     # worker 以紧凑行布局发送行数据（#1550，`contracts.compact_rows`：仅保留每个 token
     # 的有效列），Learner 也以紧凑格式存储、发往各 rank 及 hold-back：内存占用约为
     # 稠密行格式的十分之一（1,048,576 条决策的表从 40 GB 降至 ~4 GB，且同时存在采集表
@@ -786,9 +791,20 @@ class ProcessSource:
     它在 `stop` 期间仍持续读取，使阻塞在发送大消息上的 worker 能够发完消息、读到停止
     指令并优雅退出，而不至于拖到超时被强杀（#1151 对更新 rank 的处理同理）。"""
 
-    def __init__(self, n: int, wcfg: dict[str, Any], sync: bool, reader: bool = False) -> None:
+    def __init__(
+        self,
+        n: int,
+        wcfg: dict[str, Any],
+        sync: bool,
+        reader: bool = False,
+        *,
+        min_workers: int = 1,
+        coalesce_ms: float = 0.0,
+    ) -> None:
         ctx = get_context("spawn")
         self.sync = sync
+        self.min_workers = max(1, min(int(min_workers), max(1, n)))
+        self.coalesce_s = max(0.0, float(coalesce_ms)) * 1e-3
         self.conns: list[Any] = []
         self.procs: list[Any] = []
         with OC.worker_thread_env():  # 使每个 worker 从 exec 起就继承该线程环境变量
@@ -856,6 +872,23 @@ class ProcessSource:
                 if not self._reader.is_alive():  # 所有管道均已结束且无错误条目
                     raise RuntimeError("the pipe reader ended") from None
 
+    def _take_until(self, timeout: float) -> tuple[int, Any, BaseException | None] | None:
+        assert self._inbox is not None
+        if timeout <= 0.0:
+            return None
+        try:
+            return self._inbox.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def _accept(self, item: tuple[int, Any, BaseException | None]) -> None:
+        i, msg, err = item
+        if err is not None:
+            raise self._dead(i, err)
+        if i in self._got:
+            raise RuntimeError(f"rollout worker {i}: a second message before its reply")
+        self._got[i] = msg
+
     def ready(self) -> list[int]:
         if self.sync:
             return list(range(len(self.conns)))
@@ -864,13 +897,18 @@ class ProcessSource:
             return sorted(self.conns.index(c) for c in got)
         item = self._take(block=True)
         while item is not None:
-            i, msg, err = item
-            if err is not None:
-                raise self._dead(i, err)
-            if i in self._got:
-                raise RuntimeError(f"rollout worker {i}: a second message before its reply")
-            self._got[i] = msg
+            self._accept(item)
             item = self._take(block=False)
+        if len(self._got) < self.min_workers and self.coalesce_s > 0.0:
+            deadline = time.perf_counter() + self.coalesce_s
+            while len(self._got) < self.min_workers:
+                rem = deadline - time.perf_counter()
+                item = self._take_until(rem)
+                if item is None:
+                    break
+                while item is not None:
+                    self._accept(item)
+                    item = self._take(block=False)
         return sorted(self._got)
 
     def _dead(self, wid: int, err: BaseException | None) -> RuntimeError:
@@ -1659,7 +1697,12 @@ class Learner:
         Path(self.init_path).unlink(missing_ok=True)  # 各 rank 已将其加载进内存
         if self.source is None:
             self.source = ProcessSource(
-                cfg.workers, self.worker_cfg(), cfg.sync_rounds, reader=cfg.pipe_reader
+                cfg.workers,
+                self.worker_cfg(),
+                cfg.sync_rounds,
+                reader=cfg.pipe_reader,
+                min_workers=cfg.serve_min_workers,
+                coalesce_ms=cfg.serve_coalesce_ms,
             )
         elif not hasattr(self.source, "ready"):  # 传入工厂函数：以 worker 配置调用它
             self.source = self.source(self.worker_cfg())
