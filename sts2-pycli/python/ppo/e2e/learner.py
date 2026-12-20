@@ -424,6 +424,9 @@ class Cfg:
     # run（非战斗）行的 value loss 系数；负值表示沿用 `vf_coef`
     # （`algo.LossCfg.vf_coef_run`）。
     vf_coef_run: float = -1.0
+    # run（非战斗）行的 PPO policy loss 权重；1.0 表示与战斗行等权
+    # （`algo.LossCfg.ooc_pi_weight`）。
+    ooc_pi_weight: float = 1.0
     grad_clip: float = 1.0
     weight_decay: float = 1e-4
     adv_decay: float = 5e-4

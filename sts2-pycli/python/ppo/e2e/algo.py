@@ -803,6 +803,9 @@ class LossCfg:
     # 12%，因此其 Critic 仅分得相应比例的价值梯度；此项允许单独加权。统计指标仍对所有行
     # 统一使用 `vf_coef`。
     vf_coef_run: float | None = None
+    # run（非战斗）行的策略损失权重；1.0 表示与战斗行等权。仅定向缩放 PPO 策略项
+    # （不改价值损失与熵正则项）；统计指标 `ploss` 仍按未加权行累计，以便跨配置对比。
+    ooc_pi_weight: float = 1.0
 
 
 #: `LossRows` 中允许为 None 的列。
@@ -994,6 +997,13 @@ def ppo_losses(
     use_dual = (a < 0) & (surr < dual)
     surr = torch.where(use_dual, dual, surr)
     pl_rows = -(w * surr) * pim
+    if math.isclose(cfg.ooc_pi_weight, 1.0, rel_tol=0.0, abs_tol=1e-9):
+        pl_weighted = pl_rows
+    else:
+        if cfg.ooc_pi_weight < 0.0:
+            raise ValueError(f"ooc_pi_weight must be >= 0, got {cfg.ooc_pi_weight}")
+        combat_pi = torch.isin(rows.dtype.long(), _combat_ids(rows.dtype.device))
+        pl_weighted = torch.where(combat_pi, 1.0, float(cfg.ooc_pi_weight)) * pl_rows
 
     # 合并类别上的熵，除以 log(n_classes) 归一化到 [0, 1]。
     p_all = lp_all.exp()
@@ -1034,7 +1044,7 @@ def ppo_losses(
     else:
         fl_rows = fl_below = flf = zero
 
-    loss = vloss + (pl_rows.sum() - eb_rows.sum() + ks_rows.sum() + fl_rows.sum()) / denom
+    loss = vloss + (pl_weighted.sum() - eb_rows.sum() + ks_rows.sum() + fl_rows.sum()) / denom
 
     with torch.no_grad():
         k3 = (ratio - 1.0) - d  # 在所选动作处的 KL(π_prox ‖ π_θ) 估计值

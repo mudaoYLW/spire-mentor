@@ -214,6 +214,7 @@ def loss_cfg(cfg: Any) -> A.LossCfg:
         dual_clip=float(cfg.dual_clip),
         vf_coef=float(cfg.vf_coef),
         vf_coef_run=None if float(cfg.vf_coef_run) < 0 else float(cfg.vf_coef_run),
+        ooc_pi_weight=float(getattr(cfg, "ooc_pi_weight", 1.0)),
     )
 
 

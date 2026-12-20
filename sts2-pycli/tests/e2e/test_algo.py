@@ -2254,6 +2254,46 @@ def test_learner_vf_coef_run_flag_reaches_the_loss_cfg() -> None:
     assert update.loss_cfg(cfg).vf_coef_run == pytest.approx(2.0)
 
 
+def test_ooc_pi_weight_scales_only_ooc_policy_gradient() -> None:
+    """`LossCfg.ooc_pi_weight` scales only OOC policy-loss gradients (not combat,
+    not value, not entropy); `ploss` stat stays unweighted."""
+    from ppo.e2e.contracts import COMBAT_DTYPES
+
+    rows = _loss_rows(40, 5, seed=41)
+    # Zero entropy bonus & teacher KS so logit gradients come purely from policy surrogate.
+    rows.beta = torch.zeros_like(rows.beta)
+    rows.ks = torch.zeros_like(rows.ks)
+    combat = torch.isin(rows.dtype, torch.tensor(sorted(COMBAT_DTYPES)))
+    assert 0 < int(combat.sum()) < 40
+    logits = torch.randn(40, 5, generator=torch.Generator().manual_seed(42), requires_grad=True)
+    value = torch.randn(40, generator=torch.Generator().manual_seed(43), requires_grad=True)
+    base = algo.ppo_losses(logits, value, rows, policy_on=True)
+    scaled = algo.ppo_losses(
+        logits, value, rows, policy_on=True, cfg=algo.LossCfg(ooc_pi_weight=1.5)
+    )
+    torch.testing.assert_close(scaled.stats["ploss"], base.stats["ploss"])
+    torch.testing.assert_close(scaled.stats["vloss"], base.stats["vloss"])
+    gl0, gv0 = torch.autograd.grad(base.loss, (logits, value), retain_graph=True)
+    gl1, gv1 = torch.autograd.grad(scaled.loss, (logits, value))
+    torch.testing.assert_close(gv1, gv0)
+    torch.testing.assert_close(gl1[combat], gl0[combat])
+    torch.testing.assert_close(gl1[~combat], 1.5 * gl0[~combat])
+    # Weight 1.0 matches default exactly.
+    same = algo.ppo_losses(logits, value, rows, policy_on=True, cfg=algo.LossCfg(ooc_pi_weight=1.0))
+    torch.testing.assert_close(same.loss, base.loss)
+
+
+def test_learner_ooc_pi_weight_flag_reaches_the_loss_cfg() -> None:
+    from ppo.e2e import learner, update
+
+    assert update.loss_cfg(learner.Cfg(save_dir="")).ooc_pi_weight == pytest.approx(1.0)
+    args = learner.build_parser().parse_args(
+        [learner.OC.LEARNER_SUBCOMMAND, learner.OC.FLAG_SAVE_DIR, "x", "--ooc-pi-weight", "1.5"]
+    )
+    cfg = learner.cfg_from_args(args)
+    assert update.loss_cfg(cfg).ooc_pi_weight == pytest.approx(1.5)
+
+
 def test_a_resume_clamps_m_into_a_narrower_kl_range():
     """A lane that lowers kl_m_max resumes with m inside the new range (no lr alarm)."""
     import dataclasses
