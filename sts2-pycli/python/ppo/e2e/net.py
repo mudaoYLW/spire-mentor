@@ -514,31 +514,52 @@ def _compact_tables(dev: str) -> tuple[torch.Tensor, ...]:
     )
 
 
+@lru_cache(maxsize=1)
+def _compact_widths_np() -> tuple[np.ndarray, np.ndarray]:
+    """主机端各分区的 live 宽度表（cat / cont），用于 CPU 端预检避免 CUDA 隐式同步。"""
+    return (
+        np.asarray(C.COMPACT_AXES["ccat"][2], np.int64),
+        np.asarray(C.COMPACT_AXES["ccont"][2], np.int64),
+    )
+
+
 def _dense_on(
     vals: torch.Tensor,
     sec: torch.Tensor,
     width: torch.Tensor,
     live: torch.Tensor,
     out: torch.Tensor,
+    *,
+    check_len: bool = True,
 ) -> torch.Tensor:
     """在设备上将紧凑数组 `vals`（逐 token 按序存放每个 token 的 live 列）
     散射（scatter）到稠密 `[T, columns]` 张量 `out` 中。"""
     w = width[sec]
-    tok = torch.repeat_interleave(w)
-    if tok.shape[0] != vals.shape[0]:
-        raise ValueError("compact arrays do not match the sections' live widths")
+    if check_len:
+        tok = torch.repeat_interleave(w)
+        if tok.shape[0] != vals.shape[0]:
+            raise ValueError("compact arrays do not match the sections' live widths")
+    else:
+        # 调用方已在 CPU 端校验 `w.sum() == vals.shape[0]`；传 `output_size` 可彻底避免
+        # CUDA `repeat_interleave` 内部的隐式 D2H `cudaStreamSynchronize`。
+        tok = torch.repeat_interleave(w, output_size=int(vals.shape[0]))
     j = torch.arange(tok.shape[0], device=sec.device) - (torch.cumsum(w, 0) - w)[tok]
     out.view(-1)[tok * out.shape[1] + live[sec[tok], j]] = vals
     return out
 
 
 def dense_tokens(
-    rb: Mapping[str, Any], device: str | torch.device, *, pin: bool = False
+    rb: Mapping[str, Any],
+    device: str | torch.device,
+    *,
+    pin: bool = False,
+    policy_only: bool = False,
 ) -> Mapping[str, Any]:
     """将紧凑行批次（`contracts.COMPACT_ROW_FIELDS`）的 `cat`、`cont`、`pcat` 和 `pcont`
     转换为设备 `device` 上的稠密张量：先上传紧凑数组（传输量仅为稠密版的十分之一），再在
     设备上展开，结果与 `contracts.dense_rows` 相同。稠密批次会原样返回。`to_batch` 和
-    `to_packed` 会调用此函数，并对这类设备张量跳过主机端 ID 越界检查。"""
+    `to_packed` 会调用此函数，并对这类设备张量跳过主机端 ID 越界检查。
+    `policy_only=True` 时完全跳过 PRIV token 的拼接、上传与散射。"""
     if not C.is_compact(rb):
         return rb
     L = layout()
@@ -550,12 +571,57 @@ def dense_tokens(
         return (h.pin_memory() if pinned else h).to(dev, non_blocking=True)
 
     w_cat, live_cat, w_cont, live_cont, absent = _compact_tables(str(dev))
+    w_cat_np, w_cont_np = _compact_widths_np()
     out = dict(rb)
+    if policy_only:
+        sec_np = np.asarray(rb["sec"], np.int64)
+        n_tok = len(sec_np)
+        n_cat_all = len(rb["ccat"])
+        n_cont_all = len(rb["ccont"])
+        if int(w_cat_np[sec_np].sum()) != n_cat_all or int(w_cont_np[sec_np].sum()) != n_cont_all:
+            raise ValueError("compact arrays do not match the sections' live widths")
+        secs = up(rb["sec"])
+        vals = up(
+            np.concatenate(
+                [
+                    np.asarray(rb["ccat"], np.int16),
+                    np.ascontiguousarray(rb["ccont"], np.float16).view(np.int16),
+                ]
+            )
+        )
+        s = secs.to(torch.int64)
+        cat = _dense_on(
+            vals[:n_cat_all],
+            s,
+            w_cat,
+            live_cat,
+            absent.expand(n_tok, L.n_cat).clone(),
+            check_len=False,
+        )
+        cont = _dense_on(
+            vals[n_cat_all:].view(torch.float16),
+            s,
+            w_cont,
+            live_cont,
+            torch.zeros((n_tok, L.n_cont), dtype=torch.float16, device=dev),
+            check_len=False,
+        )
+        out["cat"], out["cont"], out["sec"] = cat, cont, secs
+        out["pcat"] = torch.zeros((0, L.n_cat), dtype=torch.int16, device=dev)
+        out["pcont"] = torch.zeros((0, L.n_cont), dtype=torch.float16, device=dev)
+        out["psec"] = torch.zeros(0, dtype=secs.dtype, device=dev)
+        return out
     # 仅做两次上传（一次上传 sections，一次将四个紧凑数组合并为一个 16-bit 块上传），
     # 并对普通 token 与 PRIV token 合并后每个矩阵只做一次 scatter：单轮推理服务的主机开销
     # 主要来自细碎设备调用的次数，而非字节数。
     n_tok, n_cat, n_pcat = len(rb["sec"]), len(rb["ccat"]), len(rb["pccat"])
-    secs = up(np.concatenate([rb["sec"], rb["psec"]]))
+    n_cat_all = n_cat + n_pcat
+    n_cont_all = len(rb["ccont"]) + len(rb["pccont"])
+    sec_cat_np = np.concatenate([rb["sec"], rb["psec"]])
+    sec_i64 = np.asarray(sec_cat_np, np.int64)
+    if int(w_cat_np[sec_i64].sum()) != n_cat_all or int(w_cont_np[sec_i64].sum()) != n_cont_all:
+        raise ValueError("compact arrays do not match the sections' live widths")
+    secs = up(sec_cat_np)
     vals = up(
         np.concatenate(
             [
@@ -568,13 +634,21 @@ def dense_tokens(
     )
     s = secs.to(torch.int64)
     n = int(s.shape[0])
-    cat = _dense_on(vals[: n_cat + n_pcat], s, w_cat, live_cat, absent.expand(n, L.n_cat).clone())
+    cat = _dense_on(
+        vals[:n_cat_all],
+        s,
+        w_cat,
+        live_cat,
+        absent.expand(n, L.n_cat).clone(),
+        check_len=False,
+    )
     cont = _dense_on(
-        vals[n_cat + n_pcat :].view(torch.float16),
+        vals[n_cat_all:].view(torch.float16),
         s,
         w_cont,
         live_cont,
         torch.zeros((n, L.n_cont), dtype=torch.float16, device=dev),
+        check_len=False,
     )
     out["cat"], out["pcat"] = cat[:n_tok], cat[n_tok:]
     out["cont"], out["pcont"] = cont[:n_tok], cont[n_tok:]
@@ -631,7 +705,7 @@ class _Ix:
     g_ppt: np.ndarray  # 每个 PRIV 池条目所属池化 token 的全局 PRIV 索引
 
 
-def _index(rb: Mapping[str, np.ndarray]) -> _Ix:
+def _index(rb: Mapping[str, np.ndarray], *, policy_only: bool = False) -> _Ix:
     """`to_batch` 与 `to_packed` 共用的主机端索引计算，附带轻量结构检查（见 `to_batch`）。"""
     L = layout()
     nt = np.asarray(rb["n_tok"], np.int64)
@@ -663,7 +737,8 @@ def _index(rb: Mapping[str, np.ndarray]) -> _Ix:
     if len(ck) and int(ck.max()) >= L.n_kind:
         raise ValueError(f"to_batch: cls_kind outside 0..{L.n_kind - 1}")
     _check_lookups(rb["cat"], rb["sec"], "token")
-    _check_lookups(rb["pcat"], rb["psec"], "PRIV token")
+    if not policy_only:
+        _check_lookups(rb["pcat"], rb["psec"], "PRIV token")
 
     npool = np.asarray(rb["n_pool"], np.int64)
     row_of_pe = np.repeat(np.arange(b0), npool)
@@ -673,22 +748,30 @@ def _index(rb: Mapping[str, np.ndarray]) -> _Ix:
     g_pt = t_off[row_of_pe] + ptok
     if len(g_pt) and not (vis[g_pt] & ((flags[g_pt] & C.TF_POOLED) != 0)).all():
         raise ValueError("to_batch: a pool entry's token is hidden or not TF_POOLED")
-    for name in ("pool_vid", "ppool_vid"):
+    vid_names = ("pool_vid",) if policy_only else ("pool_vid", "ppool_vid")
+    for name in vid_names:
         vid = np.asarray(rb[name], np.int64)
         if len(vid) and (int(vid.min()) < 1 or int(vid.max()) >= L.vocab_rows):
             raise ValueError(f"to_batch: {name} outside 1..{L.vocab_rows - 1} (0 is NONE)")
 
-    npv = np.asarray(rb["n_priv"], np.int64)
-    if int(npv.max(initial=0)) > C.MAX_PRIV:
-        raise ValueError(f"to_batch: more than {C.MAX_PRIV} PRIV tokens")
-    pv_off = _offsets(npv)
-    row_of_pv = np.repeat(np.arange(b0), npv)
-    col_of_pv = np.arange(len(row_of_pv)) - pv_off[row_of_pv]
-    nppool = np.asarray(rb["n_ppool"], np.int64)
-    row_of_ppe = np.repeat(np.arange(b0), nppool)
-    pptok = np.asarray(rb["ppool_tok"], np.int64)
-    if (pptok >= npv[row_of_ppe]).any():
-        raise ValueError("to_batch: a PRIV pool entry's token lies outside its row")
+    if policy_only:
+        empty = np.zeros(0, np.int64)
+        npv = np.zeros(b0, np.int64)
+        pv_off = np.zeros(b0 + 1, np.int64)
+        row_of_pv = col_of_pv = g_ppt = empty
+    else:
+        npv = np.asarray(rb["n_priv"], np.int64)
+        if int(npv.max(initial=0)) > C.MAX_PRIV:
+            raise ValueError(f"to_batch: more than {C.MAX_PRIV} PRIV tokens")
+        pv_off = _offsets(npv)
+        row_of_pv = np.repeat(np.arange(b0), npv)
+        col_of_pv = np.arange(len(row_of_pv)) - pv_off[row_of_pv]
+        nppool = np.asarray(rb["n_ppool"], np.int64)
+        row_of_ppe = np.repeat(np.arange(b0), nppool)
+        pptok = np.asarray(rb["ppool_tok"], np.int64)
+        if (pptok >= npv[row_of_ppe]).any():
+            raise ValueError("to_batch: a PRIV pool entry's token lies outside its row")
+        g_ppt = pv_off[row_of_ppe] + pptok
     return _Ix(
         b0=b0,
         flags=flags,
@@ -707,7 +790,7 @@ def _index(rb: Mapping[str, np.ndarray]) -> _Ix:
         pv_off=pv_off,
         row_of_pv=row_of_pv,
         col_of_pv=col_of_pv,
-        g_ppt=pv_off[row_of_ppe] + pptok,
+        g_ppt=g_ppt,
     )
 
 
@@ -864,14 +947,15 @@ class PackedBatch:
     所有行的 student 可见 token 紧挨排列：`cat` `[N, N_CAT]` int64、`cont`
     `[N, N_CONT]` fp32、`sec` `[N]`；第 `i` 行对应区间 `cu[i]:cu[i + 1]`
     （`cu` 为 int32 `[B + 1]`，最长行长度为 `max_len`），其 RUNCTX 为 token `cu[i]`。
-    池化 token：`pool_tok` `[J]`（紧排索引）与 `pool_cnt` `[J, VOCAB_ROWS]`。
+    稀疏池化条目：`pool_tok` `[E]`（目标紧排 token 索引）、`pool_vid` `[E]`（词表 ID）
+    与 `pool_wn` `[E]` fp32（按所属池化 token 权重和 `clamp(min=1.0)` 归一化后的条目权重）。
     选项类别按行优先排列：`cls_tok`（代表 token 的紧排索引）、`cls_kind`、`cls_row`
     以及 `cls_dst`（`row * A + column`，对应 `[B, A]` logits 中的位置），其中 `A`
     同 `to_batch` 一样取自 `OPT_BUCKETS`。另有 `dtype`、`is_combat` `[B]`。
 
     仅用于 value 的字段：紧挨排列的 PRIV token `pcat`、`pcont`、`psec` `[Np, ...]`
-    及其池 `ppool_tok`、`ppool_cnt`；value 模块中每行的序列先放 honest token，再接
-    PRIV token，对应 `[N + Np]` 矩阵中的 `h_dst` 与 `p_dst`，偏移为 `vcu`（最长行
+    及其稀疏池 `ppool_tok`、`ppool_vid`、`ppool_wn`；value 模块中每行的序列先放 honest token，
+    再接 PRIV token，对应 `[N + Np]` 矩阵中的 `h_dst` 与 `p_dst`，偏移为 `vcu`（最长行
     长度为 `vmax_len`）。任何 policy 输入都不会读取 PRIV 字段。
     """
 
@@ -881,7 +965,8 @@ class PackedBatch:
     cu: torch.Tensor
     max_len: int
     pool_tok: torch.Tensor
-    pool_cnt: torch.Tensor
+    pool_vid: torch.Tensor
+    pool_wn: torch.Tensor
     cls_tok: torch.Tensor
     cls_kind: torch.Tensor
     cls_row: torch.Tensor
@@ -893,7 +978,8 @@ class PackedBatch:
     pcont: torch.Tensor
     psec: torch.Tensor
     ppool_tok: torch.Tensor
-    ppool_cnt: torch.Tensor
+    ppool_vid: torch.Tensor
+    ppool_wn: torch.Tensor
     vcu: torch.Tensor
     vmax_len: int
     h_dst: torch.Tensor
@@ -917,21 +1003,32 @@ def _pooled(
     return u, cnt
 
 
+def _norm_pool_w(g: np.ndarray, w: Any) -> np.ndarray:
+    """在主机端将稀疏池化条目权重按所属 token 权重和 `clamp(min=1.0)` 归一化。"""
+    if len(g) == 0:
+        return np.zeros(0, np.float32)
+    pw = np.asarray(w, np.float64)
+    _, inv = np.unique(g, return_inverse=True)
+    denom = np.maximum(np.bincount(inv, weights=pw), 1.0)
+    return (pw / denom[inv]).astype(np.float32)
+
+
 def to_packed(
     rb: Mapping[str, np.ndarray],
     device: str | torch.device = "cpu",
     *,
     opt_buckets: Sequence[int] | None = OPT_BUCKETS,
     pin: bool = False,
+    policy_only: bool = False,
 ) -> PackedBatch:
     """将行批次（`contracts.ROW_FIELDS`，numpy）转换为 `PackedBatch`：与 `to_batch`
     具有相同的行、结构检查和选项宽度，但对 token、PRIV 和 pool 不做填充。
     `cat`、`cont`、`sec`、`pcat`、`pcont` 与 `psec` 可以是 `device` 上的 torch 张量；
-    `pin` 含义与 `to_batch` 相同。"""
+    `pin` 含义与 `to_batch` 相同；`policy_only=True` 时跳过全部 PRIV 拷贝与分配。"""
     L = layout()
     dev = torch.device(device)
-    rb = dense_tokens(rb, dev, pin=pin)
-    ix = _index(rb)
+    rb = dense_tokens(rb, dev, pin=pin, policy_only=policy_only)
+    ix = _index(rb, policy_only=policy_only)
     b, vis, cv = ix.b0, ix.vis, ix.cv
     a = bucket(int(ix.nc.max()), opt_buckets)
     pinned = pin and dev.type == "cuda"
@@ -947,22 +1044,69 @@ def to_packed(
     long = torch.int64
     n_vis, npv = ix.n_vis, ix.npv
     cu = _offsets(n_vis)
+    pool_wn_np = _norm_pool_w(ix.g_pt, rb["pool_w"])
+    pool_dst_np = cv[ix.g_pt] - 1 if len(ix.g_pt) else np.zeros(0, np.int64)
+    if policy_only:
+        parts = {
+            "pool_tok": pool_dst_np,
+            "pool_vid": rb["pool_vid"],
+            "cu": cu,
+            "cls_tok": cv[ix.g_cls] - 1,
+            "cls_kind": ix.ck,
+            "cls_row": ix.row_of_cls,
+            "cls_dst": ix.row_of_cls * a + ix.col_of_cls,
+            "dtype": np.asarray(rb["dtype"], np.int64),
+            "is_combat": np.asarray(rb["is_combat"], np.int64),
+        }
+        sizes = [len(v) for v in parts.values()]
+        blk = up(np.concatenate([np.asarray(v, np.int64) for v in parts.values()]))
+        got = dict(zip(parts, torch.split(blk, sizes), strict=True))
+        pool_wn = (
+            up(pool_wn_np) if len(pool_wn_np) else torch.zeros(0, dtype=torch.float32, device=dev)
+        )
+        empty_i64 = torch.zeros(0, dtype=long, device=dev)
+        empty_f32 = torch.zeros(0, dtype=torch.float32, device=dev)
+        src = slice(None) if bool(vis.all()) else up(np.flatnonzero(vis))
+        return PackedBatch(
+            cat=up(rb["cat"])[src].to(long),
+            cont=up(rb["cont"])[src].float(),
+            sec=up(rb["sec"])[src].to(long),
+            cu=got["cu"].to(torch.int32),
+            max_len=int(n_vis.max()),
+            pool_tok=got["pool_tok"],
+            pool_vid=got["pool_vid"],
+            pool_wn=pool_wn,
+            cls_tok=got["cls_tok"],
+            cls_kind=got["cls_kind"],
+            cls_row=got["cls_row"],
+            cls_dst=got["cls_dst"],
+            n_opt=a,
+            dtype=got["dtype"],
+            is_combat=got["is_combat"].bool(),
+            pcat=torch.zeros((0, L.n_cat), dtype=long, device=dev),
+            pcont=torch.zeros((0, L.n_cont), dtype=torch.float32, device=dev),
+            psec=empty_i64,
+            ppool_tok=empty_i64,
+            ppool_vid=empty_i64,
+            ppool_wn=empty_f32,
+            vcu=torch.zeros(0, dtype=torch.int32, device=dev),
+            vmax_len=0,
+            h_dst=empty_i64,
+            p_dst=empty_i64,
+            n_real=b,
+        )
+
     vcu = _offsets(n_vis + npv)
-    # 将所有小索引数组合并为一个 int64 块一次性上传。
-    # 两个池的条目也随该块一起上传（其权重再合为一个浮点块）：
-    # 每个批次比 `_pooled` 少六次上传。
-    pool_u, pool_inv = np.unique(ix.g_pt, return_inverse=True)
-    ppool_u, ppool_inv = np.unique(ix.g_ppt, return_inverse=True)
+    ppool_wn_np = _norm_pool_w(ix.g_ppt, rb["ppool_w"])
     vis_row = ix.row_of_tok[vis]
+    # 将所有小索引数组合并为一个 int64 块一次性上传（稀疏池化条目替代原稠密 [J, 4096] 矩阵）。
     parts = {
-        "pool_inv": pool_inv,
+        "pool_tok": pool_dst_np,
         "pool_vid": rb["pool_vid"],
-        "ppool_inv": ppool_inv,
+        "ppool_tok": ix.g_ppt,
         "ppool_vid": rb["ppool_vid"],
         "cu": cu,
         "vcu": vcu,
-        "pool_tok": cv[pool_u] - 1,
-        "ppool_tok": ppool_u,
         "cls_tok": cv[ix.g_cls] - 1,
         "cls_kind": ix.ck,
         "cls_row": ix.row_of_cls,
@@ -975,18 +1119,9 @@ def to_packed(
     sizes = [len(v) for v in parts.values()]
     blk = up(np.concatenate([np.asarray(v, np.int64) for v in parts.values()]))
     got = dict(zip(parts, torch.split(blk, sizes), strict=True))
-    n_pool = len(pool_inv)
-    pool_w = up(
-        np.concatenate(
-            [np.asarray(rb["pool_w"], np.float32), np.asarray(rb["ppool_w"], np.float32)]
-        )
-    )
-    pool_cnt = torch.zeros((len(pool_u), L.vocab_rows), dtype=torch.float32, device=dev)
-    if n_pool:
-        pool_cnt.index_put_((got["pool_inv"], got["pool_vid"]), pool_w[:n_pool], accumulate=True)
-    ppool_cnt = torch.zeros((len(ppool_u), L.vocab_rows), dtype=torch.float32, device=dev)
-    if len(ppool_inv):
-        ppool_cnt.index_put_((got["ppool_inv"], got["ppool_vid"]), pool_w[n_pool:], accumulate=True)
+    n_pool = len(pool_wn_np)
+    wn_all = up(np.concatenate([pool_wn_np, ppool_wn_np]))
+    pool_wn, ppool_wn = wn_all[:n_pool], wn_all[n_pool:]
 
     src = slice(None) if bool(vis.all()) else up(np.flatnonzero(vis))
     has_priv = bool(len(ix.row_of_pv))
@@ -997,7 +1132,8 @@ def to_packed(
         cu=got["cu"].to(torch.int32),
         max_len=int(n_vis.max()),
         pool_tok=got["pool_tok"],
-        pool_cnt=pool_cnt,
+        pool_vid=got["pool_vid"],
+        pool_wn=pool_wn,
         cls_tok=got["cls_tok"],
         cls_kind=got["cls_kind"],
         cls_row=got["cls_row"],
@@ -1013,7 +1149,8 @@ def to_packed(
         else torch.zeros((0, L.n_cont), dtype=torch.float32, device=dev),
         psec=up(rb["psec"], long) if has_priv else torch.zeros(0, dtype=long, device=dev),
         ppool_tok=got["ppool_tok"],
-        ppool_cnt=ppool_cnt,
+        ppool_vid=got["ppool_vid"],
+        ppool_wn=ppool_wn,
         vcu=got["vcu"].to(torch.int32),
         vmax_len=int((n_vis + npv).max()),
         h_dst=got["h_dst"],
@@ -1385,14 +1522,21 @@ class Block(nn.Module):
         """在紧排 token `x` `[N, D]` 上执行 `forward`（行划分由 `attn` 给出）。"""
         n, d = x.shape
         h1 = self.n1(x)
-        q, k, v = self.qkv(h1).view(n, 3, self.heads, d // self.heads).unbind(1)
+        if self.gate is not None:
+            qg = F.linear(h1, torch.cat([self.qkv.weight, self.gate.weight], dim=0))
+            qkv, g = qg.split((3 * d, d), dim=-1)
+        else:
+            qkv = self.qkv(h1)
+            g = None
+        q, k, v = qkv.view(n, 3, self.heads, d // self.heads).unbind(1)
         q, k = self._apply_qk_norm(q, k)
         a = attn(q, k, v).reshape(n, d)
-        if self.gate is not None:
-            a = a * torch.sigmoid(self.gate(h1))
+        if g is not None:
+            a = a * torch.sigmoid(g)
         x = x + self.out(a)
         h = self.n2(x)
-        return x + self.w2(F.silu(self.w1(h)) * self.v(h))
+        u, v_ff = F.linear(h, torch.cat([self.w1.weight, self.v.weight], dim=0)).chunk(2, dim=-1)
+        return x + self.w2(F.silu(u) * v_ff)
 
     def forward_first(self, x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
         """仅计算 `forward` 在 token 0 处的输出 `[B, D]`：所有 token 都作为 key，
@@ -1547,26 +1691,36 @@ class ValueModule(nn.Module):
         return vc, vr
 
 
+class _SmallBagGemmBwd(torch.autograd.Function):
+    """前向使用逐比特精确的 `F.embedding_bag`，反向使用计数矩阵 GEMM（`C^T @ grad_out`）：
+    即使在 `torch.compile(dynamic=True)` 训练路径下也能避开 `embedding_bag` 反向的
+    CUDA radix sort + segmented reduction，同时前向严格满足 X-B 精度要求且不额外保存 `C`。"""
+
+    @staticmethod
+    def forward(ctx: Any, idx: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(idx)
+        ctx.n_rows = weight.shape[0]
+        ctx.w_dtype = weight.dtype
+        return F.embedding_bag(idx, weight, mode="sum", padding_idx=0)
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[None, torch.Tensor]:
+        (idx,) = ctx.saved_tensors
+        c = torch.zeros(idx.shape[0], ctx.n_rows, device=idx.device, dtype=ctx.w_dtype)
+        c.scatter_add_(1, idx, torch.ones_like(idx, dtype=ctx.w_dtype))
+        c[:, 0] = 0  # padding_idx=0：缺失列不参与训练
+        return None, c.t() @ grad_out.to(ctx.w_dtype)
+
+
 def small_bag(idx: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """对 `idx` `[N, K]` 计算 `F.embedding_bag(idx, weight, mode="sum", padding_idx=0)` `[N, D]`。
 
-    在 CUDA 上通过计数矩阵乘以词表实现（`C @ weight`，其中 `C` 为 `[N, rows]` 且第 0 列
-    置零）：除浮点累加顺序外与原求和等价。其反向传播仅为一次 GEMM（`C^T @ grad`），
-    避免了 `embedding_bag` 的排序与分段归约——在 3090 上 343 行更新层约 32 ms 的前向+反向
-    中，原实现仅此项就占去约 5 ms（GH #1550）。CPU 端仍保留 `embedding_bag`，使 fp32
-    评估路径及导出的测试夹具保持逐比特一致。调用时须关闭 autocast：该 GEMM 必须在 fp32 下运行。
-
-    在 `torch.compile` 追踪时也保留 `embedding_bag`。GEMM 的收益在 eager 反向传播中，而
-    Inductor 为其选择的 kernel 在不同运行间存在波动：编译后的 bf16 policy 相对 eager fp32
-    的 p99 |dlogp| 会在最高 0.039 到高达 0.13 之间漂移，超出 X-B 的 0.05 阈值
-    （`test_compiled_policy_matches_eager`）。
-    """
-    if not idx.is_cuda or torch.compiler.is_compiling():
+    在 CUDA 需反传路径下通过 `_SmallBagGemmBwd` 保持前向与 `F.embedding_bag` 逐比特一致、
+    反向改用计数矩阵 GEMM（`C^T @ grad`），避免 `embedding_bag` 反向排序与分段归约
+    （GH #1550），同时在 `compile_serve` / 推理无梯度路径下零漂移。"""
+    if not idx.is_cuda or not (torch.is_grad_enabled() and weight.requires_grad):
         return F.embedding_bag(idx, weight, mode="sum", padding_idx=0)
-    c = torch.zeros(idx.shape[0], weight.shape[0], device=idx.device, dtype=weight.dtype)
-    c.scatter_add_(1, idx, torch.ones_like(idx, dtype=weight.dtype))
-    c[:, 0] = 0  # padding_idx=0：缺失列不贡献前向输出，也不参与训练
-    return c @ weight
+    return _SmallBagGemmBwd.apply(idx, weight)
 
 
 class NetOut(NamedTuple):
@@ -1785,21 +1939,19 @@ class E2ENet(nn.Module):
         cont: torch.Tensor,
         sec: torch.Tensor,
         pool_tok: torch.Tensor,
-        pool_cnt: torch.Tensor,
+        pool_vid: torch.Tensor,
+        pool_wn: torch.Tensor,
         *,
         priv: bool = False,
     ) -> torch.Tensor:
-        """紧排 token `[N, D]` 上的 `embed`：池化 token `pool_tok[j]` 累加
-        `pool_cnt[j]` 中所有条目的加权均值。"""
+        """紧排 token `[N, D]` 上的 `embed`：稀疏池化条目按归一化权重 `pool_wn` 累加到 `pool_tok`。"""
         with torch.autocast(cat.device.type, enabled=False):
             x, prior = self._lookups(cat, sec, priv)
-            if pool_cnt.shape[0]:
-                cnt = pool_cnt.float()
-                w = cnt.sum(-1, keepdim=True).clamp(min=1.0)
-                pe = torch.matmul(cnt, self.ids.weight) / w
-                pp = torch.matmul(cnt, self.prior) / w
-                x = x.index_add(0, pool_tok, pe * self.pool_gain)
-                prior = prior.index_add(0, pool_tok, pp)
+            wn = pool_wn.float()[:, None]
+            pe = self.ids.weight[pool_vid] * (wn * self.pool_gain)
+            pp = self.prior[pool_vid] * wn
+            x = x.index_add(0, pool_tok, pe)
+            prior = prior.index_add(0, pool_tok, pp)
         return x + self.num(torch.cat([cont, prior], -1))
 
     def _row_loops(self, cat0: torch.Tensor, cont0: torch.Tensor) -> torch.Tensor:
@@ -1824,12 +1976,27 @@ class E2ENet(nn.Module):
             h = (h ^ (h >> 13) ^ (h >> 23)) & 0x7FFFFFFF
             return lo + (h % span)
 
-    def _core_fuse(self, s: torch.Tensor, x0: torch.Tensor) -> torch.Tensor:
-        """Huginn 风格输入锚定融合：`Linear([RMSNorm(s); RMSNorm(x0)])`。"""
-        assert self.core_s_norm is not None
+    def _core_x0_proj(self, x0: torch.Tensor) -> torch.Tensor:
+        """预计算循环不变量 `x0` 的锚定投影（等价于 `core_adapter` 右半列乘以 `RMSNorm(x0)`）。"""
         assert self.core_x0_norm is not None
         assert self.core_adapter is not None
-        return self.core_adapter(torch.cat([self.core_s_norm(s), self.core_x0_norm(x0)], dim=-1))
+        d = x0.shape[-1]
+        return F.linear(self.core_x0_norm(x0), self.core_adapter.weight[:, d:])
+
+    def _core_fuse_hoisted(
+        self, s: torch.Tensor, x0_proj: torch.Tensor, out_dtype: torch.dtype
+    ) -> torch.Tensor:
+        """输入锚定融合（复用循环外预计算的 `x0_proj`，并保持残差流为 `out_dtype`）。"""
+        assert self.core_s_norm is not None
+        assert self.core_adapter is not None
+        d = s.shape[-1]
+        return (F.linear(self.core_s_norm(s), self.core_adapter.weight[:, :d]) + x0_proj).to(
+            out_dtype
+        )
+
+    def _core_fuse(self, s: torch.Tensor, x0: torch.Tensor) -> torch.Tensor:
+        """Huginn 风格输入锚定融合：`Linear([RMSNorm(s); RMSNorm(x0)])`。"""
+        return self._core_fuse_hoisted(s, self._core_x0_proj(x0), x0.dtype)
 
     def trunk(self, b: TokenBatch) -> tuple[torch.Tensor, torch.Tensor]:
         """返回 `(residual stream, normed outputs)`，两者形状均为 `[B, T, D]`，
@@ -1847,18 +2014,20 @@ class E2ENet(nn.Module):
             x = blk(x, keep)
         if self.core_blocks is not None:
             x0 = x
+            x0_proj = self._core_x0_proj(x0)
+            res_dtype = x0.dtype
             fixed = self.fixed_loops
             if fixed is not None:
                 s = x0
                 for _ in range(fixed):
-                    s = self._core_fuse(s, x0)
+                    s = self._core_fuse_hoisted(s, x0_proj, res_dtype)
                     for blk in self.core_blocks:
                         s = blk(s, keep)
                 x = s
             elif self.cfg.train_loops_min == self.cfg.train_loops_max:
                 s = x0
                 for _ in range(self.cfg.train_loops_max):
-                    s = self._core_fuse(s, x0)
+                    s = self._core_fuse_hoisted(s, x0_proj, res_dtype)
                     for blk in self.core_blocks:
                         s = blk(s, keep)
                 x = s
@@ -1867,7 +2036,7 @@ class E2ENet(nn.Module):
                 s = x0
                 out = x0
                 for step in range(1, self.cfg.train_loops_max + 1):
-                    s = self._core_fuse(s, x0)
+                    s = self._core_fuse_hoisted(s, x0_proj, res_dtype)
                     for blk in self.core_blocks:
                         s = blk(s, keep)
                     take = (loops == step)[:, None, None]
@@ -1927,7 +2096,7 @@ class E2ENet(nn.Module):
     def _trunk_packed(self, pb: PackedBatch, mode: str) -> tuple[torch.Tensor, torch.Tensor]:
         """在 `PackedBatch` 上执行 `trunk`：返回 `[N, D]` 的 residual stream 与 normed
         outputs，仅基于 honest token 字段计算（不读取任何 PRIV 字段）。"""
-        x = self.embed_packed(pb.cat, pb.cont, pb.sec, pb.pool_tok, pb.pool_cnt)
+        x = self.embed_packed(pb.cat, pb.cont, pb.sec, pb.pool_tok, pb.pool_vid, pb.pool_wn)
         n = x.shape[0]
         b = pb.n_real
         orig_dst: torch.Tensor | None = None
@@ -1960,18 +2129,21 @@ class E2ENet(nn.Module):
             x = blk.forward_packed(x, attn)
         if self.core_blocks is not None:
             x0 = x
+            res_dtype = x0.dtype
             fixed = self.fixed_loops
             if fixed is not None:
+                x0_proj = self._core_x0_proj(x0)
                 s = x0
                 for _ in range(fixed):
-                    s = self._core_fuse(s, x0)
+                    s = self._core_fuse_hoisted(s, x0_proj, res_dtype)
                     for blk in self.core_blocks:
                         s = blk.forward_packed(s, attn)
                 x = s
             elif self.cfg.train_loops_min == self.cfg.train_loops_max:
+                x0_proj = self._core_x0_proj(x0)
                 s = x0
                 for _ in range(self.cfg.train_loops_max):
-                    s = self._core_fuse(s, x0)
+                    s = self._core_fuse_hoisted(s, x0_proj, res_dtype)
                     for blk in self.core_blocks:
                         s = blk.forward_packed(s, attn)
                 x = s
@@ -2001,6 +2173,7 @@ class E2ENet(nn.Module):
                 meta = torch.stack([b_act_t, n_act_t], dim=1).tolist()
 
                 x0_ord = x[src_tok]
+                x0_proj_ord = self._core_x0_proj(x0_ord)
                 s = x0_ord
                 done_parts: list[torch.Tensor] = []
                 for step_idx in range(hi):
@@ -2011,14 +2184,14 @@ class E2ENet(nn.Module):
                         attn_cur = Varlen(
                             cu_ord, cu_ord, max_len_use, max_len_use, n_use, n_use, mode
                         )
-                        x0_cur = x0_ord
+                        x0_proj_cur = x0_proj_ord
                     else:
                         cu_cur = cu_ord[: b_cur + 1]
                         attn_cur = Varlen(
                             cu_cur, cu_cur, max_len_use, max_len_use, n_cur, n_cur, mode
                         )
-                        x0_cur = x0_ord[:n_cur]
-                    s = self._core_fuse(s, x0_cur)
+                        x0_proj_cur = x0_proj_ord[:n_cur]
+                    s = self._core_fuse_hoisted(s, x0_proj_cur, res_dtype)
                     for blk in self.core_blocks:
                         s = blk.forward_packed(s, attn_cur)
                     n_next = int(meta[step_idx + 1][1]) if step_idx + 1 < hi else 0
@@ -2074,7 +2247,13 @@ class E2ENet(nn.Module):
             x, h = self._trunk_packed(pb, attn)
             logits = self._logits_packed(h, pb)
             e_priv = self.embed_packed(
-                pb.pcat, pb.pcont, pb.psec, pb.ppool_tok, pb.ppool_cnt, priv=True
+                pb.pcat,
+                pb.pcont,
+                pb.psec,
+                pb.ppool_tok,
+                pb.ppool_vid,
+                pb.ppool_wn,
+                priv=True,
             )
             if self.cfg.valve:
                 x, e_priv = x.detach(), e_priv.detach()

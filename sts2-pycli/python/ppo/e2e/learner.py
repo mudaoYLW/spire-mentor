@@ -1442,8 +1442,8 @@ class Learner:
         name = "STUDENT_TRAINER_SEEDS" if campaign else "THROWAWAY_TRAINER_SEEDS"
         block = getattr(panels, name)
         base = cfg.run_seed_base or block.start
-        if cfg.n_envs > 64:
-            raise UsageError(f"--n-envs {cfg.n_envs} > 64: two slots would share run seeds")
+        if cfg.n_envs > 256:
+            raise UsageError(f"--n-envs {cfg.n_envs} > 256: exceeds per-worker slot limit")
         iters = cfg.max_iters or 2 * math.ceil(budget / max(1, cfg.iter_decisions))
         # 每个 worker 的槽位占用 `n_envs` 个长度为 100,000 的子块（GH #1538：此前步长 64
         # 将战役号段限制在 40 个 worker，现在 32 槽位的 worker 可容纳约 80 个）。
@@ -1711,8 +1711,9 @@ class Learner:
     # ── 推理服务（Serving） ──────────────────────────────────────────────
 
     @torch.no_grad()
-    def _student(self, ch: Chunk) -> tuple[torch.Tensor, torch.Tensor]:
-        """计算 `ch` 中每行的 student log-probs `[B, A]` 与 value `[B]`（fp32，位于推理设备上）。
+    def _student(self, ch: Chunk) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """计算 `ch` 中每行的 student log-probs `[B, A]` 与 value `[B]`（fp32，位于推理设备上；
+        启用 `serve_policy_only` 时 value 返回 None 以省去设备零张量分配与 D2H 拷贝）。
         当 `serve_groups` > 1 时，按可见 token 数排序拆成对应数量的前向（`teachers.length_groups`），
         每组各自 pad 到自身的 token 分桶：单行输出与整批 padded 仅差浮点舍入，且 `A` 相同
         （取最宽组的选项分桶）。开启 `packed_serve` 时合并为单次无 padding 前向
@@ -1721,19 +1722,21 @@ class Learner:
 
         if self.cfg.packed_serve:
             if self.cfg.serve_policy_only:
-                logits = self._policy_packed(to_packed(ch.rb, self.dev_i))
+                logits = self._policy_packed(
+                    to_packed(ch.rb, self.dev_i, pin=True, policy_only=True)
+                )
                 lp = torch.log_softmax(logits.float(), dim=-1)
-                return lp, torch.zeros(ch.n, dtype=torch.float32, device=self.dev_i)
-            out = self._fwd_packed(to_packed(ch.rb, self.dev_i))
+                return lp, None
+            out = self._fwd_packed(to_packed(ch.rb, self.dev_i, pin=True))
             return out.logp.float(), out.value.float()
         vis = np.concatenate([[0], np.cumsum(C.student_mask(ch.rb), dtype=np.int64)])
         off = ch.off["tok"]
         parts = length_groups(vis[off[1:]] - vis[off[:-1]], self.cfg.serve_groups)
         if len(parts) == 1:
             if self.cfg.serve_policy_only:
-                logits = self.net_inf.policy(to_batch(ch.rb, self.dev_i))
+                logits = self.net_inf.policy(to_batch(ch.rb, self.dev_i, pin=True))
                 lp = torch.log_softmax(logits[: ch.n].float(), dim=-1)
-                return lp, torch.zeros(ch.n, dtype=torch.float32, device=self.dev_i)
+                return lp, None
             out = self.net_inf(to_batch(ch.rb, self.dev_i))  # 无其他入队任务：无需 pin memory
             return out.logp[: ch.n].float(), out.value[: ch.n].float()
         # 使用 pinned memory：避免第 k + 1 组的上传等待第 k 组的在途前向。
@@ -1803,7 +1806,7 @@ class Learner:
         if bad_np.any():
             self._serve_bad(ch, metas, bad_np, lp_s, beh, actors_, acted)
         act_np = act.cpu().numpy()
-        values = v_dev.cpu().numpy()
+        values = np.zeros(b, np.float32) if v_dev is None else v_dev.cpu().numpy()
         st["fwd_s"] += time.time() - tf
         arg_s = lp_s.argmax(1).cpu().numpy()
         rb = ch.rb
@@ -1885,23 +1888,29 @@ class Learner:
     @torch.no_grad()
     def _serve_queue(
         self, ch: Round
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
         """无 teacher 打分轮次中 `_serve` 的设备端计算部分，仅入队而不等待同步：
-        返回采样类别、对应 log-prob、value、推理守卫的异常行掩码以及 log-probs（均在设备上）。
-        前向计算与采样流程与 `_serve` 完全一致。"""
+        返回打包的 `[2, B]`（`act` 与异常行掩码 `bad`）、对应 log-prob、可选 value 以及
+        log-probs（均在设备上）。打包 `act` 与 `bad` 可减少一次 D2H 同步往返。"""
         lp_s, v_dev = self._student(ch)
         bad = self._bad_rows(lp_s)
         probs = lp_s.exp().masked_fill(bad[:, None], 1.0)
         act = torch.multinomial(probs, 1, generator=self.gen).squeeze(1)
-        return act, lp_s.gather(1, act[:, None]).squeeze(1), v_dev, bad, lp_s
+        act_bad = torch.stack((act, bad.to(torch.int64)), dim=0)
+        return act_bad, lp_s.gather(1, act[:, None]).squeeze(1), v_dev, lp_s
 
     def _serve_fill(
-        self, ch: Round, metas: np.ndarray, act: np.ndarray, logp: np.ndarray, values: np.ndarray
+        self,
+        ch: Round,
+        metas: np.ndarray,
+        act: np.ndarray,
+        logp: np.ndarray,
+        values: np.ndarray | None,
     ) -> None:
         """按 `_serve` 的方式回填 `_serve_queue` 轮次的动作时字段（全部行均为 student 执行）。"""
         rb = ch.rb
         live = metas[:, MC["boot"]] == 0
-        rb["v_behav"][:] = values
+        rb["v_behav"][:] = 0.0 if values is None else values
         rb["iter"][:] = ch.it
         for k, x in (("action", act), ("logp_behav", logp)):
             rb[k][:] = np.where(live, x, 0)
@@ -2111,10 +2120,11 @@ class Learner:
             )
             info = {"decisions": self.decisions, "feats": want_feats}
             if queued is not None:  # 此时等待设备完成；优先回复 worker
-                acts = queued[0].cpu().numpy()
-                bad_np = queued[3].cpu().numpy()
+                act_bad = queued[0].cpu().numpy()
+                acts = act_bad[0]
+                bad_np = act_bad[1].astype(bool)
                 if bad_np.any():
-                    lp_q = queued[4]
+                    lp_q = queued[3]
                     self._serve_bad(
                         ch, metas, bad_np, lp_q, lp_q, np.zeros(len(metas), np.int64), []
                     )
@@ -2126,7 +2136,8 @@ class Learner:
                 self.source.send(i, ("act", acts[o : o + k].tolist(), info))
                 o += k
             if queued is not None:
-                self._serve_fill(ch, metas, acts, queued[1].cpu().numpy(), queued[2].cpu().numpy())
+                v_np = None if queued[2] is None else queued[2].cpu().numpy()
+                self._serve_fill(ch, metas, acts, queued[1].cpu().numpy(), v_np)
             for e in ends_all:
                 self._ingest_end(e, st)
             self._ops_tick()

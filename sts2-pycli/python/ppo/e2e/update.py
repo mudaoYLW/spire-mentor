@@ -513,6 +513,7 @@ class Rank:
         self.loss_cfg = loss_cfg(cfg)
         self._packed: Any = None  # `_fwd_packed` 对应的 pre-pass 前向函数
         self._packed_train: Any = None  # `compile_update` 对应的训练前向/反向函数
+        self._policy_packed: Any = None  # `_probe_kl` 对应的纯策略前向函数（跳过 PRIV 与 Value）
         self.params = [p for p in self.net.parameters() if p.requires_grad]
         # 蒸馏 teacher（`ScheduleCfg.distill_ckpt`）：作为普通属性挂载，绝不作为
         # `net` 的子模块，从而优化器、EMA、同步校验和所有保存逻辑都会自动忽略它。
@@ -597,13 +598,21 @@ class Rank:
                 self._packed = torch.compile(self.net.forward_packed, dynamic=True)
         return self._packed(batch)
 
+    def _run_policy_packed(self, batch: Any) -> torch.Tensor:
+        """在已构建的 `PackedBatch` 上执行纯策略前向（跳过 PRIV 与 ValueModule）。"""
+        if self._policy_packed is None:
+            self._policy_packed = self.net.policy_packed
+            if self.dev.type == "cuda":
+                self._policy_packed = torch.compile(self.net.policy_packed, dynamic=True)
+        return self._policy_packed(batch)
+
     def _fwd_packed(self, rows: Chunk, idx: np.ndarray) -> Any:
         """在 packed（无 padding）路径上执行 `idx` 的 pre-pass 前向传播，
         在 CUDA 上每个 rank 仅编译一次，方式与 learner 的 serving 一致（`Cfg.compile_serve`）。"""
         return self._run_packed(self._packed_batch(rows, idx))
 
-    def _packed_batch(self, rows: Chunk, idx: np.ndarray) -> Any:
-        return to_packed(take(rows, idx), self.dev, pin=True)
+    def _packed_batch(self, rows: Chunk, idx: np.ndarray, *, policy_only: bool = False) -> Any:
+        return to_packed(take(rows, idx), self.dev, pin=True, policy_only=policy_only)
 
     def update(self, job: dict[str, Any]) -> dict[str, Any]:
         a = self.algo
@@ -988,10 +997,15 @@ class Rank:
             own = [idx for idx in mb[rank] if len(idx)]
             if not (merged and own):
                 return own
-            # 每次前向最多 `update_chunk` 行：当 rank 数较少时单 rank 分担更多行，
-            # 一次性全部前向会超出 24 GB 显存。
+            # 按 token 长度排序后跨 chunk 交错切分：packed 前向无 padding，交错分配可使
+            # 同一 minibatch 内各 chunk 的总 token 数高度均衡，避免多条长局扎堆导致显存尖峰，
+            # 同时保持 minibatch 梯度和完全等价。
             rows_ = np.concatenate(own)
-            return np.array_split(rows_, -(-len(rows_) // chunk))
+            k = -(-len(rows_) // chunk)
+            if k <= 1:
+                return [rows_]
+            rows_ = rows_[np.argsort(n_tok[rows_], kind="stable")]
+            return [rows_[i::k] for i in range(k)]
 
         compile_upd = bool(getattr(cfg, "compile_update", False)) and merged and dev.type == "cuda"
         if compile_upd and self._packed_train is None:
@@ -1000,29 +1014,48 @@ class Rank:
             self._packed_train if compile_upd else (self.net.forward_packed if merged else self.net)
         )
         build = self._packed_batch if merged else self._batch
+        # 在 epoch 循环前于 CPU 端一次性校验全部训练行的 (n_classes, action)，
+        # 彻底消除每个 micro-chunk 内 `ppo_losses` 的 `bool(bad.any())` CUDA 流同步。
+        if sched.policy_on and trained_idx.size:
+            bad_cpu = ret.trained & ((nc_all < 2) | (act_all < 0) | (act_all >= nc_all))
+            if bool(bad_cpu.any()):
+                bi = int(np.flatnonzero(bad_cpu)[0])
+                raise ValueError(
+                    f"row {bi}: n_classes {int(nc_all[bi])}, action {int(act_all[bi])}"
+                    " (a stored row needs 2 or more classes and an action among them)"
+                )
+        prefetch_lr = not use_teacher and not distill_live
         for epoch in range(int(cfg.epochs)):
             if not trained_idx.size or nonfinite:
                 break
             mbs = A.epoch_minibatches(
                 train_strata, seed=cfg.seed, it=it, epoch=epoch, per_mb=per_mb, world=world
             )
-            mine = [idx for mb in mbs for idx in groups(mb)]
-            batches = ahead(lambda idx: build(rows, idx), mine)
-            for mb in mbs:
+            mb_groups = [groups(mb) for mb in mbs]
+            mine = [idx for gs in mb_groups for idx in gs]
+            if prefetch_lr:
+                batches = ahead(lambda idx: (build(rows, idx), loss_rows(idx, 0)), mine)
+            else:
+                batches = ahead(lambda idx: (build(rows, idx), None), mine)
+            for mb, gs in zip(mbs, mb_groups, strict=True):
                 denom = float(sum(len(s) for rr in mb for s in rr))
                 if denom == 0:
                     continue
-                for idx in groups(mb):
-                    batch = next(batches)
+                for idx in gs:
+                    batch, lr_pre = next(batches)
                     out = upd_fwd(batch)
+                    lr_in = (
+                        lr_pre if lr_pre is not None else loss_rows(idx, int(out.logits.shape[1]))
+                    )
                     lo = A.ppo_losses(
                         out.logits,
                         out.value,
-                        loss_rows(idx, int(out.logits.shape[1])),
+                        lr_in,
                         policy_on=sched.policy_on,
                         denom=denom,
                         cfg=self.loss_cfg,
                         n_types=n_ct,
+                        check_actions=False,
                     )
                     ls = self.loss_scale
                     (lo.loss if ls is None else lo.loss * ls.scale).backward()
@@ -1206,18 +1239,33 @@ class Rank:
         packed: bool = False,
     ) -> float:
         s = torch.zeros(2, device=self.dev)
-        fwd = self._fwd_packed if packed else self._fwd
+        items = list(probe_prox.values())
         self.net.eval()
         with torch.no_grad():
-            for idx, lg_prox in probe_prox.values():
-                ks, kc = A.probe_kl(
-                    fwd(rows, idx).logits,
-                    lg_prox,
-                    upload(nc_all[idx], self.dev),
-                    upload(pi[idx], self.dev),
+            if packed:
+                batches = ahead(
+                    lambda item: self._packed_batch(rows, item[0], policy_only=True), items
                 )
-                s[0] += ks
-                s[1] += kc
+                for idx, lg_prox in items:
+                    lg = self._run_policy_packed(next(batches))
+                    ks, kc = A.probe_kl(
+                        lg,
+                        lg_prox,
+                        upload(nc_all[idx], self.dev),
+                        upload(pi[idx], self.dev),
+                    )
+                    s[0] += ks
+                    s[1] += kc
+            else:
+                for idx, lg_prox in items:
+                    ks, kc = A.probe_kl(
+                        self._fwd(rows, idx).logits,
+                        lg_prox,
+                        upload(nc_all[idx], self.dev),
+                        upload(pi[idx], self.dev),
+                    )
+                    s[0] += ks
+                    s[1] += kc
         self.net.train()
         s = self._sum(s)
         return float(s[0] / s[1]) if float(s[1]) > 0 else math.nan

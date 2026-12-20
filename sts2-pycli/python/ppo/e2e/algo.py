@@ -843,6 +843,37 @@ class LossRows:
     @classmethod
     def from_numpy(cls, device: Any = "cpu", **cols: Any) -> LossRows:
         """从 numpy 列构建（关键字参数名与字段名一致）。"""
+        dev = torch.device(device)
+        if dev.type == "cuda":
+            int_keys = ("n_classes", "action", "dtype", "pi", "v")
+            flt_keys = ("lp_prox", "lp_behav", "adv", "target", "beta", "ks")
+            opt_flt = [k for k in ("floor_p", "floor_w") if cols.get(k) is not None]
+            for k in (*int_keys, *flt_keys):
+                if cols.get(k) is None:
+                    raise KeyError(f"missing loss column {k!r}")
+            iblk = np.stack([np.asarray(cols[k], np.int64) for k in int_keys], axis=0)
+            fblk = np.stack(
+                [np.asarray(cols[k], np.float32) for k in (*flt_keys, *opt_flt)], axis=0
+            )
+            gi = torch.from_numpy(iblk).pin_memory().to(dev, non_blocking=True)
+            gf = torch.from_numpy(fblk).pin_memory().to(dev, non_blocking=True)
+            out: dict[str, Any] = {
+                "n_classes": gi[0],
+                "action": gi[1],
+                "dtype": gi[2],
+                "pi": gi[3].bool(),
+                "v": gi[4].bool(),
+                "teacher": None,
+                "floor_p": None,
+                "floor_w": None,
+            }
+            for i, k in enumerate((*flt_keys, *opt_flt)):
+                out[k] = gf[i]
+            t = cols.get("teacher")
+            if t is not None:
+                ht = torch.as_tensor(np.asarray(t), dtype=torch.float32)
+                out["teacher"] = ht.pin_memory().to(dev, non_blocking=True)
+            return cls(**out)
         dt = {
             "n_classes": torch.int64,
             "action": torch.int64,
@@ -850,7 +881,7 @@ class LossRows:
             "pi": torch.bool,
             "v": torch.bool,
         }
-        out: dict[str, Any] = {}
+        out = {}
         for k in cls.__dataclass_fields__:
             x = cols.get(k)
             if x is None:
@@ -859,10 +890,7 @@ class LossRows:
                 out[k] = None
                 continue
             h = torch.as_tensor(np.asarray(x), dtype=dt.get(k, torch.float32))
-            if torch.device(device).type == "cuda":  # 无主机同步（见 update.upload）
-                out[k] = h.pin_memory().to(device, non_blocking=True)
-            else:
-                out[k] = h.to(device)
+            out[k] = h.to(dev)
         return cls(**out)
 
     def index(self, idx: Any) -> LossRows:
@@ -911,6 +939,7 @@ def ppo_losses(
     denom: float | None = None,
     cfg: LossCfg = LossCfg(),
     n_types: int = N_TYPES,
+    check_actions: bool = True,
 ) -> LossOut:
     """计算单个 micro-chunk 上的更新损失（§6 Objective、Values、Entropy；§7 Loss）。
 
@@ -934,7 +963,8 @@ def ppo_losses(
     ``v`` 之外的行处于惰性状态：其输入（logits、value 及各列）在使用前均被替换，
     因此即使含 NaN 也不会流入 loss、统计项或关于 ``logits`` 和 ``value`` 的梯度。
     不过仍应避免将此类行放入 minibatch：网络前向内部产生的 NaN 依然会污染权重梯度。
-    若有效行出现 n_classes < 2 或 action 越界，则抛出 ValueError。
+    若有效行出现 n_classes < 2 或 action 越界，则抛出 ValueError（调用方若已在
+    CPU 端一次性校验完毕，可传 ``check_actions=False`` 以避免每个 chunk 触发 CUDA 同步）。
     """
     v_m = rows.v.bool()
     pi_m = rows.pi.bool() & v_m
@@ -946,10 +976,13 @@ def ppo_losses(
     vmf = v_m.float()
     sq = (vt - tgt) ** 2 * vmf
     vl_rows = cfg.vf_coef * sq
+    # `rows.dtype` 可能编码为 `char_idx * N_TYPES + dt`（见 update.py `ct_all`），
+    # 取模还原基础决策类型，避免非 Ironclad（char_idx >= 1）战斗行被误判为局外行。
+    dt_base = rows.dtype.long() % N_TYPES
     if cfg.vf_coef_run is None:
         vloss = vl_rows.sum() / denom
     else:
-        combat = torch.isin(rows.dtype.long(), _combat_ids(rows.dtype.device))
+        combat = torch.isin(dt_base, _combat_ids(rows.dtype.device))
         coef = torch.where(combat, cfg.vf_coef, float(cfg.vf_coef_run))
         vloss = (coef * sq).sum() / denom
     st: dict[str, torch.Tensor] = {
@@ -967,13 +1000,14 @@ def ppo_losses(
     b, width = logits.shape
     nc_raw = rows.n_classes.long()
     act_raw = rows.action.long()
-    bad = v_m & ((nc_raw < 2) | (act_raw < 0) | (act_raw >= nc_raw) | (nc_raw > width))
-    if bool(bad.any()):
-        i = int(torch.nonzero(bad)[0])
-        raise ValueError(
-            f"row {i}: n_classes {int(nc_raw[i])}, action {int(act_raw[i])}, width {width}"
-            " (a stored row needs 2 or more classes and an action among them)"
-        )
+    if check_actions:
+        bad = v_m & ((nc_raw < 2) | (act_raw < 0) | (act_raw >= nc_raw) | (nc_raw > width))
+        if bool(bad.any()):
+            i = int(torch.nonzero(bad)[0])
+            raise ValueError(
+                f"row {i}: n_classes {int(nc_raw[i])}, action {int(act_raw[i])}, width {width}"
+                " (a stored row needs 2 or more classes and an action among them)"
+            )
     nc = torch.where(v_m, nc_raw, torch.full_like(nc_raw, 2))
     act = torch.where(v_m, act_raw, torch.zeros_like(act_raw))
     lg = torch.where(v_m[:, None], logits.float(), torch.zeros_like(logits, dtype=torch.float32))
@@ -983,12 +1017,14 @@ def ppo_losses(
     pim = pi_m.float()
 
     # 解耦 PPO（Hilton et al. 2021）结合 Dual-Clip（Ye et al. 2020）。
+    # 对 log-ratio 钳位到 [-20, 20] 再做 exp：e^20 ≈ 4.85e8 远大于 clip/dual_clip/is_clamp，
+    # 不改变任意正常行的损失与梯度，同时彻底杜绝极端小概率动作触发 fp32 exp→+inf 与 0*inf=NaN。
     lpp = torch.where(pi_m, rows.lp_prox.float(), zero)
     lpb = torch.where(pi_m, rows.lp_behav.float(), zero)
     a = torch.where(pi_m, rows.adv.float(), zero)
-    d = torch.where(pi_m, lp - lpp, zero)
+    d = torch.where(pi_m, lp - lpp, zero).clamp(-20.0, 20.0)
     ratio = d.exp()
-    w_raw = (lpp - lpb).exp()
+    w_raw = (lpp - lpb).clamp(-20.0, 20.0).exp()
     w = w_raw.clamp(max=cfg.is_clamp)
     s1 = ratio * a
     s2 = ratio.clamp(1.0 - cfg.clip, 1.0 + cfg.clip) * a
@@ -1002,7 +1038,7 @@ def ppo_losses(
     else:
         if cfg.ooc_pi_weight < 0.0:
             raise ValueError(f"ooc_pi_weight must be >= 0, got {cfg.ooc_pi_weight}")
-        combat_pi = torch.isin(rows.dtype.long(), _combat_ids(rows.dtype.device))
+        combat_pi = torch.isin(dt_base, _combat_ids(rows.dtype.device))
         pl_weighted = torch.where(combat_pi, 1.0, float(cfg.ooc_pi_weight)) * pl_rows
 
     # 合并类别上的熵，除以 log(n_classes) 归一化到 [0, 1]。

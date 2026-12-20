@@ -2294,6 +2294,46 @@ def test_learner_ooc_pi_weight_flag_reaches_the_loss_cfg() -> None:
     assert update.loss_cfg(cfg).ooc_pi_weight == pytest.approx(1.5)
 
 
+def test_ooc_pi_weight_and_vf_coef_run_handle_encoded_char_dtypes() -> None:
+    """Encoded `(char_idx * N_TYPES + dt)` dtypes classify combat vs OOC identically for non-Ironclad chars."""
+    import dataclasses
+
+    rows0 = _loss_rows(32, 5, seed=51)
+    rows0.beta = torch.zeros_like(rows0.beta)
+    rows0.ks = torch.zeros_like(rows0.ks)
+    rows_c2 = dataclasses.replace(rows0, dtype=rows0.dtype + 2 * algo.N_TYPES)
+    logits = torch.randn(32, 5, generator=torch.Generator().manual_seed(52), requires_grad=True)
+    value = torch.randn(32, generator=torch.Generator().manual_seed(53), requires_grad=True)
+    cfg = algo.LossCfg(ooc_pi_weight=2.0, vf_coef_run=1.5)
+    out0 = algo.ppo_losses(logits, value, rows0, policy_on=True, cfg=cfg, n_types=6 * algo.N_TYPES)
+    out2 = algo.ppo_losses(
+        logits, value, rows_c2, policy_on=True, cfg=cfg, n_types=6 * algo.N_TYPES
+    )
+    torch.testing.assert_close(out2.loss, out0.loss)
+    g0 = torch.autograd.grad(out0.loss, (logits, value), retain_graph=True)
+    g2 = torch.autograd.grad(out2.loss, (logits, value))
+    torch.testing.assert_close(g2[0], g0[0])
+    torch.testing.assert_close(g2[1], g0[1])
+
+
+def test_ppo_losses_clamps_extreme_log_ratio_without_nan() -> None:
+    """Extreme `lp - lp_prox > 88.7` must never overflow fp32 exp() into +inf/NaN loss or grads."""
+    rows = _loss_rows(16, 4, seed=61)
+    # Force an extreme stale/sharp log-ratio (+120 nats) with negative advantage (Dual-Clip path).
+    rows.lp_prox = rows.lp_prox.clone()
+    rows.lp_prox[0] = -125.0
+    rows.adv = rows.adv.clone()
+    rows.adv[0] = -2.0
+    logits = torch.randn(16, 4, generator=torch.Generator().manual_seed(62), requires_grad=True)
+    value = torch.randn(16, generator=torch.Generator().manual_seed(63), requires_grad=True)
+    out = algo.ppo_losses(logits, value, rows, policy_on=True, check_actions=False)
+    assert torch.isfinite(out.loss)
+    assert torch.isfinite(out.stats["kl"])
+    gl, gv = torch.autograd.grad(out.loss, (logits, value))
+    assert torch.isfinite(gl).all()
+    assert torch.isfinite(gv).all()
+
+
 def test_a_resume_clamps_m_into_a_narrower_kl_range():
     """A lane that lowers kl_m_max resumes with m inside the new range (no lr alarm)."""
     import dataclasses

@@ -2226,7 +2226,7 @@ def test_a_lane_draws_its_run_seeds_from_its_prereg_block(tmp_path: Path) -> Non
         ("throwaway", dict(campaign, run_seed_base=throwaway.start)),  # the default before
         ("student", {"run_seed_base": student.start}),
         ("span", dict(campaign, run_seed_base=student.stop - 1_000_000)),
-        ("slots", {"n_envs": 65}),
+        ("slots", {"n_envs": 257}),
         ("workers", dict(campaign, workers=81, n_envs=32)),
     ):
         with pytest.raises(L.UsageError, match=r"run seeds|n-envs"):
