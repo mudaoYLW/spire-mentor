@@ -138,14 +138,11 @@ def test_seed_group_holdback_safety_valve_releases_at_hold_iters() -> None:
     assert ret_c.trained.all() and not ret_c.held.any()
 
     # Restart seed stride: resuming at start_it=10 does not replay start_it=0 seeds
-    s_init = [
-        next(actors._group_seeds({"run_seed_base": 1_000_000, "start_it": 0, "n_envs": 80}, 0, 4))
-        for _ in range(400)
-    ]
-    s_res = [
-        next(actors._group_seeds({"run_seed_base": 1_000_000, "start_it": 10, "n_envs": 80}, 0, 4))
-        for _ in range(40)
-    ]
+    g_init = actors._group_seeds({"run_seed_base": 1_000_000, "start_it": 0, "n_envs": 80}, 0, 4)
+    g_res = actors._group_seeds({"run_seed_base": 1_000_000, "start_it": 10, "n_envs": 80}, 0, 4)
+    s_init = [next(g_init) for _ in range(400)]
+    s_res = [next(g_res) for _ in range(40)]
+    assert len(set(s_init)) == 100 and len(set(s_res)) == 10
     assert set(s_init).isdisjoint(set(s_res))
 
 

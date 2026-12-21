@@ -561,6 +561,8 @@ class Rank:
             )
             if init.get("aux_opt") is not None:
                 self.aux_opt.load_state_dict(init["aux_opt"])
+                for g in self.aux_opt.param_groups:
+                    g["weight_decay"] = float(cfg.weight_decay)
         self.distill: E2ENet | None = None
         self.distill_ids = np.zeros(0, np.int64)
         dc = self.algo.cfg
@@ -715,9 +717,10 @@ class Rank:
             return v_hs.new_zeros(()), 0
         pred = aux_head(v_hs.float())
         mf = mask.float()
-        l_floor = 0.5 * ((pred[:, 0] - targets[:, 0]) ** 2)
-        l_a2 = F.binary_cross_entropy_with_logits(pred[:, 1], targets[:, 1], reduction="none")
-        l_a3 = F.binary_cross_entropy_with_logits(pred[:, 2], targets[:, 2], reduction="none")
+        tgt = torch.where(mask[:, None], targets, torch.zeros_like(targets))
+        l_floor = 0.5 * ((pred[:, 0] - tgt[:, 0]) ** 2)
+        l_a2 = F.binary_cross_entropy_with_logits(pred[:, 1], tgt[:, 1], reduction="none")
+        l_a3 = F.binary_cross_entropy_with_logits(pred[:, 2], tgt[:, 2], reduction="none")
         return ((l_floor + 0.25 * l_a2 + 0.25 * l_a3) * mf).sum(), n_valid
 
     def _pack_held(
@@ -1270,21 +1273,50 @@ class Rank:
                     steps += 1
                 else:
                     g = self._sum(self._flat_grads())
+                    aux_g = None
+                    if self.aux_head is not None:
+                        aux_params = list(self.aux_head.parameters())
+                        aux_g = self._sum(
+                            torch.cat(
+                                [
+                                    (p.grad if p.grad is not None else torch.zeros_like(p)).reshape(
+                                        -1
+                                    )
+                                    for p in aux_params
+                                ]
+                            )
+                        )
                     if self.loss_scale is not None:
+                        cur_scale = self.loss_scale.scale
                         unscaled = self.loss_scale.unscale(g)
-                        if unscaled is None:  # fp16 溢出：跳过本步，不触发 NaN 中止
+                        if unscaled is None or (
+                            aux_g is not None and not bool(torch.isfinite(aux_g).all())
+                        ):  # fp16 溢出：跳过本步，不触发 NaN 中止
                             self.opt.zero_grad(set_to_none=True)
                             if self.aux_opt is not None:
                                 self.aux_opt.zero_grad(set_to_none=True)
                             continue
                         g = unscaled
-                    if not bool(torch.isfinite(g).all()):
+                        if aux_g is not None:
+                            aux_g = aux_g / cur_scale
+                    if not bool(torch.isfinite(g).all()) or (
+                        aux_g is not None and not bool(torch.isfinite(aux_g).all())
+                    ):
                         nonfinite.append(f"gradient (it {it}, epoch {epoch})")
                         self.opt.zero_grad(set_to_none=True)
                         if self.aux_opt is not None:
                             self.aux_opt.zero_grad(set_to_none=True)
                         continue
                     self._set_grads(g)
+                    if self.aux_head is not None and aux_g is not None:
+                        ao = 0
+                        for p in self.aux_head.parameters():
+                            ak = p.numel()
+                            p.grad = aux_g[ao : ao + ak].view_as(p).clone()
+                            ao += ak
+                        torch.nn.utils.clip_grad_norm_(
+                            self.aux_head.parameters(), float(cfg.grad_clip)
+                        )
                     gnorms.append(A.clip_and_step(self.opt, float(cfg.grad_clip)).detach())
                     if self.aux_opt is not None:
                         self.aux_opt.step()
@@ -1334,9 +1366,12 @@ class Rank:
                 old_lp_ppg = torch.zeros((len(ppg_idx), max_nc), device=dev, dtype=torch.float32)
                 self.net.eval()
                 with torch.no_grad():
-                    for s0 in range(0, len(ppg_idx), step):
-                        s1 = min(len(ppg_idx), s0 + step)
-                        ci = ppg_idx[s0:s1]
+                    k_snap = max(1, -(-len(ppg_idx) // step))
+                    snap_pos = np.array_split(np.arange(len(ppg_idx)), k_snap)
+                    for sp in snap_pos:
+                        if not len(sp):
+                            continue
+                        ci = ppg_idx[sp]
                         if packed:
                             lg_raw = self._run_policy_packed(
                                 self._packed_batch(rows, ci, policy_only=True)
@@ -1347,7 +1382,9 @@ class Rank:
                         lg_p = lg_raw[:, :w_p].float()
                         cm_p = A.class_mask(upload(nc_all[ci], dev), w_p)
                         lp_p = torch.log_softmax(lg_p.masked_fill(~cm_p, A.NEG), dim=-1)
-                        old_lp_ppg[s0:s1, :w_p] = torch.where(cm_p, lp_p, torch.zeros_like(lp_p))
+                        old_lp_ppg[sp[0] : sp[-1] + 1, :w_p] = torch.where(
+                            cm_p, lp_p, torch.zeros_like(lp_p)
+                        )
                 self.net.train()
                 ppg_applied = A.set_lr(self.opt, sched.lr_frac * ppg_lr_scale)
                 if self.aux_opt is not None:
@@ -1358,10 +1395,10 @@ class Rank:
                 pkl_comb_acc = torch.zeros((), device=dev)
                 paux_acc = torch.zeros((), device=dev)
                 p_ooc_rows = p_comb_rows = p_aux_rows = p_steps = 0
+                k_mb = max(1, round(len(ppg_idx) / ppg_mb))
                 for _pe in range(ppg_ep):
                     perm = rng_ppg.permutation(len(ppg_idx))
-                    for m0 in range(0, len(perm), ppg_mb):
-                        loc = perm[m0 : m0 + ppg_mb]
+                    for loc in np.array_split(perm, k_mb):
                         mb_len = float(len(loc))
                         ooc_mb = max(1.0, float(is_ooc_ppg[loc].sum()))
                         k_c = -(-len(loc) // chunk)
