@@ -286,7 +286,9 @@ class Cfg:
     serve_amp: str = ""
     update_amp: str = ""
     rank_threads: int = 2
-    learner_threads: int = 0  # >0: cap Learner main process torch.set_num_threads (avoids worker CPU contention)
+    learner_threads: int = (
+        0  # >0: cap Learner main process torch.set_num_threads (avoids worker CPU contention)
+    )
     sync_rounds: bool = False  # 每轮按 worker 顺序等待所有 worker 就绪
     sync_updates: bool = False  # 每次更新完成后再采集下一批次
     # 在后台线程中接收 worker 消息（`ProcessSource` 的 `reader`），使管道读取与推理
@@ -987,17 +989,29 @@ class ProcessUpdater:
         self.outq = ctx.Queue()
         self.inqs: list[Any] = []
         self.procs: list[Any] = []
+        rank_mps = os.environ.get("STS2_RANK_MPS_THREADS", "").strip()
+        old_mps = os.environ.get("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE")
         with OC.worker_thread_env():
-            for r, d in enumerate(devices):
-                q = ctx.Queue()
-                p = ctx.Process(
-                    target=rank_main,
-                    args=(r, len(devices), d, store, rcfg, init_path, q, self.outq),
-                    daemon=True,
-                )
-                p.start()
-                self.inqs.append(q)
-                self.procs.append(p)
+            if rank_mps:
+                os.environ["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = rank_mps
+                print(f"[e2e] rank mps_threads: {rank_mps}%", flush=True)
+            try:
+                for r, d in enumerate(devices):
+                    q = ctx.Queue()
+                    p = ctx.Process(
+                        target=rank_main,
+                        args=(r, len(devices), d, store, rcfg, init_path, q, self.outq),
+                        daemon=True,
+                    )
+                    p.start()
+                    self.inqs.append(q)
+                    self.procs.append(p)
+            finally:
+                if rank_mps:
+                    if old_mps is None:
+                        os.environ.pop("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", None)
+                    else:
+                        os.environ["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = old_mps
         self._inbox: queue.Queue[tuple[str, int, Any]] = queue.Queue()
         self._reader = threading.Thread(target=self._read, name="e2e-rank-reader", daemon=True)
         self._reader.start()
@@ -1211,6 +1225,14 @@ class Learner:
         if cuda_sync:
             print(f"[e2e] learner cuda_sync: {cuda_sync}", flush=True)
         self.dev_i = torch.device(cfg.infer_device)
+        self._serve_stream: torch.cuda.Stream | None = None
+        if self.dev_i.type == "cuda":
+            if os.environ.get("STS2_TF32") == "1":
+                torch.set_float32_matmul_precision("high")
+            if os.environ.get("STS2_SERVE_HI_PRIO") == "1":
+                self._serve_stream = torch.cuda.Stream(device=self.dev_i, priority=-1)
+                torch.cuda.set_stream(self._serve_stream)
+                print(f"[e2e] learner cuda_stream: priority=-1 on {self.dev_i}", flush=True)
         self.teachers = self._load_teachers()
         combat = getattr(self.teachers, "combat", None)
         if getattr(combat, "teacher_stamp", None) is not None:
@@ -1244,10 +1266,9 @@ class Learner:
                 raise UsageError(f"{cfg.resume}: not an e2e learner state ({st.get('format')!r})")
             self._check_resume_stamps(st.get("stamps") or {})
             algo = A.AlgoState.from_dict(st["algo"], cfg=cfg.schedule() if cfg.sched else None)
-            if (
-                any(a == "--lam-r" or a.startswith("--lam-r=") for a in (argv or ()))
-                or not math.isclose(float(cfg.lam_r), float(A.LAM_R))
-            ):
+            if any(
+                a == "--lam-r" or a.startswith("--lam-r=") for a in (argv or ())
+            ) or not math.isclose(float(cfg.lam_r), float(A.LAM_R)):
                 if not math.isclose(float(algo.lam_r), float(cfg.lam_r)):
                     print(
                         f"[e2e] resume override lam_r: {algo.lam_r} -> {float(cfg.lam_r)}",
@@ -1947,9 +1968,7 @@ class Learner:
         return torch.isnan(lp).any(1) | torch.isposinf(lp).any(1) | (lp.amax(1) == -torch.inf)
 
     @torch.no_grad()
-    def _serve_queue(
-        self, ch: Round
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    def _serve_queue(self, ch: Round) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         """无 teacher 打分轮次中 `_serve` 的设备端计算部分，仅入队而不等待同步：
         返回打包的 `[3, B]`（`act`、异常行掩码 `bad` 与 fp32 `logp` 位模式）、可选 value
         以及 log-probs（均在设备上）。打包三者可将每轮 D2H 同步往返减至 1 次。"""
@@ -1957,7 +1976,9 @@ class Learner:
         bad = self._bad_rows(lp_s)
         probs = lp_s.exp().masked_fill(bad[:, None], 1.0)
         act = torch.multinomial(probs, 1, generator=self.gen).squeeze(1)
-        logp_bits = lp_s.gather(1, act[:, None]).squeeze(1).float().view(torch.int32).to(torch.int64)
+        logp_bits = (
+            lp_s.gather(1, act[:, None]).squeeze(1).float().view(torch.int32).to(torch.int64)
+        )
         act_bad_lp = torch.stack((act, bad.to(torch.int64), logp_bits), dim=0)
         return act_bad_lp, v_dev, lp_s
 

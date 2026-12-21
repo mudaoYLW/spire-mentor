@@ -1464,6 +1464,8 @@ def rank_main(
     dist = None
     try:
         torch.set_num_threads(max(1, int(cfg.rank_threads)))
+        if device.startswith("cuda") and os.environ.get("STS2_TF32") == "1":
+            torch.set_float32_matmul_precision("high")
         cuda_sync = OC.configure_cuda_sync(device)
         if cuda_sync:
             print(f"[e2e] rank {rank} cuda_sync: {cuda_sync}", flush=True)
