@@ -320,7 +320,7 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
     from .human import HumanCfg
     from .mix import MixCfg
     from .practice import PracticeQueues, SegmentSource
-    from .rsenv import RsDecision
+    from .rsenv import RsDecision, raw_row_batch, tok_of
 
     stamps = {"wheel": wheel_identity(), "py_src": python_source_digest()}
     # 动作日志（plan §3.2，评审发现 ENVR-1）：本 worker 结束的每个 segment 都会提交给
@@ -497,6 +497,7 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
 
     while True:
         toks: list[Any] = []
+        all_raw = rust
         uids: list[int] = []
         ts: list[int] = []
         cells: list[int] = []
@@ -573,9 +574,15 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                         )
                         queues.mark_outcome(entry, lost=False, hp_loss_frac=loss)
                 try:
-                    tk = d.tok if rust else TK.encode(d, rare=rare, priv=True)
-                    if tk.n_classes != d.n_classes:
-                        raise C.SchemaError(f"{tk.n_classes} token classes for {d.n_classes}")
+                    if rust and isinstance(d, RsDecision):
+                        tk = d.raw_tok
+                        n_cls = len(tk["cls_tok"]) >> 1
+                    else:
+                        all_raw = False
+                        tk = d.tok if rust else TK.encode(d, rare=rare, priv=True)
+                        n_cls = tk.n_classes
+                    if n_cls != d.n_classes:
+                        raise C.SchemaError(f"{n_cls} token classes for {d.n_classes}")
                     f = feats_of(d) if (want["feats"] and not d.is_combat) else None
                 except BaseException as ex:  # tokenizer 的 getters 会调用 Rust
                     if not ends_segment(ex):
@@ -657,9 +664,18 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                     t_toks, run_uid=[uids[i] for i in t_idx], t=[ts[i] for i in t_idx]
                 ),
             }
-        rb = TK.row_batch(toks, run_uid=uids, t=ts, cell=cells, bootstrap=boots)
+        if all_raw:
+            rb = raw_row_batch(toks, run_uid=uids, t=ts, cell=cells, bootstrap=boots)
+        else:
+            rb = TK.row_batch(
+                [tok_of(x) if isinstance(x, dict) else x for x in toks],
+                run_uid=uids,
+                t=ts,
+                cell=cells,
+                bootstrap=boots,
+            )
         if cfg.get("compact_rows"):  # learner 存储、推理与训练均直接使用紧凑行格式
-            rb = C.compact_rows(rb)
+            rb = C.compact_rows(rb, verify=(rounds == 0))
         if slot is not None:  # `shm_rounds`：通过共享内存引用传递行数据（`roundshm`）
             rb = slot.write(rb)
         rounds += 1

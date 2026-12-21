@@ -1034,11 +1034,19 @@ class ProcessUpdater:
     def _get(self, block: bool) -> tuple[str, int, Any]:
         while True:
             try:
-                kind, r, payload = self._inbox.get(timeout=10.0 if block else 0.001)
+                if block:
+                    kind, r, payload = self._inbox.get(timeout=10.0)
+                else:
+                    kind, r, payload = self._inbox.get_nowait()
             except queue.Empty:
-                dead = [(i, p.exitcode) for i, p in enumerate(self.procs) if not p.is_alive()]
-                if dead:
-                    raise RuntimeError(f"an update rank died: (rank, exitcode) {dead}") from None
+                now = time.monotonic()
+                if block or now - getattr(self, "_t_alive", 0.0) >= 1.0:
+                    self._t_alive = now
+                    dead = [(i, p.exitcode) for i, p in enumerate(self.procs) if not p.is_alive()]
+                    if dead:
+                        raise RuntimeError(
+                            f"an update rank died: (rank, exitcode) {dead}"
+                        ) from None
                 if not block:
                     return ("none", -1, None)
                 continue
@@ -1965,7 +1973,7 @@ class Learner:
     def _bad_rows(lp: torch.Tensor) -> torch.Tensor:
         """检出包含 NaN/+inf log-prob 或无合法动作（全 -inf）的行：直接送入 multinomial
         会触发无定位信息的设备断言，因此先用占位分布采样，待同步后由推理守卫（`_serve_bad`）上报。"""
-        return torch.isnan(lp).any(1) | torch.isposinf(lp).any(1) | (lp.amax(1) == -torch.inf)
+        return ~torch.isfinite(lp.amax(1))
 
     @torch.no_grad()
     def _serve_queue(self, ch: Round) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:

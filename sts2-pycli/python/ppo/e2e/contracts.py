@@ -1030,7 +1030,9 @@ RUN_HISTORY_CONT: Final[Mapping[str, str]] = {
 }
 SEC.update({a: SEC[r] for a, r in RUN_HISTORY_SECTIONS.items()})  # type: ignore[attr-defined]
 XF.update({a: XF[r] for a, r in RUN_HISTORY_CONT.items()})  # type: ignore[attr-defined]
-RUN_HISTORY_SECTION_IDS: Final = tuple(SEC[a] for a in ("HIST_CTX", "HIST_ENCOUNTERS", "HIST_EVENTS"))
+RUN_HISTORY_SECTION_IDS: Final = tuple(
+    SEC[a] for a in ("HIST_CTX", "HIST_ENCOUNTERS", "HIST_EVENTS")
+)
 _RUN_HISTORY_LIVE: Final[Mapping[int, tuple[tuple[int, ...], tuple[int, ...]]]] = {
     SEC["HIST_CTX"]: (
         (XC["X_ID_MAIN"], XC["X_ID_AUX"]),
@@ -2385,7 +2387,9 @@ def _check_row(
     # 池化条目：TF_POOLED 精确标记 5 个 SUM_* Token 及可选的 HIST_ENCOUNTERS / HIST_EVENTS。
     is_sum = _IS_SUM_SEC[sec] | (sec == SEC["HIST_ENCOUNTERS"]) | (sec == SEC["HIST_EVENTS"])
     if not np.array_equal((flags & TF_POOLED) != 0, is_sum):
-        _fail(f"{where}: TF_POOLED must mark exactly the SUM_* / HIST_ENCOUNTERS / HIST_EVENTS tokens")
+        _fail(
+            f"{where}: TF_POOLED must mark exactly the SUM_* / HIST_ENCOUNTERS / HIST_EVENTS tokens"
+        )
     p0, p1 = int(off["pool"][i]), int(off["pool"][i + 1])
     _check_pool(
         b["pool_tok"][p0:p1].astype(np.int64),
@@ -2569,11 +2573,11 @@ def compact_places(
 ) -> tuple[np.ndarray, np.ndarray]:
     """按紧凑顺序返回每个紧凑条目对应的 `(token 索引, 稠密列索引)`：
     逐 Token 排列，同一 Token 内部按 `SECTION_LIVE` 顺序排列。"""
-    s64 = np.asarray(sec, np.int64)
-    w = width[s64]
-    tok = np.repeat(np.arange(len(s64)), w)
-    j = np.arange(len(tok)) - np.repeat(np.cumsum(w) - w, w)
-    return tok, live[s64[tok], j]
+    s32 = np.asarray(sec, np.int32)
+    w = width[s32]
+    tok = np.repeat(np.arange(len(s32), dtype=np.int32), w)
+    j = np.arange(len(tok), dtype=np.int32) - np.repeat(np.cumsum(w, dtype=np.int32) - w, w)
+    return tok, live[s32[tok], j]
 
 
 def _nonzero_f16(x: np.ndarray) -> int:
@@ -2581,33 +2585,45 @@ def _nonzero_f16(x: np.ndarray) -> int:
     直接用 numpy 统计 float16 非零值要慢约 20 倍。"""
     if x.dtype != np.float16:
         return int(np.count_nonzero(x))
-    return int(np.count_nonzero(np.ascontiguousarray(x).view(np.uint16) & np.uint16(0x7FFF)))
+    xc = x if x.flags.c_contiguous else np.ascontiguousarray(x)
+    return int(np.count_nonzero(xc.view(np.uint16) & np.uint16(0x7FFF)))
 
 
 def _compact_pair(
-    cat: np.ndarray, cont: np.ndarray, sec: np.ndarray, what: str
+    cat: np.ndarray,
+    cont: np.ndarray,
+    sec: np.ndarray,
+    what: str,
+    *,
+    verify: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """每个矩阵仅用一次 gather 实现 `to_compact`，并以非缺省值计数校验替代
     `check_compact_lossless`：压缩前后非缺省值数量必须完全一致。"""
     tok, col = compact_places(sec, _W_CAT, LIVE_CAT_TABLE)
-    ccat = np.ascontiguousarray(cat).reshape(-1).take(tok * N_CAT + col)
-    if int((cat != _ABSENT_CAT[None, :]).sum()) != int((ccat != _ABSENT_CAT[col]).sum()):
+    cat_c = cat if cat.flags.c_contiguous else np.ascontiguousarray(cat)
+    ccat = cat_c.reshape(-1).take(tok * N_CAT + col)
+    if verify and int((cat != _ABSENT_CAT[None, :]).sum()) != int((ccat != _ABSENT_CAT[col]).sum()):
         _fail(f"{what}: a categorical value outside its section's live columns")
     tok, col = compact_places(sec, _W_CONT, LIVE_CONT_TABLE)
-    ccont = np.ascontiguousarray(cont).reshape(-1).take(tok * N_CONT + col)
-    if _nonzero_f16(cont) != _nonzero_f16(ccont):
+    cont_c = cont if cont.flags.c_contiguous else np.ascontiguousarray(cont)
+    ccont = cont_c.reshape(-1).take(tok * N_CONT + col)
+    if verify and _nonzero_f16(cont) != _nonzero_f16(ccont):
         _fail(f"{what}: a continuous value outside its section's live columns")
     return ccat, ccont
 
 
-def compact_rows(rb: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+def compact_rows(rb: Mapping[str, np.ndarray], *, verify: bool = True) -> dict[str, np.ndarray]:
     """将 row batch `rb` 转换为紧凑行布局（`COMPACT_ROW_FIELDS`）；若已是紧凑批次则
-    原样返回副本。若有非活跃列信息丢失则抛出 `SchemaError`。"""
+    原样返回副本。`verify=True` 时若有非活跃列信息丢失则抛出 `SchemaError`。"""
     if is_compact(rb):
         return dict(rb)
     out = {f.name: rb[f.name] for f in ROW_FIELDS if f.name not in DENSE_TOKEN_FIELDS}
-    out["ccat"], out["ccont"] = _compact_pair(rb["cat"], rb["cont"], rb["sec"], "tokens")
-    out["pccat"], out["pccont"] = _compact_pair(rb["pcat"], rb["pcont"], rb["psec"], "PRIV tokens")
+    out["ccat"], out["ccont"] = _compact_pair(
+        rb["cat"], rb["cont"], rb["sec"], "tokens", verify=verify
+    )
+    out["pccat"], out["pccont"] = _compact_pair(
+        rb["pcat"], rb["pcont"], rb["psec"], "PRIV tokens", verify=verify
+    )
     return {f.name: out[f.name] for f in COMPACT_ROW_FIELDS}
 
 
@@ -2854,7 +2870,9 @@ class PolicySource(Protocol):
 
     def belief(self) -> Any: ...  # 战斗内为 cs.belief_view(0)，战斗外为 None
     def legal(self) -> list[dict[str, Any]]: ...
-    def run(self) -> Any: ...  # 只读 RunManager 门面：仅暴露 POLICY_CALLS 中的 rm.* 并应用 POLICY_FILTERS
+    def run(
+        self,
+    ) -> Any: ...  # 只读 RunManager 门面：仅暴露 POLICY_CALLS 中的 rm.* 并应用 POLICY_FILTERS
 
 
 @runtime_checkable

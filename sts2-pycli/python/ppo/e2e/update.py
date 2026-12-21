@@ -509,7 +509,27 @@ class Rank:
             buffers = {k for k, _ in self.net.named_buffers() if k in state}
             self.ema = A.Ema(state, tuple(cfg.ema_decays), copy=buffers)
             if init.get("ema") is not None:
-                self.ema.load_state_dict(init["ema"])
+                saved = init["ema"]
+                self.ema.load_state_dict(saved)
+                # 若 resume 时新增了衰减率（例如追加 ema0.990 缩短盲测滞后），保留已有影子
+                # 并用现有最短半衰期影子（或当前权重）初始化新衰减率，而非静默丢弃。
+                want_decays = tuple(float(x) for x in cfg.ema_decays)
+                missing = [d for d in want_decays if A.Ema.key(d) not in self.ema.shadows]
+                if missing:
+                    seed_src = (
+                        self.ema.shadows[A.Ema.key(min(self.ema.decays))]
+                        if self.ema.decays
+                        else state
+                    )
+                    for d in missing:
+                        self.ema.shadows[A.Ema.key(d)] = {
+                            k: v.detach().clone() for k, v in seed_src.items()
+                        }
+                    self.ema.decays = tuple(sorted(set(self.ema.decays) | set(want_decays)))
+                    print(
+                        f"[e2e] ema resume merged decays -> {list(self.ema.decays)}",
+                        flush=True,
+                    )
                 self.ema.copy_from(state)
         self.loss_cfg = loss_cfg(cfg)
         self._packed: Any = None  # `_fwd_packed` 对应的 pre-pass 前向函数
@@ -690,7 +710,14 @@ class Rank:
         n_types = a.n_types
         # GH #1197：按 (character, type) 划分的统计分桶（见 N_CHARS）。
         n_ct = N_CHARS * n_types
-        ct_all = rowstore.row_chars(rows.rb) * n_types + dt_all
+        if (
+            not getattr(cfg, "mix", None)
+            and "chars" not in (getattr(cfg, "filled", None) or ())
+            and getattr(cfg, "character", C.CHARACTERS[0]) == C.CHARACTERS[0]
+        ):
+            ct_all = dt_all
+        else:
+            ct_all = rowstore.row_chars(rows.rb) * n_types + dt_all
 
         # ── pre-pass ──
         tp = time.time()
@@ -741,7 +768,23 @@ class Rank:
             pre = [tr[i : i + step] for i in range(0, len(tr), step)]
         else:
             pre = strata
-        probe_list = [(j, strata[j]) for j in sorted(probe) if len(strata[j])] if own_probe else []
+        if own_probe and probe:
+            # Packed 前向无跨行交互，`probe_kl` 按行求和完全可加：合并 24 个碎 probe
+            # strata 并按 `fwd_chunk` 分块，将 prepass + `_probe_kl` 共 48 次小前向压成 ~4 次。
+            if packed:
+                p_parts = [strata[j] for j in sorted(probe) if len(strata[j])]
+                if p_parts:
+                    p_all = np.concatenate(p_parts)
+                    p_all = p_all[np.argsort(n_tok[p_all], kind="stable")]
+                    probe_list = [
+                        (c, p_all[i : i + step]) for c, i in enumerate(range(0, len(p_all), step))
+                    ]
+                else:
+                    probe_list = []
+            else:
+                probe_list = [(j, strata[j]) for j in sorted(probe) if len(strata[j])]
+        else:
+            probe_list = []
         n_fwd = int(
             sum(len(x) for x in pre)
             + (sum(len(x) for _, x in probe_list) if dedup_probe else 0)
