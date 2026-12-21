@@ -514,3 +514,18 @@
   - **系统健康度**：近 1,500 iter（61.9 万局 / 1,518 万场战斗）0 错误、0 NaN、0 F9 违规；`torch.compile` 0 graph break、FlashAttention 100% 生效；
   - **提速瓶颈（7,000 → 9,000–9,850 dec/s）**：Learner(201% CPU)+Rank(87% CPU) 缺少 `OMP=1` / `torch.set_num_threads(1)` 与 `cudaDeviceScheduleBlockingSync` 空烧近 2 颗物理核，且双进程共享 `cuda:0` 未开 MPS；Rust `tokens.rs` 存在每步战斗深拷贝 `deck` JSON 树（`tokens.rs:1394`）与 `privs()` 重复调用 `Run::new`（`tokens.rs:2601`）；Serving 侧每轮 5× `pin_memory()` + 2× D2H + 重复权重 `cat`；
   - **胜率/收敛瓶颈**：`ValueModule` 仅 1 层（`PRIV_RUN` 与卡组/遗物零交叉注意力）致 `ev_run` 卡在 `0.39`（可用 `grow_value.py` 零初始化热扩至 2 层 + `lr_value=4.5e-4`，零采样开销）；`lam_r=0.97` 使第一幕→三幕 Boss 直接终局归因仅剩 `7.5%`（可提至 `0.985`）；`kl_m_max=1.0` 锁死 `probe_kl=0.0042`；精英胜率已 `97.6%` 可将 `boss` 从 `0.70 → 0.85`；`ema0996` 在 262K/iter 下半衰期长达 `45.4M`（可增 `ema0992`）；A10 双 Boss 全链路观测/奖励/练习池已验证原生就绪，等待用户确认优化落地方案。
+
+### Wave 1 + Wave 2 全量落地：吞吐首破 `8,000+ dec/s`、显存直降 `11.7 GiB`、在线五轮胜率狂飙至 `54.3%` 新高！（2026-12-21 03:04Z–05:07Z）
+
+- **Wave 1 落地与关键排雷（`5dcb910`，`it 2961 / 776.54M` 起）**：
+  - 上线 **S1**（`OMP/OPENBLAS/MKL=1`、`MALLOC_*`、`--learner-threads 1`、`--rank-threads 1`、`STS2_CUDA_SYNC_MODE=blocking` `cudaDeviceScheduleBlockingSync rc=0`、CUDA MPS）、**W1**（`grow_value.py` 热扩 `value_layers: 1 → 2`）、**W2**（`--lam-r 0.985` 支持 resume 覆盖）、**W3**（`--practice-mix '{"share":0.15,"boss":0.85,"fail_weight":3.0}'`）。
+  - **排雷复盘（5 分钟拦截并无损回滚）**：首次同时叠加 `value_layers: 1→2`（冷 Adam 矩）+ `lr_value=4.5e-4` + `kl_m_max=1.35`（iter 1 实际 `lr_value=5.4e-4`），引发新块在冷启动首轮向单一方向大幅步进、造成 Critic 弹簧振荡（`kl=0.048`, `win` 跌至 `38%`）；5 分钟内立即无损回滚至备份 `state.pt.pre_wave1_v1 (it 2961)`，改为先以 `lr_value=1.5e-4, kl_m_max=1.0, 14×64` 温和热身新层动量。
+  - **Safe Wave 1 立竿见影**：Learner CPU 从 `201% → 55%`、VRAM 从 `34.3 GiB → 23.7 GiB (-10.6 GiB)`、`prepass_s` 从 `8.5s → 6.5s (-24%)`、`upd` 保持 `26.2s`（2 层 ValueModule 几乎零增耗！）；吞吐跃升至 **`7,650–7,894 dec/s (+11%)`**，`ev_combat` 首次突破 **`0.903`**，并在 30M 内打破 67M 横盘将 `roll5_win` 推至 **`53.8%` 新高**（单轮均层 **`39.20`** 新高）！
+- **Wave 2 落地与实测突破（`64f977b` + `d270cc4`，`it 3125 / 819.55M` 起）**：
+  - **Wave 2A（Rust 热路径 + `x86-64-v3` AVX2/F16C + E2E-PGO + fat-LTO wheel）**：消除 `tokens.rs:1394` 每步战斗深拷贝牌组 JSON 树、消除 `privs()` 重复调用 `Run::new`、增加 `Run::new_combat` 跳过战斗期 `serde_json::json!` 附魔分配、`to_f16` 零值快路径、`SctxTokens::with_capacity(64)`、`tokrow_dict` 小端零拷贝切片、新增轻量 `hp_pair()` 消除 `actors.py` 克隆 `RunManager`。同源 150 局 / 8,126 步 3× 基准：较旧 PGO wheel 再提速 **`+10.3%`**（`1,882 → 2,076 dec/s`，SHA-256 100% 位精确 `253991681c2caecd`，0 LLVM PGO 哈希不匹配警告）。
+  - **Wave 2B（Serving 零浪费优化）**：`_serve_queue` 将 `logp` 打包进 `[3, B]` 单次 D2H 传输、`source.send` 提前于 `_kind_stats` 唤醒 worker、单角色 `row_chars` 快路径、`_norm_pool_w` 从 $O(N\log N)$ 改 $O(N)$ `bincount`、`Block.refresh_serve_cache()` 原地缓存融合权重 `qkv+gate`/`w1+v`（省 22,800 次/iter `torch.cat`）、`policy_only` 路径使用带逐槽 `torch.cuda.Event` 同步的 `_PinnedStage(16)` 复用锁页缓冲（`d270cc4` 修复 `update.py` 异步预取并发复用竞态）。
+  - **同步温和提速学习步长**：`value.blocks[1]` 动量热身 160 iter 后，将 `lr_value` 恢复 `3.0e-4` 并温和放开 `kl_m_max=1.25 (kl_mult=1.15)`。
+  - **Wave 2 实测大捷（`it 3129–3133 / 821.65M`）**：
+    - **吞吐历史首次稳破 `8,000+ dec/s`（稳态 `7,967–8,138/s`，峰值 `8,758/s`；`collect_s` `37.4s → 32.6s`、`fwd_s` `32.7s → 28.6s`、`bmean` `252 → 274`、`VRAM` `22.6 GiB` `-11.7 GiB`）**——较审计前 `6,780/s` 总提速 **`+18%`**（较初始 A100 `6,100/s` 提速 **`+31%`**），每 50M 仅需 ~104 分钟！
+    - **在线胜率再破历史天花板**：`it 3129` 轰出单轮 **`win = 59.5%` / `floor = 40.41`**，稳态 5 轮均值 **`roll5_win = 54.3%`（新高！）**，`m = 1.15`（`lr = 1.15e-4`）下 **`probe_kl = 0.0065–0.0096` 精准命中甜点区**，`ev_combat = 0.893`！
+
