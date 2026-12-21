@@ -549,11 +549,13 @@ def _dense_on(
 
 
 class _PinnedStage:
-    """Ring of grow-only pinned host byte buffers to avoid per-round `pin_memory()`
-    (`cudaHostAlloc` + global CachingHostAllocator lock) during serving."""
+    """Ring of grow-only pinned host byte buffers guarded by per-slot CUDA events
+    to avoid per-round `pin_memory()` (`cudaHostAlloc` + global lock) during serving
+    without ever overwriting an in-flight H2D DMA."""
 
-    def __init__(self, slots: int = 8) -> None:
+    def __init__(self, slots: int = 16) -> None:
         self._bufs: list[torch.Tensor | None] = [None] * slots
+        self._events: list[torch.cuda.Event | None] = [None] * slots
         self._pos = 0
 
     def upload(self, x: np.ndarray, dev: torch.device) -> torch.Tensor:
@@ -564,6 +566,9 @@ class _PinnedStage:
             return h.to(dev, non_blocking=True)
         idx = self._pos
         self._pos = (idx + 1) % len(self._bufs)
+        ev = self._events[idx]
+        if ev is not None:
+            ev.synchronize()
         buf = self._bufs[idx]
         if buf is None or buf.numel() < nbytes:
             cap = max(nbytes, 65536)
@@ -572,15 +577,24 @@ class _PinnedStage:
             self._bufs[idx] = buf
         view = buf[:nbytes].view(h.dtype).view(h.shape)
         view.copy_(h)
-        return view.to(dev, non_blocking=True)
+        out = view.to(dev, non_blocking=True)
+        if ev is None:
+            ev = torch.cuda.Event()
+            self._events[idx] = ev
+        ev.record()
+        return out
 
 
 _PINNED_STAGES: dict[str, _PinnedStage] = {}
 
 
-def _pin_upload(x: np.ndarray, dev: torch.device, *, pinned: bool) -> torch.Tensor:
+def _pin_upload(
+    x: np.ndarray, dev: torch.device, *, pinned: bool, reuse_stage: bool = False
+) -> torch.Tensor:
     if not pinned:
         return torch.from_numpy(np.ascontiguousarray(x)).to(dev, non_blocking=True)
+    if not reuse_stage:
+        return torch.from_numpy(np.ascontiguousarray(x)).pin_memory().to(dev, non_blocking=True)
     key = str(dev)
     st = _PINNED_STAGES.get(key)
     if st is None:
@@ -608,7 +622,7 @@ def dense_tokens(
     pinned = pin and dev.type == "cuda"
 
     def up(x: np.ndarray) -> torch.Tensor:
-        return _pin_upload(x, dev, pinned=pinned)
+        return _pin_upload(x, dev, pinned=pinned, reuse_stage=policy_only)
 
     w_cat, live_cat, w_cont, live_cont, absent = _compact_tables(str(dev))
     w_cat_np, w_cont_np = _compact_widths_np()
@@ -1081,7 +1095,7 @@ def to_packed(
         if isinstance(x, torch.Tensor):
             y = x.to(dev, non_blocking=True)
         else:
-            y = _pin_upload(x, dev, pinned=pinned)
+            y = _pin_upload(x, dev, pinned=pinned, reuse_stage=policy_only)
         return y if dtype is None else y.to(dtype)
 
     long = torch.int64
