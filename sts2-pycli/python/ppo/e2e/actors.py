@@ -529,7 +529,9 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                             if not d.won:
                                 queues.mark_outcome(entry, lost=True, hp_loss_frac=1.0)
                             else:
-                                cur = _snap_hp(getattr(s.env, "rm", None))
+                                cur = getattr(s.env, "hp_pair", None)
+                                if cur is None:
+                                    cur = _snap_hp(getattr(s.env, "rm", None))
                                 loss = (
                                     max(0, entry_hp - cur[0]) / max(1, entry_max_hp)
                                     if cur is not None
@@ -561,7 +563,9 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                             s.pending_cap = (entry, entry_hp, entry_max_hp, True)
                     elif seen_combat:
                         s.pending_cap = None
-                        cur = _snap_hp(getattr(s.env, "rm", None))
+                        cur = getattr(s.env, "hp_pair", None)
+                        if cur is None:
+                            cur = _snap_hp(getattr(s.env, "rm", None))
                         loss = (
                             max(0, entry_hp - cur[0]) / max(1, entry_max_hp)
                             if cur is not None

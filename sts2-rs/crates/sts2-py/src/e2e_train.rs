@@ -318,6 +318,12 @@ impl PyE2eTrainEnv {
         PyRunManager::from_inner(self.env.rm().clone())
     }
 
+    /// Lightweight `(current_hp, max_hp)` read without cloning `RunManager`.
+    fn hp_pair(&self) -> (i32, i32) {
+        let rs = &self.env.rm().run_state;
+        (rs.current_hp, rs.max_hp.max(1))
+    }
+
     /// The segment ended.
     #[getter]
     fn done(&self) -> bool {

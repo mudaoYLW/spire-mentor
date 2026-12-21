@@ -236,7 +236,11 @@ fn ench_amount(e: Option<&Value>) -> f64 {
 
 /// `x` as float16 bits, saturating at ±[`F16_MAX`] (`T.f16`). In-range values
 /// round exactly as a plain cast does.
+#[inline]
 fn to_f16(x: f32) -> u16 {
+    if x.to_bits() == 0 {
+        return 0;
+    }
     f16::from_f32(x.clamp(-F16_MAX, F16_MAX)).to_bits()
 }
 
@@ -311,6 +315,7 @@ struct Run<'a> {
     obs: Option<&'a Value>,
     deck: Vec<(String, bool)>,
     ench: Vec<Value>,
+    n_ench: usize,
     relics: Vec<String>,
     potions: Vec<String>,
 }
@@ -352,6 +357,7 @@ impl<'a> Run<'a> {
             },
             |v| v.as_array().cloned().unwrap_or_default(),
         );
+        let n_ench = ench.iter().take(deck.len()).filter(|e| truthy(e)).count();
         let relics = og("relics").map_or_else(|| emit_rm::relics(rm), strings);
         let potions = og("potions").map_or_else(|| emit_rm::potions(rm), strings);
         Self {
@@ -359,6 +365,28 @@ impl<'a> Run<'a> {
             obs,
             deck,
             ench,
+            n_ench,
+            relics,
+            potions,
+        }
+    }
+
+    /// Lightweight `Run` for combat decisions (`obs == None`, `ench` JSON values unused).
+    fn new_combat(rm: &'a RunManager) -> Self {
+        let deck = emit_rm::master_deck_detailed(rm);
+        let n_ench = emit_rm::master_deck_enchantments(rm)
+            .into_iter()
+            .take(deck.len())
+            .filter(Option::is_some)
+            .count();
+        let relics = emit_rm::relics(rm);
+        let potions = emit_rm::potions(rm);
+        Self {
+            rm,
+            obs: None,
+            deck,
+            ench: Vec::new(),
+            n_ench,
             relics,
             potions,
         }
@@ -411,10 +439,13 @@ impl<'a> Run<'a> {
 
 // ── head: RUNCTX, SUMMARY, BOSS ──────────────────────────────────────────
 
-fn static_of<'c>(cache: &'c mut TokCache, run: &Run<'_>) -> &'c std::sync::Arc<Static> {
-    let key = (run.act(), run.floor());
+fn static_of_key<'c>(
+    cache: &'c mut TokCache,
+    key: (u8, i32),
+    make_fm: impl FnOnce() -> Value,
+) -> &'c std::sync::Arc<Static> {
     if cache.stat.as_ref().is_none_or(|s| s.key != key) {
-        let fm = run.full_map();
+        let fm = make_fm();
         let mut bosses = Vec::new();
         for k in ["boss", "second_boss"] {
             if let Some(b) = get(&fm, k).filter(|b| truthy(b)) {
@@ -431,6 +462,15 @@ fn static_of<'c>(cache: &'c mut TokCache, run: &Run<'_>) -> &'c std::sync::Arc<S
         }));
     }
     cache.stat.as_ref().expect("static entry")
+}
+
+fn static_of<'c>(cache: &'c mut TokCache, run: &Run<'_>) -> &'c std::sync::Arc<Static> {
+    static_of_key(cache, (run.act(), run.floor()), || run.full_map())
+}
+
+fn static_of_rm<'c>(cache: &'c mut TokCache, rm: &RunManager) -> &'c std::sync::Arc<Static> {
+    let key = (rm.run_state.act_index, rm.run_state.total_floor);
+    static_of_key(cache, key, || emit_rm::full_map(rm))
 }
 
 fn cur_row(fm: &Value) -> i64 {
@@ -856,18 +896,12 @@ fn head(
             n_upg += 1;
         }
     }
-    let n_ench = run
-        .ench
-        .iter()
-        .take(run.deck.len())
-        .filter(|e| truthy(e))
-        .count();
     summary(
         &mut buf,
         "SUM_DECK",
         &m,
         n_upg,
-        i64::try_from(n_ench).unwrap_or(0),
+        i64::try_from(run.n_ench).unwrap_or(0),
     );
     let mut rel = Members::default();
     for r in &run.relics {
@@ -1333,7 +1367,7 @@ fn encode_combat(
         .ok_or("combat decision without a combat view")?;
     let bv: &CombatState = &cv.bv;
     let acts = &d.obs_actions;
-    let run = Run::new(rm, None);
+    let run = Run::new_combat(rm);
     // The row carries the "chars" fill event: its live keys, and only here.
     let no_player = Value::Object(serde_json::Map::new());
     let player =
@@ -1393,8 +1427,7 @@ fn encode_combat(
     let ch = get(snap, "choice").filter(|c| !c.is_null());
     let piles = get(&cv.d_bv, "deck")
         .filter(|p| truthy(p))
-        .cloned()
-        .unwrap_or(Value::Null);
+        .unwrap_or(&Value::Null);
     let enemies = list_or_empty(snap, "enemies");
     let mut pc_cards: Option<Vec<Value>> = None;
     for (k, &kind) in d.kinds.iter().enumerate() {
@@ -1436,7 +1469,7 @@ fn encode_combat(
                 &mut xcat,
                 a0 + k,
                 const { xc("X_ID_MOD") },
-                choice_ench(pcc, su, &piles),
+                choice_ench(pcc, su, piles),
             );
         }
     }
@@ -2598,11 +2631,10 @@ fn privs(
         }
     }
     // PRIV_RUN: cached with the run-static reads of this (act, floor).
-    let run = Run::new(rm, None);
-    let st = static_of(cache, &run).clone();
+    let st = static_of_rm(cache, rm).clone();
     let pr = st
         .priv_run
-        .get_or_init(|| priv_run_static(rm, run.act(), &st.fm));
+        .get_or_init(|| priv_run_static(rm, rm.run_state.act_index, &st.fm));
     let pos = u16::try_from(n).unwrap_or(u16::MAX);
     r.pcat.extend_from_slice(&pr.cat);
     r.pcont.extend_from_slice(&pr.cont);

@@ -548,6 +548,47 @@ def _dense_on(
     return out
 
 
+class _PinnedStage:
+    """Ring of grow-only pinned host byte buffers to avoid per-round `pin_memory()`
+    (`cudaHostAlloc` + global CachingHostAllocator lock) during serving."""
+
+    def __init__(self, slots: int = 8) -> None:
+        self._bufs: list[torch.Tensor | None] = [None] * slots
+        self._pos = 0
+
+    def upload(self, x: np.ndarray, dev: torch.device) -> torch.Tensor:
+        arr = np.ascontiguousarray(x)
+        h = torch.from_numpy(arr)
+        nbytes = h.numel() * h.element_size()
+        if nbytes == 0:
+            return h.to(dev, non_blocking=True)
+        idx = self._pos
+        self._pos = (idx + 1) % len(self._bufs)
+        buf = self._bufs[idx]
+        if buf is None or buf.numel() < nbytes:
+            cap = max(nbytes, 65536)
+            cap = ((cap + 4095) // 4096) * 4096
+            buf = torch.empty(cap, dtype=torch.uint8, pin_memory=True)
+            self._bufs[idx] = buf
+        view = buf[:nbytes].view(h.dtype).view(h.shape)
+        view.copy_(h)
+        return view.to(dev, non_blocking=True)
+
+
+_PINNED_STAGES: dict[str, _PinnedStage] = {}
+
+
+def _pin_upload(x: np.ndarray, dev: torch.device, *, pinned: bool) -> torch.Tensor:
+    if not pinned:
+        return torch.from_numpy(np.ascontiguousarray(x)).to(dev, non_blocking=True)
+    key = str(dev)
+    st = _PINNED_STAGES.get(key)
+    if st is None:
+        st = _PinnedStage()
+        _PINNED_STAGES[key] = st
+    return st.upload(x, dev)
+
+
 def dense_tokens(
     rb: Mapping[str, Any],
     device: str | torch.device,
@@ -567,8 +608,7 @@ def dense_tokens(
     pinned = pin and dev.type == "cuda"
 
     def up(x: np.ndarray) -> torch.Tensor:
-        h = torch.from_numpy(np.ascontiguousarray(x))
-        return (h.pin_memory() if pinned else h).to(dev, non_blocking=True)
+        return _pin_upload(x, dev, pinned=pinned)
 
     w_cat, live_cat, w_cont, live_cont, absent = _compact_tables(str(dev))
     w_cat_np, w_cont_np = _compact_widths_np()
@@ -1008,7 +1048,11 @@ def _norm_pool_w(g: np.ndarray, w: Any) -> np.ndarray:
     if len(g) == 0:
         return np.zeros(0, np.float32)
     pw = np.asarray(w, np.float64)
-    _, inv = np.unique(g, return_inverse=True)
+    g_i = np.asarray(g, np.int64)
+    if int(g_i.min()) >= 0 and int(g_i.max()) < max(65536, len(g_i) * 4):
+        denom = np.maximum(np.bincount(g_i, weights=pw), 1.0)
+        return (pw / denom[g_i]).astype(np.float32)
+    _, inv = np.unique(g_i, return_inverse=True)
     denom = np.maximum(np.bincount(inv, weights=pw), 1.0)
     return (pw / denom[inv]).astype(np.float32)
 
@@ -1037,8 +1081,7 @@ def to_packed(
         if isinstance(x, torch.Tensor):
             y = x.to(dev, non_blocking=True)
         else:
-            h = torch.from_numpy(np.ascontiguousarray(x))
-            y = (h.pin_memory() if pinned else h).to(dev, non_blocking=True)
+            y = _pin_upload(x, dev, pinned=pinned)
         return y if dtype is None else y.to(dtype)
 
     long = torch.int64
@@ -1494,6 +1537,31 @@ class Block(nn.Module):
         self.w1 = nn.Linear(dim, ffn, bias=False)
         self.v = nn.Linear(dim, ffn, bias=False)
         self.w2 = nn.Linear(ffn, dim, bias=False)
+        self._serve_qg_w: torch.Tensor | None = None
+        self._serve_wv_w: torch.Tensor | None = None
+
+    @torch.no_grad()
+    def refresh_serve_cache(self) -> None:
+        """Pre-concatenate `qkv+gate` and `w1+v` weights in-place for eval serving."""
+        if self.gate is not None:
+            qg = torch.cat([self.qkv.weight.detach(), self.gate.weight.detach()], dim=0)
+            if self._serve_qg_w is not None and self._serve_qg_w.shape == qg.shape and self._serve_qg_w.device == qg.device and self._serve_qg_w.dtype == qg.dtype:
+                self._serve_qg_w.copy_(qg)
+            else:
+                self._serve_qg_w = qg
+        else:
+            self._serve_qg_w = None
+        wv = torch.cat([self.w1.weight.detach(), self.v.weight.detach()], dim=0)
+        if self._serve_wv_w is not None and self._serve_wv_w.shape == wv.shape and self._serve_wv_w.device == wv.device and self._serve_wv_w.dtype == wv.dtype:
+            self._serve_wv_w.copy_(wv)
+        else:
+            self._serve_wv_w = wv
+
+    def train(self, mode: bool = True) -> Block:
+        if mode:
+            self._serve_qg_w = None
+            self._serve_wv_w = None
+        return super().train(mode)
 
     def _apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self.q_norm is not None:
@@ -1523,7 +1591,12 @@ class Block(nn.Module):
         n, d = x.shape
         h1 = self.n1(x)
         if self.gate is not None:
-            qg = F.linear(h1, torch.cat([self.qkv.weight, self.gate.weight], dim=0))
+            qg_w = (
+                self._serve_qg_w
+                if (not self.training and self._serve_qg_w is not None)
+                else torch.cat([self.qkv.weight, self.gate.weight], dim=0)
+            )
+            qg = F.linear(h1, qg_w)
             qkv, g = qg.split((3 * d, d), dim=-1)
         else:
             qkv = self.qkv(h1)
@@ -1535,7 +1608,12 @@ class Block(nn.Module):
             a = a * torch.sigmoid(g)
         x = x + self.out(a)
         h = self.n2(x)
-        u, v_ff = F.linear(h, torch.cat([self.w1.weight, self.v.weight], dim=0)).chunk(2, dim=-1)
+        wv_w = (
+            self._serve_wv_w
+            if (not self.training and self._serve_wv_w is not None)
+            else torch.cat([self.w1.weight, self.v.weight], dim=0)
+        )
+        u, v_ff = F.linear(h, wv_w).chunk(2, dim=-1)
         return x + self.w2(F.silu(u) * v_ff)
 
     def forward_first(self, x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
@@ -2068,6 +2146,13 @@ class E2ENet(nn.Module):
         return z.masked_fill(~b.opt_mask, float("-inf"))
 
     # ── 入口方法 ──
+
+    @torch.no_grad()
+    def refresh_serve_cache(self) -> None:
+        """Refresh pre-concatenated per-block serving weights in-place (for eval mode)."""
+        for m in self.modules():
+            if isinstance(m, Block):
+                m.refresh_serve_cache()
 
     def policy(self, b: TokenBatch, *, bf16: bool | None = None) -> torch.Tensor:
         """计算 policy logits `[B, A]`（fp32，`opt_mask` 之外为 -inf）。不读取任何 PRIV 字段。

@@ -1401,6 +1401,7 @@ class Learner:
             net_ck, schema_sha256=SCHEMA_SHA256, vocab_sha256=self.stamps["vocab_sha256"]
         ).to(self.dev_i)
         self.net_inf.eval()
+        self.net_inf.refresh_serve_cache()
         amp = cfg.serve_amp or ("bf16" if cfg.bf16 else "fp32")
         self.net_inf.bf16 = amp != "fp32" and self.dev_i.type == "cuda"
         self.net_inf.amp_dtype = torch.float16 if amp == "fp16" else torch.bfloat16
@@ -1948,16 +1949,17 @@ class Learner:
     @torch.no_grad()
     def _serve_queue(
         self, ch: Round
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         """无 teacher 打分轮次中 `_serve` 的设备端计算部分，仅入队而不等待同步：
-        返回打包的 `[2, B]`（`act` 与异常行掩码 `bad`）、对应 log-prob、可选 value 以及
-        log-probs（均在设备上）。打包 `act` 与 `bad` 可减少一次 D2H 同步往返。"""
+        返回打包的 `[3, B]`（`act`、异常行掩码 `bad` 与 fp32 `logp` 位模式）、可选 value
+        以及 log-probs（均在设备上）。打包三者可将每轮 D2H 同步往返减至 1 次。"""
         lp_s, v_dev = self._student(ch)
         bad = self._bad_rows(lp_s)
         probs = lp_s.exp().masked_fill(bad[:, None], 1.0)
         act = torch.multinomial(probs, 1, generator=self.gen).squeeze(1)
-        act_bad = torch.stack((act, bad.to(torch.int64)), dim=0)
-        return act_bad, lp_s.gather(1, act[:, None]).squeeze(1), v_dev, lp_s
+        logp_bits = lp_s.gather(1, act[:, None]).squeeze(1).float().view(torch.int32).to(torch.int64)
+        act_bad_lp = torch.stack((act, bad.to(torch.int64), logp_bits), dim=0)
+        return act_bad_lp, v_dev, lp_s
 
     def _serve_fill(
         self,
@@ -2165,9 +2167,12 @@ class Learner:
                 n_live = int(live.sum())
                 st["boot_rows"] += rows - n_live
                 st["rows"] += n_live
-                for ci, k in enumerate(np.bincount(row_chars(ch.rb)[live]).tolist()):
-                    if k:
-                        st["rows_char"][C.CHARACTERS[ci]] += k
+                if not cfg.mix and "chars" not in cfg.filled and cfg.character == C.CHARACTERS[0]:
+                    st["rows_char"][cfg.character] += n_live
+                else:
+                    for ci, k in enumerate(np.bincount(row_chars(ch.rb)[live]).tolist()):
+                        if k:
+                            st["rows_char"][C.CHARACTERS[ci]] += k
                 for dt, k in enumerate(np.bincount(metas[live, MC["dtype"]]).tolist()):
                     if k:
                         st["rows_type"][DTYPE_NAMES[dt]] += k
@@ -2179,25 +2184,28 @@ class Learner:
                 self.teachers is not None and self.teachers.run is not None and self._teacher_on()
             )
             info = {"decisions": self.decisions, "feats": want_feats}
+            logp_np: np.ndarray | None = None
             if queued is not None:  # 此时等待设备完成；优先回复 worker
-                act_bad = queued[0].cpu().numpy()
-                acts = act_bad[0]
-                bad_np = act_bad[1].astype(bool)
+                act_bad_lp = queued[0].cpu().numpy()
+                acts = act_bad_lp[0]
+                bad_np = act_bad_lp[1].astype(bool)
+                logp_np = act_bad_lp[2].astype(np.int32).view(np.float32)
                 if bad_np.any():
-                    lp_q = queued[3]
+                    lp_q = queued[2]
                     self._serve_bad(
                         ch, metas, bad_np, lp_q, lp_q, np.zeros(len(metas), np.int64), []
                     )
                 st["fwd_s"] += time.time() - tf
-            if rows and len(acts):
-                _kind_stats(ch.rb, metas, acts, st["opt_kind"])
             o = 0
             for i, k in per_src:
                 self.source.send(i, ("act", acts[o : o + k].tolist(), info))
                 o += k
+            if rows and len(acts):
+                _kind_stats(ch.rb, metas, acts, st["opt_kind"])
             if queued is not None:
-                v_np = None if queued[2] is None else queued[2].cpu().numpy()
-                self._serve_fill(ch, metas, acts, queued[1].cpu().numpy(), v_np)
+                v_np = None if queued[1] is None else queued[1].cpu().numpy()
+                assert logp_np is not None
+                self._serve_fill(ch, metas, acts, logp_np, v_np)
             for e in ends_all:
                 self._ingest_end(e, st)
             self._ops_tick()
@@ -2603,6 +2611,7 @@ class Learner:
             self._nan(res, inf)
         before = int(self.algo.clocks.decisions)
         self.net_inf.load_state_dict({k: torch.from_numpy(v) for k, v in res["net"].items()})
+        self.net_inf.refresh_serve_cache()
         self.version += 1
         self.algo = A.AlgoState.from_dict(res["algo"])
         t1 = time.time()

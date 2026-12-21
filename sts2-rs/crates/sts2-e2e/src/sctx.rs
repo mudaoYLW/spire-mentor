@@ -455,6 +455,17 @@ pub struct SctxTokens {
 }
 
 impl SctxTokens {
+    /// Pre-allocate token buffers for `cap` tokens.
+    #[must_use]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            cat: Vec::with_capacity(cap * schema::SCTX_N_CAT),
+            cont: Vec::with_capacity(cap * schema::SCTX_N_CONT),
+            sec: Vec::with_capacity(cap),
+            n_act: 0,
+        }
+    }
+
     /// Tokens.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -934,7 +945,7 @@ pub fn tokens(obs: &Value, actions: &[Value], rl2: &Rl2) -> Result<SctxTokens, S
     }
     let mut b = B {
         v: vocab(),
-        out: SctxTokens::default(),
+        out: SctxTokens::with_capacity(64),
     };
     state_token(&mut b, obs, &rl2.state);
     obs_tokens(&mut b, obs, actions);
@@ -949,7 +960,7 @@ pub fn tokens(obs: &Value, actions: &[Value], rl2: &Rl2) -> Result<SctxTokens, S
 pub fn draw_top_tokens(cards: &[Value]) -> SctxTokens {
     let mut b = B {
         v: vocab(),
-        out: SctxTokens::default(),
+        out: SctxTokens::with_capacity(cards.len()),
     };
     for (r, c) in cards.iter().enumerate() {
         let t = b.new_tok("DRAW_TOP");

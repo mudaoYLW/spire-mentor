@@ -462,53 +462,36 @@ pub(crate) fn tokrow_dict<'py>(
     r: &tokens::TokRow,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    fn le16<T: Copy>(v: &[T], f: impl Fn(T) -> [u8; 2]) -> Vec<u8> {
-        v.iter().flat_map(|&x| f(x)).collect()
+    #[cfg(target_endian = "little")]
+    fn py_le16<'py, T: Copy>(py: Python<'py>, v: &[T], _f: fn(T) -> [u8; 2]) -> Bound<'py, PyBytes> {
+        const { assert!(std::mem::size_of::<T>() == 2) };
+        // SAFETY: T is a 2-byte plain-old-data integer (i16/u16) on a little-endian target;
+        // the slice lifetime is strictly bounded by the call to PyBytes::new which copies into Python.
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 2) };
+        PyBytes::new(py, bytes)
     }
-    out.set_item("cat", PyBytes::new(py, &le16(&r.cat, i16::to_le_bytes)))?;
-    out.set_item("cont", PyBytes::new(py, &le16(&r.cont, u16::to_le_bytes)))?;
+    #[cfg(not(target_endian = "little"))]
+    fn py_le16<'py, T: Copy>(py: Python<'py>, v: &[T], f: fn(T) -> [u8; 2]) -> Bound<'py, PyBytes> {
+        let bytes: Vec<u8> = v.iter().flat_map(|&x| f(x)).collect();
+        PyBytes::new(py, &bytes)
+    }
+    out.set_item("cat", py_le16(py, &r.cat, i16::to_le_bytes))?;
+    out.set_item("cont", py_le16(py, &r.cont, u16::to_le_bytes))?;
     out.set_item("sec", PyBytes::new(py, &r.sec))?;
     out.set_item("tok_flags", PyBytes::new(py, &r.tok_flags))?;
-    out.set_item(
-        "mem_tok",
-        PyBytes::new(py, &le16(&r.mem_tok, u16::to_le_bytes)),
-    )?;
-    out.set_item(
-        "mem_class",
-        PyBytes::new(py, &le16(&r.mem_class, u16::to_le_bytes)),
-    )?;
-    out.set_item(
-        "cls_tok",
-        PyBytes::new(py, &le16(&r.cls_tok, u16::to_le_bytes)),
-    )?;
+    out.set_item("mem_tok", py_le16(py, &r.mem_tok, u16::to_le_bytes))?;
+    out.set_item("mem_class", py_le16(py, &r.mem_class, u16::to_le_bytes))?;
+    out.set_item("cls_tok", py_le16(py, &r.cls_tok, u16::to_le_bytes))?;
     out.set_item("cls_kind", PyBytes::new(py, &r.cls_kind))?;
-    out.set_item(
-        "pool_tok",
-        PyBytes::new(py, &le16(&r.pool_tok, u16::to_le_bytes)),
-    )?;
-    out.set_item(
-        "pool_vid",
-        PyBytes::new(py, &le16(&r.pool_vid, u16::to_le_bytes)),
-    )?;
-    out.set_item(
-        "pool_w",
-        PyBytes::new(py, &le16(&r.pool_w, u16::to_le_bytes)),
-    )?;
-    out.set_item("pcat", PyBytes::new(py, &le16(&r.pcat, i16::to_le_bytes)))?;
-    out.set_item("pcont", PyBytes::new(py, &le16(&r.pcont, u16::to_le_bytes)))?;
+    out.set_item("pool_tok", py_le16(py, &r.pool_tok, u16::to_le_bytes))?;
+    out.set_item("pool_vid", py_le16(py, &r.pool_vid, u16::to_le_bytes))?;
+    out.set_item("pool_w", py_le16(py, &r.pool_w, u16::to_le_bytes))?;
+    out.set_item("pcat", py_le16(py, &r.pcat, i16::to_le_bytes))?;
+    out.set_item("pcont", py_le16(py, &r.pcont, u16::to_le_bytes))?;
     out.set_item("psec", PyBytes::new(py, &r.psec))?;
-    out.set_item(
-        "ppool_tok",
-        PyBytes::new(py, &le16(&r.ppool_tok, u16::to_le_bytes)),
-    )?;
-    out.set_item(
-        "ppool_vid",
-        PyBytes::new(py, &le16(&r.ppool_vid, u16::to_le_bytes)),
-    )?;
-    out.set_item(
-        "ppool_w",
-        PyBytes::new(py, &le16(&r.ppool_w, u16::to_le_bytes)),
-    )?;
+    out.set_item("ppool_tok", py_le16(py, &r.ppool_tok, u16::to_le_bytes))?;
+    out.set_item("ppool_vid", py_le16(py, &r.ppool_vid, u16::to_le_bytes))?;
+    out.set_item("ppool_w", py_le16(py, &r.ppool_w, u16::to_le_bytes))?;
     out.set_item("n_tok", r.n_tok())?;
     out.set_item("sctx_lo", r.sctx_lo)?;
     out.set_item("n_sctx", r.n_sctx)?;

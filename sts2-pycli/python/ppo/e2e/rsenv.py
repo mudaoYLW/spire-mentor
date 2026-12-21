@@ -287,6 +287,16 @@ class RsE2EEnv:
         return self._env.rm()
 
     @property
+    def hp_pair(self) -> tuple[int, int]:
+        """Lightweight `(current_hp, max_hp)` read without cloning `RunManager`."""
+        fn = getattr(self._env, "hp_pair", None)
+        if fn is not None:
+            hp, mhp = fn()
+            return int(hp), max(1, int(mhp))
+        rm = self._env.rm()
+        return int(rm.current_hp), max(1, int(rm.max_hp))
+
+    @property
     def rows(self) -> int:
         return int(self._env.rows)
 
