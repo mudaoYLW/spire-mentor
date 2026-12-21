@@ -303,8 +303,9 @@ def _seeds(cfg: dict[str, Any], wid: int, slot: int) -> Iterator[int]:
 
 def _group_seeds(cfg: dict[str, Any], wid: int, group: int) -> Iterator[int]:
     """在同一 worker 内按 `group` 份连续分发相同 run seed（同种子分组 RLOO/GRPO），
-    所有槽位共享该迭代器以零等待同步起局。"""
-    n = 0
+    所有槽位共享该迭代器以零等待同步起局。续训时按每轮槽位组数步进，避免重播旧局种子。"""
+    stride = max(1, -(-int(cfg.get("n_envs", 1)) // max(1, group)))
+    n = int(cfg.get("start_it", 0)) * stride
     while True:
         s = run_seed(cfg, wid, 0, n)
         for _ in range(group):

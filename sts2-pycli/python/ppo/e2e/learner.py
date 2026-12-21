@@ -450,6 +450,8 @@ class Cfg:
     ppg_beta_clone: float = 1.0
     ppg_lr_scale: float = 0.5
     ppg_minibatch: int = 8192
+    # PPG 阶段混入的战斗锚定行数（仅施加 KL 锚定，防止共享 trunk 更新导致战斗策略漂移；0 = 关闭）。
+    ppg_combat_anchor: int = 12288
     grad_clip: float = 1.0
     weight_decay: float = 1e-4
     adv_decay: float = 5e-4
@@ -1279,7 +1281,7 @@ class Learner:
         self.lost_uids: list[int] = []
         # resume 时丢弃的 held 行数（`HoldBack.resume`），计入下一条 stats 行。
         self.held_lost = 0
-        opt_state = ema_state = loss_scale = aux_head = None
+        opt_state = ema_state = loss_scale = aux_head = aux_opt = None
         saved_mix = None
         saved_forced = None
         saved_human = None
@@ -1301,6 +1303,7 @@ class Learner:
             net_ck, opt_state, ema_state = st["net"], st["opt"], st["ema"]
             loss_scale = st.get("loss_scale")  # None：非 fp16 更新或更早版本的 state
             aux_head = st.get("aux_head")
+            aux_opt = st.get("aux_opt")
             ls = st["learner"]
             self.decisions, self.runs_done = int(ls["decisions"]), int(ls["runs_done"])
             self.version, self.next_ref = int(ls["version"]), int(ls["next_ref"])
@@ -1496,6 +1499,7 @@ class Learner:
                     "ema": ema_state,
                     "loss_scale": loss_scale,
                     "aux_head": aux_head,
+                    "aux_opt": aux_opt,
                     "schema_sha256": SCHEMA_SHA256,
                     "vocab_sha256": self.stamps["vocab_sha256"],
                     "dtypes": list(DTYPE_NAMES),

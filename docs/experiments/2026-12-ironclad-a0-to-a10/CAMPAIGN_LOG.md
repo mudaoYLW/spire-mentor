@@ -597,3 +597,18 @@
   1. **EMA 横评验证**：`ema0996 (61.00%) > ema0999 (60.50%) > ema0990 (59.50%)`；当前 `ema0996` 仍是最佳平衡点，`ema0999` 需连续 200M+ 无低谷爬坡后才会释放优势。
   2. **A9 平台期与 A10 晋级门限突破**：A9 在 `900M (61.20%) → 950M (61.40%) → 1.0B (61.00% / A9-est 62.20%)` 持续 100M 横盘；与此同时，**A10 零微调贪心胜率飙升至 `26.60%`**（是 300M A0 基线 `6.40%` 的 **4.16×**，远超 `>15%` 晋级门限），且未学过留血留药时进第二 Boss 仍有 56% 血 / 1 瓶药与 42.9% 二连转化，完全满足无悬崖切入 A10 条件。
   3. **同种子 RLOO + 零初始化 OOC 辅助头 + 轻量 OOC PPG 已落地合入 `881314f`**（`203 passed, 0 failed`），准备于 `1.0B` 节点正式上线！
+
+---
+
+## 九、Ironclad GR-A10 正式冲刺（`ironclad_gr_curr_v1/a10`：同种子 RLOO + OOC 辅助头 + 双锚定 PPG）
+
+- **晋级起跑（2026-12-21 12:32Z）**：从 `1.0B ema0996`（A10 零微调 `26.60%` / `A9-est 62.20%`）在独立目录 `/content/runs/ironclad_gr_curr_v1/a10` 与独立 Drive 目录起跑，完整保留 A9 1.0B 存档；`STS2_E2E_ASCENSION=10`、`--run-seed-base 1100000000`、`--practice false`（自然局中已有 62% 进双 Boss 与 73% 败局，先无偏校准 Critic）、`value_only_iters=6`、`--seed-group 4 --seed-group-alpha -1.0`、`--run-aux-coef 0.15`、`--ppg-every 8 --ppg-epochs 2 --ppg-beta-clone 1.0 --ppg-lr-scale 0.5`、`STS2_RANK_MPS_THREADS=90`。
+- **首 10 分钟 5 路只读深度审计 #5（`it 1..19` + 实时 `it 33 / 8.65M`）核心结论与即刻热修**：
+  1. **三大核心机制全面验证有效**：
+     - **`V-warm=6` 迁移大捷**：`v_run` 仅 6 轮从 A9 乐观估值 `0.686` 精准校准到 `0.346`（对齐真实 target `0.345`，偏差 `+0.002`），`it 7` 解锁零休克；`it 33` 轰出 `ev_combat = 0.9140` 历史新高与 `win = 24.7%`（`floor 40.36`）。
+     - **同种子 RLOO（100% HEALTHY）**：19/19 轮实现 `100.0%` 4/4 兄弟成组（`2,473` 组 / `9,892` 局，`0` 超期 / `0` 泄漏），全部 19 轮 `corr > 0`（稳态均值 `corr=0.28 / alpha=0.44 / 方差削减 8.43%`，峰值 `17.84%`），Critic target 零污染。
+     - **OOC 辅助头 + MPS 90% 吞吐（OPTIMAL）**：`run_aux` 100% 覆盖、`aux_loss 0.737 → 0.160` 丝滑收敛；A100 吃满 `392W/400W` TDP，常规轮 `8,833 dec/s`，计入每 8 轮 PPG（单次 `5.62s`、零重编译）后稳态 `8,593 dec/s`，`collect_s` 降至 `23.93s` 零饥饿。
+  2. **拦下 3 项高危/核心调优项并打包热修上线（`~10M` 无损 `--resume`）**：
+     - **🔴 P0 显存逼近硬 OOM（`39,889 / 40,960 MiB`）**：`launch_a10.sh` 漏配 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`（碎片多占 `5–8 GiB`），叠加未交错 `fwd_chunk=8192` prepass 与 `update_chunk=3072` 边界跳变；修复补齐 `expandable_segments:True` + `--fwd-chunk 4096` + `--update-chunk 2560` + `--pack-threads 2` + `--state-every 4000000` + prepass 交错切片，将显存压回 `~25–28 GiB`（留足 `13–16 GiB` 裕量）。
+     - **🟠 P1 `ent_ooc=0.035` 对 1.0B 权重过热**：14.4% OOC 行贡献 49.6% 总熵奖推高 `REST (0.221→0.348) / BOSS_RELIC (+120%) / CARD_REWARD (+29%)`，回调为 `ent_ooc=[0.015, 0.008]`、`ent_combat=[0.006, 0.002]`。
+     - **🟠 P1 仅局外 PPG 引发战斗侧无锚定漂移（PPG #2 后 `is_tails` 截断率 `2.79×`）**：升级为**双锚定 PPG**（`--ppg-combat-anchor 12288` 混入分层战斗行同步施加 `KL_combat` 锚定 + `policy_only` 快照 + PPG 后复测 `probe_kl_after`），并顺手补齐 `aux_opt` 持久化、消除 `_run_aux_loss` 每 chunk `.item()` 同步、`algo.py` 组级安全阀 `grp_max_age` 与 `actors.py` 续训种子步长。

@@ -444,9 +444,11 @@ def compute_returns(
             _, inv_s, cnt_s = np.unique(
                 run_seed_val[ended_full], return_inverse=True, return_counts=True
             )
+            grp_max_age = np.zeros(len(cnt_s), np.int64)
+            np.maximum.at(grp_max_age, inv_s, run_max_age[ended_full])
             grp_ready = np.ones(len(starts), bool)
             grp_ready[ended_full] = (cnt_s[inv_s] >= int(seed_group)) | (
-                run_max_age[ended_full] >= hold_iters
+                grp_max_age[inv_s] >= hold_iters
             )
             release = (ended & grp_ready[rid]) | (g_ >= hold_iters)
         else:

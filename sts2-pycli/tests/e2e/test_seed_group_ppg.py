@@ -112,6 +112,42 @@ def test_seed_group_holdback_safety_valve_releases_at_hold_iters() -> None:
     ret2 = A.compute_returns(t2, np.array([0.2, 0.0]), hold_iters=2, seed_group=4, run_seeds=seeds2)
     assert ret2.trained[0] and not ret2.held[0]
 
+    # Group-level safety valve: younger sibling (age=0) sharing seed=999 with an overdue sibling
+    # (age=2) must release together atomically so both keep RLOO pairing!
+    hb2 = A.HoldBack(hold_iters=2)
+    r_old = _make_run_rows(uid=20, rewards=[0.0, 1.0], is_combat=[False, True])
+    t_a = hb2.join(r_old)
+    ret_a = A.compute_returns(
+        t_a, np.array([0.2, 0.5]), hold_iters=2, seed_group=4, run_seeds=np.array([555, 555])
+    )
+    hb2.carry(t_a, ret_a)
+    t_b = hb2.join(_make_run_rows(uid=21, rewards=[0.1], is_combat=[True]))
+    ret_b = A.compute_returns(
+        t_b, np.array([0.2, 0.0]), hold_iters=2, seed_group=4, run_seeds=np.array([555, 0])
+    )
+    hb2.carry(t_b, ret_b)
+    r_young = _make_run_rows(uid=22, rewards=[0.0, -0.5], is_combat=[False, True])
+    t_c = hb2.join(r_young)
+    ret_c = A.compute_returns(
+        t_c,
+        np.array([0.2, 0.3, 0.4]),
+        hold_iters=2,
+        seed_group=4,
+        run_seeds=np.array([555, 555, 555]),
+    )
+    assert ret_c.trained.all() and not ret_c.held.any()
+
+    # Restart seed stride: resuming at start_it=10 does not replay start_it=0 seeds
+    s_init = [
+        next(actors._group_seeds({"run_seed_base": 1_000_000, "start_it": 0, "n_envs": 80}, 0, 4))
+        for _ in range(400)
+    ]
+    s_res = [
+        next(actors._group_seeds({"run_seed_base": 1_000_000, "start_it": 10, "n_envs": 80}, 0, 4))
+        for _ in range(40)
+    ]
+    assert set(s_init).isdisjoint(set(s_res))
+
 
 def test_seed_group_rloo_reduces_variance_and_preserves_target() -> None:
     rng = np.random.default_rng(123)

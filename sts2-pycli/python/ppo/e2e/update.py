@@ -559,6 +559,8 @@ class Rank:
                 weight_decay=float(cfg.weight_decay),
                 fused=(self.dev.type == "cuda"),
             )
+            if init.get("aux_opt") is not None:
+                self.aux_opt.load_state_dict(init["aux_opt"])
         self.distill: E2ENet | None = None
         self.distill_ids = np.zeros(0, np.int64)
         dc = self.algo.cfg
@@ -703,17 +705,20 @@ class Rank:
         aux_head: torch.nn.Linear,
         mask: torch.Tensor,
         targets: torch.Tensor,
+        *,
+        cnt: int | None = None,
     ) -> tuple[torch.Tensor, int]:
-        """局外稠密辅助头损失（floor/48 MSE + reach_a2/reach_a3 BCE），返回 `(sum_loss, count)`。"""
-        cnt = int(mask.sum().item())
-        if cnt == 0:
+        """局外稠密辅助头损失（floor/48 MSE + reach_a2/reach_a3 BCE），返回 `(sum_loss, count)`。
+        使用掩码乘积替代布尔索引，避免每 micro-chunk 触发 GPU->CPU 流同步。"""
+        n_valid = int(mask.sum().item()) if cnt is None else int(cnt)
+        if n_valid == 0:
             return v_hs.new_zeros(()), 0
-        pred = aux_head(v_hs[mask].float())
-        tgt = targets[mask]
-        l_floor = 0.5 * ((pred[:, 0] - tgt[:, 0]) ** 2)
-        l_a2 = F.binary_cross_entropy_with_logits(pred[:, 1], tgt[:, 1], reduction="none")
-        l_a3 = F.binary_cross_entropy_with_logits(pred[:, 2], tgt[:, 2], reduction="none")
-        return (l_floor + 0.25 * l_a2 + 0.25 * l_a3).sum(), cnt
+        pred = aux_head(v_hs.float())
+        mf = mask.float()
+        l_floor = 0.5 * ((pred[:, 0] - targets[:, 0]) ** 2)
+        l_a2 = F.binary_cross_entropy_with_logits(pred[:, 1], targets[:, 1], reduction="none")
+        l_a3 = F.binary_cross_entropy_with_logits(pred[:, 2], targets[:, 2], reduction="none")
+        return ((l_floor + 0.25 * l_a2 + 0.25 * l_a3) * mf).sum(), n_valid
 
     def _pack_held(
         self, table: dict[str, np.ndarray], rows: Chunk, owner: int | None = None
@@ -842,20 +847,26 @@ class Rank:
             else:
                 tr = trained_idx[~served[trained_idx]]
             tr = tr[np.argsort(n_tok[tr], kind="stable")]
-            pre = [tr[i : i + step] for i in range(0, len(tr), step)]
+            if packed and len(tr) > step:
+                k_pre = -(-len(tr) // step)
+                pre = [tr[i::k_pre] for i in range(k_pre)]
+            else:
+                pre = [tr[i : i + step] for i in range(0, len(tr), step)]
         else:
             pre = strata
         if own_probe and probe:
             # Packed 前向无跨行交互，`probe_kl` 按行求和完全可加：合并 24 个碎 probe
-            # strata 并按 `fwd_chunk` 分块，将 prepass + `_probe_kl` 共 48 次小前向压成 ~4 次。
+            # strata 并按 `fwd_chunk` 交错分块，均衡各 chunk 的 token 峰并压成 ~4 次大前向。
             if packed:
                 p_parts = [strata[j] for j in sorted(probe) if len(strata[j])]
                 if p_parts:
                     p_all = np.concatenate(p_parts)
                     p_all = p_all[np.argsort(n_tok[p_all], kind="stable")]
-                    probe_list = [
-                        (c, p_all[i : i + step]) for c, i in enumerate(range(0, len(p_all), step))
-                    ]
+                    if len(p_all) > step:
+                        k_pr = -(-len(p_all) // step)
+                        probe_list = [(c, p_all[c::k_pr]) for c in range(k_pr)]
+                    else:
+                        probe_list = [(0, p_all)]
                 else:
                     probe_list = []
             else:
@@ -1177,7 +1188,7 @@ class Rank:
                     " (a stored row needs 2 or more classes and an action among them)"
                 )
         prefetch_lr = not use_teacher and not distill_live
-        aux_loss_sum = 0.0
+        aux_loss_acc = torch.zeros((), device=dev)
         aux_rows_tot = 0
         aux_ooc_mask = ret.trained & ~comb_all & aux_valid
         for epoch in range(int(cfg.epochs)):
@@ -1219,15 +1230,17 @@ class Rank:
                     tot_loss = lo.loss
                     if self.aux_head is not None and v_hs is not None:
                         am_np = aux_ooc_mask[idx]
-                        if am_np.any():
+                        al_c_cpu = int(am_np.sum())
+                        if al_c_cpu:
                             al_sum, al_cnt = self._run_aux_loss(
                                 v_hs,
                                 self.aux_head,
                                 upload(am_np, dev).bool(),
                                 upload(aux_tgt[idx], dev),
+                                cnt=al_c_cpu,
                             )
                             tot_loss = tot_loss + (self._run_aux_coef / denom) * al_sum
-                            aux_loss_sum += float(al_sum.detach().item())
+                            aux_loss_acc = aux_loss_acc + al_sum.detach()
                             aux_rows_tot += al_cnt
                     ls = self.loss_scale
                     (tot_loss if ls is None else tot_loss * ls.scale).backward()
@@ -1285,8 +1298,9 @@ class Rank:
             if a.kl.stop(kl, sched, a.cfg):
                 stopped = True
                 break
+        aux_loss_sum = float(aux_loss_acc.item())
 
-        # ── 轻量 OOC PPG 阶段（仅局外行、每 ppg_every 轮执行一次）──
+        # ── 轻量双锚定 OOC PPG 阶段（局外 Critic/Aux + 局外/战斗双侧 KL 锚定）──
         ppg_stats: dict[str, Any] | None = None
         ppg_every = int(getattr(cfg, "ppg_every", 0))
         if (
@@ -1305,71 +1319,99 @@ class Rank:
                 ppg_beta = float(getattr(cfg, "ppg_beta_clone", 1.0))
                 ppg_lr_scale = float(getattr(cfg, "ppg_lr_scale", 0.5))
                 ppg_mb = max(256, int(getattr(cfg, "ppg_minibatch", 8192)))
-                max_nc = int(nc_all[ooc_idx].max())
-                old_lp_ooc = torch.zeros((len(ooc_idx), max_nc), device=dev, dtype=torch.float32)
+                ppg_c_anchor = max(0, int(getattr(cfg, "ppg_combat_anchor", 12288)))
+                rng_ppg = np.random.default_rng(int(cfg.seed) * 1_000_003 + it)
+                comb_idx = trained_idx[comb_all[trained_idx]]
+                if ppg_c_anchor > 0 and len(comb_idx) > 0:
+                    k_ca = min(ppg_c_anchor, len(comb_idx))
+                    comb_anchor = rng_ppg.choice(comb_idx, size=k_ca, replace=False)
+                    ppg_idx = np.concatenate([ooc_idx, comb_anchor])
+                else:
+                    comb_anchor = comb_idx[:0]
+                    ppg_idx = ooc_idx
+                is_ooc_ppg = ~comb_all[ppg_idx]
+                max_nc = int(nc_all[ppg_idx].max())
+                old_lp_ppg = torch.zeros((len(ppg_idx), max_nc), device=dev, dtype=torch.float32)
                 self.net.eval()
                 with torch.no_grad():
-                    for s0 in range(0, len(ooc_idx), step):
-                        s1 = min(len(ooc_idx), s0 + step)
-                        ci = ooc_idx[s0:s1]
-                        out_p = pre_run(pre_build(rows, ci))
+                    for s0 in range(0, len(ppg_idx), step):
+                        s1 = min(len(ppg_idx), s0 + step)
+                        ci = ppg_idx[s0:s1]
+                        if packed:
+                            lg_raw = self._run_policy_packed(
+                                self._packed_batch(rows, ci, policy_only=True)
+                            )
+                        else:
+                            lg_raw = self.net(self._batch(rows, ci)).logits
                         w_p = int(nc_all[ci].max())
-                        lg_p = out_p.logits[:, :w_p].float()
+                        lg_p = lg_raw[:, :w_p].float()
                         cm_p = A.class_mask(upload(nc_all[ci], dev), w_p)
                         lp_p = torch.log_softmax(lg_p.masked_fill(~cm_p, A.NEG), dim=-1)
-                        old_lp_ooc[s0:s1, :w_p] = torch.where(cm_p, lp_p, torch.zeros_like(lp_p))
+                        old_lp_ppg[s0:s1, :w_p] = torch.where(cm_p, lp_p, torch.zeros_like(lp_p))
                 self.net.train()
                 ppg_applied = A.set_lr(self.opt, sched.lr_frac * ppg_lr_scale)
                 if self.aux_opt is not None:
                     for g in self.aux_opt.param_groups:
                         g["lr"] = float(ppg_applied["value"])
-                rng_ppg = np.random.default_rng(int(cfg.seed) * 1_000_003 + it)
-                pv_sum = pkl_sum = paux_sum = 0.0
-                p_rows = p_aux_rows = p_steps = 0
+                pv_acc = torch.zeros((), device=dev)
+                pkl_ooc_acc = torch.zeros((), device=dev)
+                pkl_comb_acc = torch.zeros((), device=dev)
+                paux_acc = torch.zeros((), device=dev)
+                p_ooc_rows = p_comb_rows = p_aux_rows = p_steps = 0
                 for _pe in range(ppg_ep):
-                    perm = rng_ppg.permutation(len(ooc_idx))
+                    perm = rng_ppg.permutation(len(ppg_idx))
                     for m0 in range(0, len(perm), ppg_mb):
                         loc = perm[m0 : m0 + ppg_mb]
                         mb_len = float(len(loc))
+                        ooc_mb = max(1.0, float(is_ooc_ppg[loc].sum()))
                         k_c = -(-len(loc) // chunk)
-                        loc_sorted = loc[np.argsort(n_tok[ooc_idx[loc]], kind="stable")]
+                        loc_sorted = loc[np.argsort(n_tok[ppg_idx[loc]], kind="stable")]
                         sub_locs = [loc_sorted[i::k_c] for i in range(k_c)] if k_c > 1 else [loc]
                         for sl in sub_locs:
-                            ci = ooc_idx[sl]
+                            ci = ppg_idx[sl]
+                            ooc_sl = is_ooc_ppg[sl]
+                            n_ooc_sl = int(ooc_sl.sum())
+                            n_comb_sl = len(sl) - n_ooc_sl
                             if want_vhs:
                                 out_p, v_hs_p = upd_fwd(build(rows, ci))
                             else:
                                 out_p = upd_fwd(build(rows, ci))
                                 v_hs_p = None
+                            ooc_m = upload(ooc_sl, dev).float()
                             tgt_t = upload(target[ci], dev).float()
-                            vl_t = 0.5 * ((out_p.v_run.float() - tgt_t) ** 2).sum()
+                            vl_t = (0.5 * ((out_p.v_run.float() - tgt_t) ** 2) * ooc_m).sum()
                             w_t = int(nc_all[ci].max())
                             lg_t = out_p.logits[:, :w_t].float()
                             cm_t = A.class_mask(upload(nc_all[ci], dev), w_t)
                             new_lp = torch.log_softmax(lg_t.masked_fill(~cm_t, A.NEG), dim=-1)
                             new_lp_safe = torch.where(cm_t, new_lp, torch.zeros_like(new_lp))
                             old_lp = torch.where(
-                                cm_t, old_lp_ooc[upload(sl, dev), :w_t], torch.zeros_like(new_lp)
+                                cm_t, old_lp_ppg[upload(sl, dev), :w_t], torch.zeros_like(new_lp)
                             )
                             old_p = torch.where(cm_t, old_lp.exp(), torch.zeros_like(old_lp))
-                            kl_t = (old_p * (old_lp - new_lp_safe)).sum(-1).sum()
-                            loss_p = (vl_t + ppg_beta * kl_t) / mb_len
-                            if self.aux_head is not None and v_hs_p is not None:
+                            kl_row = (old_p * (old_lp - new_lp_safe)).sum(-1)
+                            kl_t = kl_row.sum()
+                            loss_p = vl_t / ooc_mb + ppg_beta * (kl_t / mb_len)
+                            if self.aux_head is not None and v_hs_p is not None and n_ooc_sl:
                                 am_p = aux_ooc_mask[ci]
-                                if am_p.any():
+                                al_c_cpu = int(am_p.sum())
+                                if al_c_cpu:
                                     al_s, al_c = self._run_aux_loss(
                                         v_hs_p,
                                         self.aux_head,
                                         upload(am_p, dev).bool(),
                                         upload(aux_tgt[ci], dev),
+                                        cnt=al_c_cpu,
                                     )
-                                    loss_p = loss_p + (self._run_aux_coef / mb_len) * al_s
-                                    paux_sum += float(al_s.detach().item())
+                                    loss_p = loss_p + (self._run_aux_coef / ooc_mb) * al_s
+                                    paux_acc = paux_acc + al_s.detach()
                                     p_aux_rows += al_c
                             loss_p.backward()
-                            pv_sum += float(vl_t.detach().item())
-                            pkl_sum += float(kl_t.detach().item())
-                            p_rows += len(ci)
+                            pv_acc = pv_acc + vl_t.detach()
+                            pkl_ooc_acc = pkl_ooc_acc + (kl_row.detach() * ooc_m).sum()
+                            pkl_comb_acc = pkl_comb_acc + (kl_row.detach() * (1.0 - ooc_m)).sum()
+                            p_ooc_rows += n_ooc_sl
+                            p_comb_rows += n_comb_sl
                         gparams = [p for p in self.params if p.grad is not None]
                         if self.aux_head is not None:
                             gparams.extend(
@@ -1392,13 +1434,22 @@ class Rank:
                 if self.aux_opt is not None:
                     for g in self.aux_opt.param_groups:
                         g["lr"] = float(applied["value"])
+                kl_after = self._probe_kl(rows, probe_prox, nc_all, masks.pi, packed=packed)
+                pv_sum = float(pv_acc.item())
+                pkl_ooc_sum = float(pkl_ooc_acc.item())
+                pkl_comb_sum = float(pkl_comb_acc.item())
+                paux_sum = float(paux_acc.item())
                 ppg_stats = {
                     "s": time.time() - t_ppg,
                     "rows": len(ooc_idx),
+                    "combat_rows": len(comb_anchor),
                     "epochs": ppg_ep,
                     "steps": p_steps,
-                    "vloss": pv_sum / max(1, p_rows),
-                    "kl": pkl_sum / max(1, p_rows),
+                    "vloss": pv_sum / max(1, p_ooc_rows),
+                    "kl": (pkl_ooc_sum + pkl_comb_sum) / max(1, p_ooc_rows + p_comb_rows),
+                    "kl_ooc": pkl_ooc_sum / max(1, p_ooc_rows),
+                    "kl_combat": pkl_comb_sum / max(1, p_comb_rows) if p_comb_rows else 0.0,
+                    "probe_kl_after": kl_after,
                     "aux": paux_sum / max(1, p_aux_rows) if p_aux_rows else 0.0,
                 }
         update_s = time.time() - tu
@@ -1601,6 +1652,7 @@ class Rank:
             # 而 fp16 恢复不含该项的状态时会从初始 scale 重新开始。
             "loss_scale": None if self.loss_scale is None else self.loss_scale.state(),
             "aux_head": None if self.aux_head is None else self.aux_head.state_dict(),
+            "aux_opt": None if self.aux_opt is None else self.aux_opt.state_dict(),
             "algo": self.algo.to_dict(),
             "learner": job["learner_state"],
             "held": held_blob(job.get("held")),
