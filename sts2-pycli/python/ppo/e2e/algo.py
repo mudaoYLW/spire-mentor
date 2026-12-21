@@ -1046,6 +1046,7 @@ class LossOut:
 
 
 _COMBAT_IDS: dict[str, torch.Tensor] = {}
+_COMBAT_LUT: dict[str, torch.Tensor] = {}
 
 
 def _combat_ids(device: torch.device) -> torch.Tensor:
@@ -1055,6 +1056,18 @@ def _combat_ids(device: torch.device) -> torch.Tensor:
     if t is None:
         t = torch.tensor(sorted(COMBAT_DTYPES), dtype=torch.int64, device=device)
         _COMBAT_IDS[key] = t
+    return t
+
+
+def _combat_lut(device: torch.device) -> torch.Tensor:
+    """将 `contracts.COMBAT_DTYPES` 转为长度为 `N_TYPES` 的 bool 查找表（替代每 chunk `torch.isin`）。"""
+    key = str(device)
+    t = _COMBAT_LUT.get(key)
+    if t is None:
+        t = torch.zeros(N_TYPES, dtype=torch.bool, device=device)
+        for i in COMBAT_DTYPES:
+            t[i] = True
+        _COMBAT_LUT[key] = t
     return t
 
 
@@ -1110,7 +1123,7 @@ def ppo_losses(
     if cfg.vf_coef_run is None:
         vloss = vl_rows.sum() / denom
     else:
-        combat = torch.isin(dt_base, _combat_ids(rows.dtype.device))
+        combat = _combat_lut(rows.dtype.device)[dt_base]
         coef = torch.where(combat, cfg.vf_coef, float(cfg.vf_coef_run))
         vloss = (coef * sq).sum() / denom
     st: dict[str, torch.Tensor] = {
@@ -1166,7 +1179,7 @@ def ppo_losses(
     else:
         if cfg.ooc_pi_weight < 0.0:
             raise ValueError(f"ooc_pi_weight must be >= 0, got {cfg.ooc_pi_weight}")
-        combat_pi = torch.isin(dt_base, _combat_ids(rows.dtype.device))
+        combat_pi = _combat_lut(rows.dtype.device)[dt_base]
         pl_weighted = torch.where(combat_pi, 1.0, float(cfg.ooc_pi_weight)) * pl_rows
 
     # 合并类别上的熵，除以 log(n_classes) 归一化到 [0, 1]。

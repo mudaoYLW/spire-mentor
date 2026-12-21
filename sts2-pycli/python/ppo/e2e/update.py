@@ -636,9 +636,9 @@ class Rank:
     def _run_packed(self, batch: Any) -> Any:
         """在已构建的 `PackedBatch` 上执行 pre-pass 前向，CUDA 上每个 rank 仅编译一次。"""
         if self._packed is None:
-            self._packed = self.net.forward_packed
+            self._packed = self.net.forward_packed_nologp
             if self.dev.type == "cuda":
-                self._packed = torch.compile(self.net.forward_packed, dynamic=True)
+                self._packed = torch.compile(self.net.forward_packed_nologp, dynamic=True)
         return self._packed(batch)
 
     def _run_policy_packed(self, batch: Any) -> torch.Tensor:
@@ -813,7 +813,18 @@ class Rank:
         ent_n = torch.zeros(n_types, device=dev)  # 归一化熵（仅统计）
         ent_n_ct = torch.zeros(n_ct, device=dev)  # 按 (character, type) 的归一化熵
         probe_prox: dict[int, tuple[np.ndarray, torch.Tensor]] = {}
-        other = np.flatnonzero(~masks.trained & ~masks.dormant)
+        # 剪枝数学上永远不会被任何训练行读取的 held 行（bit-exact 等价）：
+        # `algo.returns()` 仅对训练战斗行的直接后继（`masks.succ`）及与已训练 OOC 行共享
+        # `run_uid` 的局部释放行读取非训练行价值；其余 ~50k held 行写回 NaN，无需前向。
+        need_other = np.zeros(n, bool)
+        c_succ = masks.succ[masks.trained & comb_all]
+        c_succ_ok = c_succ[c_succ >= 0]
+        if len(c_succ_ok):
+            need_other[c_succ_ok] = True
+        tr_r_uids = np.unique(run_uids[masks.trained & ~comb_all])
+        if len(tr_r_uids):
+            need_other |= np.isin(run_uids, tr_r_uids)
+        other = np.flatnonzero(need_other & ~masks.trained & ~masks.dormant)
         other = other[np.argsort(n_tok[other], kind="stable")]
         step = max(1, int(cfg.fwd_chunk))
         chunks = [other[i : i + step] for i in range(0, len(other), step)]
@@ -884,30 +895,42 @@ class Rank:
 
         def absorb(idx: np.ndarray, out: Any, *, store: bool = True, ent: bool = True) -> None:
             nonlocal ent_s, ent_c, ent_n, ent_n_ct
-            nc = upload(nc_all[idx], dev)
+            # 合并为单次 int64 H2D 传输（替代每 chunk 6 次独立 pin_memory + 拷贝）。
+            meta_t = upload(
+                np.stack(
+                    (
+                        nc_all[idx],
+                        idx,
+                        act_all[idx],
+                        masks.pi[idx].astype(np.int64),
+                        dt_all[idx],
+                        ct_all[idx],
+                    ),
+                    axis=0,
+                ),
+                dev,
+            )
+            nc, ti, act, m_i, dt_raw, ct_raw = meta_t
+            m = m_i.bool()
             lg = out.logits.float()
             cm = A.class_mask(nc, lg.shape[-1])
             if not store and ent:
                 # 仅算熵（reuse probe）：非 pi 行置 0，与 algo.entropy_by_type 防御一致
-                m = upload(masks.pi[idx], dev).bool()
                 lg = torch.where(m[:, None], lg, torch.zeros_like(lg))
                 lp = torch.log_softmax(lg.masked_fill(~cm, A.NEG), dim=-1)
             else:
                 lp = torch.log_softmax(lg.masked_fill(~cm, A.NEG), dim=-1)
                 if store:
-                    ti = upload(idx, dev)
                     values[ti] = out.value.float()
-                    act = upload(act_all[idx], dev).long()
                     lp_prox[ti] = lp.gather(1, act[:, None]).squeeze(1)
                 if not ent:
                     return
-                m = upload(masks.pi[idx], dev).bool()
             mf = m.float()
             h = -(torch.where(cm, lp.exp() * lp, torch.zeros_like(lp))).sum(-1) * mf
-            nc_safe = torch.where(m, nc.long(), torch.full_like(nc.long(), 2))
+            nc_safe = torch.where(m, nc, torch.full_like(nc, 2))
             hn = h / torch.log(nc_safe.float().clamp(min=2.0))
-            dt = torch.where(m, upload(dt_all[idx], dev).long(), torch.zeros_like(nc.long()))
-            ct = torch.where(m, upload(ct_all[idx], dev).long(), torch.zeros_like(nc.long()))
+            dt = torch.where(m, dt_raw, torch.zeros_like(nc))
+            ct = torch.where(m, ct_raw, torch.zeros_like(nc))
             ent_s.index_add_(0, dt, h)
             ent_c.index_add_(0, dt, mf)
             ent_n.index_add_(0, dt, hn)
@@ -1164,20 +1187,22 @@ class Rank:
         if want_vhs:
             if compile_upd and self._packed_train_vhs is None:
                 self._packed_train_vhs = torch.compile(
-                    self.net.forward_packed_with_vhs, dynamic=True
+                    self.net.forward_packed_nologp_with_vhs, dynamic=True
                 )
             upd_fwd = (
                 self._packed_train_vhs
                 if compile_upd
-                else (self.net.forward_packed_with_vhs if merged else self.net.forward_with_vhs)
+                else (
+                    self.net.forward_packed_nologp_with_vhs if merged else self.net.forward_with_vhs
+                )
             )
         else:
             if compile_upd and self._packed_train is None:
-                self._packed_train = torch.compile(self.net.forward_packed, dynamic=True)
+                self._packed_train = torch.compile(self.net.forward_packed_nologp, dynamic=True)
             upd_fwd = (
                 self._packed_train
                 if compile_upd
-                else (self.net.forward_packed if merged else self.net)
+                else (self.net.forward_packed_nologp if merged else self.net)
             )
         build = self._packed_batch if merged else self._batch
         # 在 epoch 循环前于 CPU 端一次性校验全部训练行的 (n_classes, action)，

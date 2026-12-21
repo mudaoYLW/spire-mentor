@@ -267,3 +267,54 @@ def test_value_module_vhs_and_zero_init_aux_head_gradients() -> None:
     assert torch.isfinite(kl) and float(kl.detach()) > 0.0
     kl.backward()
     assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
+def test_dead_held_pruning_bit_exact_returns() -> None:
+    """Zeroing values of held OOC rows not read by any trained row must match full values bit-for-bit."""
+    hb = A.HoldBack(hold_iters=4)
+    # Run 1 (open): OOC -> Combat -> OOC -> OOC -> Combat (boot)
+    r1 = _make_run_rows(
+        uid=1,
+        rewards=[0.0, 0.1, 0.0, 0.0, 0.0],
+        is_combat=[False, True, False, False, True],
+        done_last=False,
+        boot_last=True,
+    )
+    # Run 2 (ended but held for sibling seed=42): OOC -> OOC -> Combat (done)
+    r2 = _make_run_rows(
+        uid=2,
+        rewards=[0.0, 0.0, 1.0],
+        is_combat=[False, False, True],
+        done_last=True,
+        boot_last=False,
+    )
+    tb = hb.join(_cat_tables([r1, r2]))
+    rng = np.random.default_rng(7)
+    v_full = rng.uniform(-0.5, 1.0, size=len(tb["reward"]))
+    seeds = np.array([0, 0, 0, 0, 0, 42, 42, 42], np.int64)
+    masks = A.compute_returns(
+        tb, np.zeros_like(v_full), hold_iters=4, seed_group=4, run_seeds=seeds
+    )
+    ref = A.compute_returns(tb, v_full, hold_iters=4, seed_group=4, run_seeds=seeds)
+
+    comb_all = np.asarray(tb["is_combat"], bool)
+    run_uids = np.asarray(tb["run_uid"], np.int64)
+    need_other = np.zeros(len(v_full), bool)
+    c_succ = masks.succ[masks.trained & comb_all]
+    c_succ_ok = c_succ[c_succ >= 0]
+    if len(c_succ_ok):
+        need_other[c_succ_ok] = True
+    tr_r_uids = np.unique(run_uids[masks.trained & ~comb_all])
+    if len(tr_r_uids):
+        need_other |= np.isin(run_uids, tr_r_uids)
+    kept_mask = masks.trained | (need_other & ~masks.dormant)
+    # Confirm at least 3 dead held OOC rows were pruned!
+    assert int((~kept_mask).sum()) >= 3
+
+    v_pruned = np.where(kept_mask, v_full, 0.0)
+    got = A.compute_returns(tb, v_pruned, hold_iters=4, seed_group=4, run_seeds=seeds)
+    assert np.array_equal(got.trained, ref.trained)
+    assert np.array_equal(got.held, ref.held)
+    assert np.array_equal(got.adv[ref.trained], ref.adv[ref.trained])
+    assert np.array_equal(got.target[ref.trained], ref.target[ref.trained])
+    assert np.array_equal(got.boot_w[ref.trained], ref.boot_w[ref.trained])

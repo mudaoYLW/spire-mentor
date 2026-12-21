@@ -1824,10 +1824,13 @@ class _SmallBagGemmBwd(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[None, torch.Tensor]:
         (idx,) = ctx.saved_tensors
-        c = torch.zeros(idx.shape[0], ctx.n_rows, device=idx.device, dtype=ctx.w_dtype)
-        c.scatter_add_(1, idx, torch.ones_like(idx, dtype=ctx.w_dtype))
+        # `small_cols` 各列偏移严格互不相交（仅 padding_idx=0 共享且立即置 0），
+        # 故 c 为 0/1 矩阵：使用 bf16 + 非原子 scatter_ 减半 HBM 流量并命中 312 TFLOPS BF16 Tensor Core。
+        b_dtype = torch.bfloat16 if idx.is_cuda else ctx.w_dtype
+        c = torch.zeros(idx.shape[0], ctx.n_rows, device=idx.device, dtype=b_dtype)
+        c.scatter_(1, idx, 1.0)
         c[:, 0] = 0  # padding_idx=0：缺失列不参与训练
-        return None, c.t() @ grad_out.to(ctx.w_dtype)
+        return None, (c.t() @ grad_out.to(b_dtype)).to(ctx.w_dtype)
 
 
 def small_bag(idx: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -2034,7 +2037,13 @@ class E2ENet(nn.Module):
                 hot = ((at[None, :, None] == pool_t[:, None, :]) & pool_ok[:, None, :]).float()
                 x = x + torch.matmul(hot, pe * self.pool_gain)
                 prior = prior + torch.matmul(hot, pp)
-        return x + self.num(torch.cat([cont, prior], -1))
+        out = x + self.num(torch.cat([cont, prior], -1))
+        if (
+            torch.is_autocast_enabled(cat.device.type)
+            and torch.get_autocast_dtype(cat.device.type) == torch.bfloat16
+        ):
+            out = out.to(torch.bfloat16)
+        return out
 
     def _lookups(
         self, cat: torch.Tensor, sec: torch.Tensor, priv: bool
@@ -2070,7 +2079,13 @@ class E2ENet(nn.Module):
             pp = self.prior[pool_vid] * wn
             x = x.index_add(0, pool_tok, pe)
             prior = prior.index_add(0, pool_tok, pp)
-        return x + self.num(torch.cat([cont, prior], -1))
+        out = x + self.num(torch.cat([cont, prior], -1))
+        if (
+            torch.is_autocast_enabled(cat.device.type)
+            and torch.get_autocast_dtype(cat.device.type) == torch.bfloat16
+        ):
+            out = out.to(torch.bfloat16)
+        return out
 
     def _row_loops(self, cat0: torch.Tensor, cont0: torch.Tensor) -> torch.Tensor:
         """基于每行 RUNCTX（token 0）计算确定性循环次数 `loops` `[B]` ∈ [min, max]。
@@ -2380,7 +2395,12 @@ class E2ENet(nn.Module):
             return self._logits_packed(h, pb)
 
     def forward_packed(
-        self, pb: PackedBatch, *, bf16: bool | None = None, attn: str = "auto"
+        self,
+        pb: PackedBatch,
+        *,
+        bf16: bool | None = None,
+        attn: str = "auto",
+        compute_logp: bool = True,
     ) -> NetOut:
         """在 `PackedBatch` 上执行 `forward`（learner 的紧排推理服务路径）：在浮点舍入
         误差内输出与 `forward` 相同，但完全不计算任何填充 token。`attn` 用于指定注意力
@@ -2400,12 +2420,21 @@ class E2ENet(nn.Module):
             if self.cfg.valve:
                 x, e_priv = x.detach(), e_priv.detach()
             v_combat, v_run = self.value.forward_packed(x, e_priv, pb, attn)
-        logp = torch.log_softmax(logits.float(), dim=-1)
+        logp = torch.log_softmax(logits.float(), dim=-1) if compute_logp else logits
         value = torch.where(pb.is_combat, v_combat, v_run)
         return NetOut(logits, logp, v_combat, v_run, value)
 
+    def forward_packed_nologp(self, pb: PackedBatch) -> NetOut:
+        """供 `update.py` prepass/训练使用的紧排前向：跳过后续会被重算的 `log_softmax`。"""
+        return self.forward_packed(pb, compute_logp=False)
+
     def forward_packed_with_vhs(
-        self, pb: PackedBatch, *, bf16: bool | None = None, attn: str = "auto"
+        self,
+        pb: PackedBatch,
+        *,
+        bf16: bool | None = None,
+        attn: str = "auto",
+        compute_logp: bool = True,
     ) -> tuple[NetOut, torch.Tensor]:
         """同 `forward_packed`，额外返回 `ValueModule` 归一化隐藏态 `v_hs`（供训练期辅助头使用）。"""
         with self._autocast(pb.cat.device, bf16):
@@ -2423,9 +2452,13 @@ class E2ENet(nn.Module):
             if self.cfg.valve:
                 x, e_priv = x.detach(), e_priv.detach()
             v_combat, v_run, v_hs = self.value.forward_packed(x, e_priv, pb, attn, return_hs=True)
-        logp = torch.log_softmax(logits.float(), dim=-1)
+        logp = torch.log_softmax(logits.float(), dim=-1) if compute_logp else logits
         value = torch.where(pb.is_combat, v_combat, v_run)
         return NetOut(logits, logp, v_combat, v_run, value), v_hs
+
+    def forward_packed_nologp_with_vhs(self, pb: PackedBatch) -> tuple[NetOut, torch.Tensor]:
+        """供 `update.py` 启用辅助头训练路径使用的紧排前向：跳过死 `log_softmax`。"""
+        return self.forward_packed_with_vhs(pb, compute_logp=False)
 
     @torch.no_grad()
     def act_greedy(self, b: TokenBatch, *, bf16: bool | None = None) -> torch.Tensor:
