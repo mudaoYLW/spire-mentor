@@ -490,3 +490,48 @@ def test_prioritized_take_oversamples_hard_entries() -> None:
     hits = sum(1 for _ in range(1000) if q.take("BOSS_ACT2").cap.seed == 999)
     assert 420 <= hits <= 580
     assert q.stats["taken_priority/BOSS_ACT2"] == hits
+
+
+def test_pending_entries_survive_eviction_and_priority_cap_prevents_saturation() -> None:
+    q = P.PracticeQueues(
+        worker=0,
+        seed=11,
+        mix={"fail_weight": 2.0},
+        queue_len=8,
+        max_uses=4,
+    )
+    # Fill >= 50% (5/8) with weight=2.0 failures, plus 3 weight=1.0 wins.
+    for k in range(5):
+        e = q.add(fake("BOSS_ACT3_DOUBLE", k), now=k)
+        q.mark_outcome(e, lost=True)
+    for k in range(5, 8):
+        e = q.add(fake("BOSS_ACT3_DOUBLE", k), now=k)
+        q.mark_outcome(e, lost=False)
+    # Add an in-flight pending entry (simulating Boss #1 entry before outcome).
+    pend = q.add(fake("BOSS_ACT3_DOUBLE", 99), now=10)
+    assert pend is not None
+    pend.pending = True
+    # Above 50% priority cap, eviction falls back to FIFO (oldest non-pending) rather than
+    # evicting all weight=1.0 wins or the in-flight pending entry.
+    for k in range(100, 106):
+        e = q.add(fake("BOSS_ACT3_DOUBLE", k), now=k)
+        q.mark_outcome(e, lost=False)
+    assert pend in q.q["BOSS_ACT3_DOUBLE"]
+    q.mark_outcome(pend, lost=True)
+    assert not pend.pending and pend.weight == pytest.approx(2.0)
+    # Queue keeps healthy win diversity (weight=1.0 entries are not all starved out).
+    wins_in_q = sum(1 for e in q.q["BOSS_ACT3_DOUBLE"] if e.weight == pytest.approx(1.0))
+    assert wins_in_q >= 4
+
+
+def test_segment_source_fallback_seeds_do_not_consume_group_seeds() -> None:
+    q = P.PracticeQueues(worker=0, seed=1, mix={"share": 0.5}, min_active=8)
+    group_seeds = iter([1000, 1000, 1000, 1000])
+    fb_seeds = iter([9001, 9002])
+    src = P.SegmentSource(q, group_seeds, n_slots=2, fallback_seeds=fb_seeds)
+    # Slot 0 is a practice slot; queue is empty so it falls back to a full run using fb_seeds.
+    env0 = src.next(slot=0, t=0)
+    assert env0.seed == 9001 and src.stats["practice/run_fallback"] == 1
+    # Slot 1 is a full-run slot and still gets the first untouched group seed.
+    env1 = src.next(slot=1, t=0)
+    assert env1.seed == 1000

@@ -68,13 +68,24 @@ class RunnerError(RuntimeError):
 
 
 def fill_set_env(environ: Mapping[str, str]) -> list[str]:
-    """``--set-env`` args for the fill-event flags set in ``environ``."""
-    from .factory import CHARS_ENV, DECK_SELECT_ENV, OOC_POTION_ENV, REWARD_SCREEN_ENV
+    """``--set-env`` args for the fill-event and runtime flags set in ``environ``."""
+    from .factory import (
+        ASCENSION_ENV,
+        CHARS_ENV,
+        DECK_SELECT_ENV,
+        OOC_POTION_ENV,
+        REWARD_SCREEN_ENV,
+        RUN_HISTORY_ENV,
+    )
 
     out: list[str] = []
-    for k in (CHARS_ENV, OOC_POTION_ENV, REWARD_SCREEN_ENV, DECK_SELECT_ENV):
+    for k in (CHARS_ENV, OOC_POTION_ENV, REWARD_SCREEN_ENV, DECK_SELECT_ENV, RUN_HISTORY_ENV):
         if environ.get(k, "") == "1":
             out += ["--set-env", f"{k}=1"]
+    for k in (ASCENSION_ENV, "STS2_E2E_EVAL_LOOPS"):
+        val = environ.get(k, "")
+        if val != "":
+            out += ["--set-env", f"{k}={val}"]
     return out
 
 

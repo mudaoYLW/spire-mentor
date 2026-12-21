@@ -1235,6 +1235,7 @@ class Rank:
                 denom = float(sum(len(s) for rr in mb for s in rr))
                 if denom == 0:
                     continue
+                mb_aux_rows = 0
                 for idx in gs:
                     batch, lr_pre = next(batches)
                     if want_vhs:
@@ -1270,6 +1271,7 @@ class Rank:
                             tot_loss = tot_loss + (self._run_aux_coef / denom) * al_sum
                             aux_loss_acc = aux_loss_acc + al_sum.detach()
                             aux_rows_tot += al_cnt
+                            mb_aux_rows += al_cnt
                     ls = self.loss_scale
                     (tot_loss if ls is None else tot_loss * ls.scale).backward()
                     for k, v in lo.stats.items():
@@ -1290,62 +1292,70 @@ class Rank:
                             self.aux_opt.zero_grad(set_to_none=True)
                         continue
                     self.opt.step()
-                    if self.aux_opt is not None:
+                    if self.aux_opt is not None and mb_aux_rows > 0:
                         self.aux_opt.step()
+                    if self.aux_opt is not None:
                         self.aux_opt.zero_grad(set_to_none=True)
                     gnorms.append(gn.detach())
                     self.opt.zero_grad(set_to_none=True)
                     steps += 1
                 else:
-                    g = self._sum(self._flat_grads())
-                    aux_g = None
-                    if self.aux_head is not None:
-                        aux_params = list(self.aux_head.parameters())
-                        aux_g = self._sum(
-                            torch.cat(
-                                [
-                                    (p.grad if p.grad is not None else torch.zeros_like(p)).reshape(
-                                        -1
-                                    )
-                                    for p in aux_params
-                                ]
-                            )
+                    g_main = self._flat_grads()
+                    n_main = g_main.numel()
+                    aux_params = (
+                        list(self.aux_head.parameters()) if self.aux_head is not None else []
+                    )
+                    if aux_params:
+                        aux_raw = torch.cat(
+                            [
+                                (p.grad if p.grad is not None else torch.zeros_like(p)).reshape(-1)
+                                for p in aux_params
+                            ]
                         )
+                        g_all = self._sum(torch.cat([g_main, aux_raw]))
+                        has_aux_mb = bool(
+                            float(self._sum(torch.tensor(float(mb_aux_rows), device=dev)).item())
+                            > 0
+                        )
+                    else:
+                        g_all = self._sum(g_main)
+                        has_aux_mb = False
                     if self.loss_scale is not None:
-                        cur_scale = self.loss_scale.scale
-                        unscaled = self.loss_scale.unscale(g)
-                        if unscaled is None or (
-                            aux_g is not None and not bool(torch.isfinite(aux_g).all())
-                        ):  # fp16 溢出：跳过本步，不触发 NaN 中止
+                        unscaled = self.loss_scale.unscale(g_all)
+                        if unscaled is None:  # fp16 溢出：跳过本步，不触发 NaN 中止
                             self.opt.zero_grad(set_to_none=True)
                             if self.aux_opt is not None:
                                 self.aux_opt.zero_grad(set_to_none=True)
                             continue
-                        g = unscaled
-                        if aux_g is not None:
-                            aux_g = aux_g / cur_scale
-                    if not bool(torch.isfinite(g).all()) or (
-                        aux_g is not None and not bool(torch.isfinite(aux_g).all())
-                    ):
+                        g_all = unscaled
+                    if not bool(torch.isfinite(g_all).all()):
                         nonfinite.append(f"gradient (it {it}, epoch {epoch})")
                         self.opt.zero_grad(set_to_none=True)
                         if self.aux_opt is not None:
                             self.aux_opt.zero_grad(set_to_none=True)
                         continue
-                    self._set_grads(g)
-                    if self.aux_head is not None and aux_g is not None:
-                        ao = 0
-                        for p in self.aux_head.parameters():
+                    self._set_grads(g_all[:n_main])
+                    gparams = [p for p in self.params if p.grad is not None]
+                    if aux_params and has_aux_mb:
+                        ao = n_main
+                        for p in aux_params:
                             ak = p.numel()
-                            p.grad = aux_g[ao : ao + ak].view_as(p).clone()
+                            p.grad = g_all[ao : ao + ak].view_as(p).clone()
                             ao += ak
-                        torch.nn.utils.clip_grad_norm_(
-                            self.aux_head.parameters(), float(cfg.grad_clip)
-                        )
-                    gnorms.append(A.clip_and_step(self.opt, float(cfg.grad_clip)).detach())
-                    if self.aux_opt is not None:
-                        self.aux_opt.step()
+                        gparams.extend(aux_params)
+                    elif self.aux_opt is not None:
                         self.aux_opt.zero_grad(set_to_none=True)
+                    gn = (
+                        torch.nn.utils.clip_grad_norm_(gparams, float(cfg.grad_clip))
+                        if gparams
+                        else torch.zeros((), device=dev)
+                    )
+                    self.opt.step()
+                    if self.aux_opt is not None and has_aux_mb:
+                        self.aux_opt.step()
+                    if self.aux_opt is not None:
+                        self.aux_opt.zero_grad(set_to_none=True)
+                    gnorms.append(gn.detach())
                     self.opt.zero_grad(set_to_none=True)
                     steps += 1
             batches.close()
@@ -1355,7 +1365,14 @@ class Rank:
             if a.kl.stop(kl, sched, a.cfg):
                 stopped = True
                 break
-        aux_loss_sum = float(aux_loss_acc.item())
+        if self.aux_head is not None and self.world > 1:
+            aux_pair = self._sum(
+                torch.stack([aux_loss_acc, torch.tensor(float(aux_rows_tot), device=dev)])
+            )
+            aux_loss_sum = float(aux_pair[0].item())
+            aux_rows_tot = round(float(aux_pair[1].item()))
+        else:
+            aux_loss_sum = float(aux_loss_acc.item())
 
         # ── 轻量双锚定 OOC PPG 阶段（局外 Critic/Aux + 局外/战斗双侧 KL 锚定）──
         ppg_stats: dict[str, Any] | None = None

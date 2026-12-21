@@ -391,6 +391,59 @@ def test_boss_tracker():
     assert got[0]["entry_potions"] == 1 and "_where" not in got[0]
 
 
+def test_boss_tracker_reconciles_zero_decision_second_boss():
+    rm, t = FakeRun(), E.BossTracker()
+    rm.act_index = 3
+    rm.room, rm.ph = {"map_coord": (3, 16), "room_type": "boss"}, "combat"
+    rm.boss = {"col": 3, "row": 16, "id": "QUEEN_BOSS"}
+    t.observe(rm)
+    # Boss #1 is won and engine auto-steps into Boss #2, which ends before any stored decision.
+    rm.room, rm.ph = {"map_coord": (3, 17), "room_type": "boss"}, "combat"
+    rm.boss = {"col": 3, "row": 17, "id": "TEST_SUBJECT_BOSS"}
+    rm.current_hp = 12
+    rm.over = True
+    got = t.finish(False, rm=rm)
+    assert [(b["act"], b["boss"], b["won"]) for b in got] == [
+        (3, "QUEEN_BOSS", True),
+        (3, "TEST_SUBJECT_BOSS", False),
+    ]
+    assert got[1]["entry_hp"] == 12
+
+
+def test_check_serving_enforces_deck_select_and_eval_runner_forwards_run_history(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from ppo.e2e import contracts as C
+    from ppo.e2e import eval_runner as R
+    from ppo.e2e import factory, net
+
+    monkeypatch.delenv(factory.DECK_SELECT_ENV, raising=False)
+    stamps = {"game_version": C.GAME_VERSION, "filled": [C.FILL_DECK_SELECT]}
+    with pytest.raises(net.SchemaMismatch, match=factory.DECK_SELECT_ENV):
+        net.check_serving(stamps)
+    monkeypatch.setenv(factory.DECK_SELECT_ENV, "1")
+    net.check_serving(stamps)
+
+    got = R.fill_set_env(
+        {
+            factory.RUN_HISTORY_ENV: "1",
+            factory.DECK_SELECT_ENV: "1",
+            factory.ASCENSION_ENV: "10",
+            "STS2_E2E_EVAL_LOOPS": "3",
+        }
+    )
+    assert got == [
+        "--set-env",
+        "STS2_E2E_DECK_SELECT=1",
+        "--set-env",
+        "STS2_E2E_RUN_HISTORY=1",
+        "--set-env",
+        "STS2_E2E_ASCENSION=10",
+        "--set-env",
+        "STS2_E2E_EVAL_LOOPS=3",
+    ]
+
+
 def test_report_numbers():
     rows = [
         {"seed": 1, "outcome": "won", "won": True, "n_decisions": 10, "end": {"act": 3}},

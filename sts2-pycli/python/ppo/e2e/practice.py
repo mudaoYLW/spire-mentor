@@ -230,6 +230,7 @@ class Entry:
     born: int  # 捕获时的决策时钟
     uses: int = 0
     weight: float = 1.0
+    pending: bool = False
 
 
 @dataclass
@@ -293,22 +294,26 @@ class PracticeQueues:
         q = self.q[cap.cell]
         if len(q) >= self.queue_len:
             self.stats[f"evict_full/{cap.cell}"] += 1
-            if self.prioritized:
-                # 队列满时优先淘汰权重最低且最旧的条目，保护失败/重伤战前快照不被简单胜局挤出。
-                evict_idx = min(range(len(q)), key=lambda i: (q[i].weight, i))
-                del q[evict_idx]
+            # 绝不提前淘汰仍在战斗中的 pending 快照（否则赛后 mark_outcome 会修改已游离对象）。
+            cands = [i for i, e in enumerate(q) if not e.pending] or list(range(len(q)))
+            if self.prioritized and sum(1 for e in q if e.weight > 1.0) < self.queue_len // 2:
+                # 失败/重伤快照稀少（<50% 队列）时保护优先条目不被简单胜局冲走；
+                # 一旦高权条目已占满半数以上队列，切回 FIFO 淘汰，避免与 take() 加权双重叠加。
+                evict_idx = min(cands, key=lambda i: (q[i].weight, i))
             else:
-                del q[0]
+                evict_idx = cands[0]
+            del q[evict_idx]
         entry = Entry(cap=cap, born=int(now))
         q.append(entry)
         self.stats[f"captured/{cap.cell}"] += 1
         return entry
 
-    def mark_outcome(
-        self, entry: Entry | None, *, lost: bool, hp_loss_frac: float = 0.0
-    ) -> None:
+    def mark_outcome(self, entry: Entry | None, *, lost: bool, hp_loss_frac: float = 0.0) -> None:
         """在完整对局打完该精英/Boss 战后回标其战前快照权重（仅在开启优先重打时生效）。"""
-        if entry is None or not self.prioritized:
+        if entry is None:
+            return
+        entry.pending = False
+        if not self.prioritized:
             return
         if lost and self.fail_weight > 1.0:
             entry.weight = max(entry.weight, self.fail_weight)
@@ -459,9 +464,11 @@ class SegmentSource:
         forced: ForcedCfg | None = None,
         human: HumanCfg | None = None,
         on_entry: Callable[[Entry], None] | None = None,
+        fallback_seeds: Iterator[int] | None = None,
     ) -> None:
         self.queues = queues
         self.seeds = seeds
+        self.fallback_seeds = fallback_seeds
         self.n_slots = int(n_slots)
         self.mix = mix
         self.forced = forced
@@ -476,15 +483,20 @@ class SegmentSource:
 
     def next(self, slot: int, t: int) -> E2EEnv:
         self.t = int(t)
+        is_fallback = False
         if self.queues.wants_practice(slot, self.n_slots, t):
             st = self.queues.start(now=self.t, t=self.t, cfg=self.cfg)
             if st.env is not None:
                 self.stats[f"practice/{st.cell}"] += 1
                 return st.env
             self.stats["practice/run_fallback"] += 1
+            is_fallback = True
         cfg = self.cfg
         self.stats["run"] += 1
-        seed = int(next(self.seeds))
+        src_seeds = (
+            self.fallback_seeds if (is_fallback and self.fallback_seeds is not None) else self.seeds
+        )
+        seed = int(next(src_seeds))
         char = cfg.character or factory.CHARACTER
         if self.mix is not None:
             char = draw_character(seed, self.t, self.mix)

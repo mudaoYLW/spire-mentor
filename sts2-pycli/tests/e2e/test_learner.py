@@ -3457,7 +3457,9 @@ def test_a_filter_that_keeps_every_row_and_the_diagnostic_train_as_the_plain_upd
     row and the diagnostic only reads: both leave the very same nets."""
     base, net = _train(tmp_path, "off")
     assert all("adv_filter" not in u and "adv_diag" not in u for u in base)
-    assert all(u["prepass_rows_fwd"] == u["n_table"] - u["rows_dormant"] for u in base)
+    assert all(
+        u["rows_trained"] <= u["prepass_rows_fwd"] <= u["n_table"] - u["rows_dormant"] for u in base
+    )
     for mode in ("pi", "pi+v"):
         rows, n2 = _train(tmp_path, mode, adv_filter=mode, adv_filter_frac=0.0)
         _same_nets(net, n2)

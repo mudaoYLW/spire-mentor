@@ -410,6 +410,7 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                 mix=mix_cfg,
                 forced=forced_cfg,
                 human=human_cfg,
+                fallback_seeds=_seeds(cfg, wid, k) if shared_seeds is not None else None,
             ),
         )
         for k in range(n_envs)
@@ -419,6 +420,9 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
 
             def _bind_on_entry(slot_obj: Slot) -> Any:
                 def _on_entry(entry: Any) -> None:
+                    if slot_obj.pending_cap is not None:
+                        slot_obj.pending_cap[0].pending = False
+                    entry.pending = True
                     hp_pair = _snap_hp(entry.cap.snap)
                     ehp, emhp = hp_pair if hp_pair is not None else (0, 1)
                     slot_obj.pending_cap = (entry, ehp, emhp, False)
@@ -435,6 +439,8 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
         s.uid = segment_uid(session, wid, s.k, s.count)
         s.t = 0
         s.t0 = time.time()
+        if s.pending_cap is not None:
+            s.pending_cap[0].pending = False
         s.pending_cap = None
         # tokenizer 的 run-static 缓存以 RunManager 标识（`id(d.rm)`：E2EDecision 没有
         # `run_key`）为键并持有其引用。此处仅清除本槽位上一局的缓存条目，保证其他槽位的
@@ -473,6 +479,8 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
 
     def fail(s: Slot, t_last: int) -> None:
         counters["errors"] += 1
+        if s.pending_cap is not None:
+            s.pending_cap[0].pending = False
         s.pending_cap = None
         err, ex = traceback.format_exc(limit=8), sys.exc_info()[1]
         etype = type(ex).__name__ if ex is not None else None
@@ -553,6 +561,8 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                                     else 0.0
                                 )
                                 queues.mark_outcome(entry, lost=False, hp_loss_frac=loss)
+                        else:
+                            entry.pending = False
                     ends.append(
                         end_record(
                             s.uid,
@@ -576,7 +586,7 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                     if d.is_combat:
                         if not seen_combat:
                             s.pending_cap = (entry, entry_hp, entry_max_hp, True)
-                    elif seen_combat:
+                    elif seen_combat and entry.cap.cell != "BOSS_ACT3_DOUBLE":
                         s.pending_cap = None
                         cur = getattr(s.env, "hp_pair", None)
                         if cur is None:

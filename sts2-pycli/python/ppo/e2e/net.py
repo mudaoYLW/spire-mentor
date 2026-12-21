@@ -1815,25 +1815,42 @@ class _SmallBagGemmBwd(torch.autograd.Function):
     CUDA radix sort + segmented reduction，同时前向严格满足 X-B 精度要求且不额外保存 `C`。"""
 
     @staticmethod
-    def forward(ctx: Any, idx: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    def forward(
+        ctx: Any,
+        idx: torch.Tensor,
+        weight: torch.Tensor,
+        disjoint_nonzero: bool = False,
+        bf16_bwd: bool = False,
+    ) -> torch.Tensor:
         ctx.save_for_backward(idx)
         ctx.n_rows = weight.shape[0]
         ctx.w_dtype = weight.dtype
+        ctx.disjoint_nonzero = bool(disjoint_nonzero)
+        ctx.bf16_bwd = bool(bf16_bwd)
         return F.embedding_bag(idx, weight, mode="sum", padding_idx=0)
 
     @staticmethod
-    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[None, torch.Tensor]:
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[None, torch.Tensor, None, None]:
         (idx,) = ctx.saved_tensors
-        # `small_cols` 各列偏移严格互不相交（仅 padding_idx=0 共享且立即置 0），
-        # 故 c 为 0/1 矩阵：使用 bf16 + 非原子 scatter_ 减半 HBM 流量并命中 312 TFLOPS BF16 Tensor Core。
-        b_dtype = torch.bfloat16 if idx.is_cuda else ctx.w_dtype
+        # 仅在调用方保证非零索引列间互不相交（如 `E2ENet._lookups` 的 `small_cols`）且处于
+        # BF16 autocast 时启用 bf16 非原子 `scatter_`；通用/fp32/fp16 路径保持精确累加。
+        b_dtype = torch.bfloat16 if (ctx.bf16_bwd and idx.is_cuda) else ctx.w_dtype
         c = torch.zeros(idx.shape[0], ctx.n_rows, device=idx.device, dtype=b_dtype)
-        c.scatter_(1, idx, 1.0)
+        if ctx.disjoint_nonzero:
+            c.scatter_(1, idx, 1.0)
+        else:
+            c.scatter_add_(1, idx, torch.ones_like(idx, dtype=b_dtype))
         c[:, 0] = 0  # padding_idx=0：缺失列不参与训练
-        return None, (c.t() @ grad_out.to(b_dtype)).to(ctx.w_dtype)
+        return None, (c.t() @ grad_out.to(b_dtype)).to(ctx.w_dtype), None, None
 
 
-def small_bag(idx: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def small_bag(
+    idx: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    disjoint_nonzero: bool = False,
+    bf16_bwd: bool = False,
+) -> torch.Tensor:
     """对 `idx` `[N, K]` 计算 `F.embedding_bag(idx, weight, mode="sum", padding_idx=0)` `[N, D]`。
 
     在 CUDA 需反传路径下通过 `_SmallBagGemmBwd` 保持前向与 `F.embedding_bag` 逐比特一致、
@@ -1841,7 +1858,7 @@ def small_bag(idx: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     （GH #1550），同时在 `compile_serve` / 推理无梯度路径下零漂移。"""
     if not idx.is_cuda or not (torch.is_grad_enabled() and weight.requires_grad):
         return F.embedding_bag(idx, weight, mode="sum", padding_idx=0)
-    return _SmallBagGemmBwd.apply(idx, weight)
+    return _SmallBagGemmBwd.apply(idx, weight, disjoint_nonzero, bf16_bwd)
 
 
 class NetOut(NamedTuple):
@@ -2018,15 +2035,21 @@ class E2ENet(nn.Module):
         *,
         priv: bool = False,
     ) -> torch.Tensor:
-        """计算 token embedding `[B, T, D]`（fp32 残差流）。
+        """计算 token embedding `[B, T, D]`（BF16 autocast 下输出 bf16 残差流，其余模式保持 fp32）。
 
         查表与池化在 fp32 下运行（关闭 autocast）；数值 stem 在调用方的 autocast
         下运行。`priv` 用于选择是否使用 PRIV ID 增益。
         """
         b, t, n_cat = cat.shape
         d = self.cfg.dim
+        bf16_ac = (
+            torch.is_autocast_enabled(cat.device.type)
+            and torch.get_autocast_dtype(cat.device.type) == torch.bfloat16
+        )
         with torch.autocast(cat.device.type, enabled=False):
-            x, prior = self._lookups(cat.reshape(b * t, n_cat), sec.reshape(b * t), priv)
+            x, prior = self._lookups(
+                cat.reshape(b * t, n_cat), sec.reshape(b * t), priv, bf16_bwd=bf16_ac
+            )
             x, prior = x.view(b, t, d), prior.view(b, t, -1)
             if pool_cnt.shape[1]:
                 cnt = pool_cnt.float()
@@ -2038,15 +2061,12 @@ class E2ENet(nn.Module):
                 x = x + torch.matmul(hot, pe * self.pool_gain)
                 prior = prior + torch.matmul(hot, pp)
         out = x + self.num(torch.cat([cont, prior], -1))
-        if (
-            torch.is_autocast_enabled(cat.device.type)
-            and torch.get_autocast_dtype(cat.device.type) == torch.bfloat16
-        ):
+        if bf16_ac:
             out = out.to(torch.bfloat16)
         return out
 
     def _lookups(
-        self, cat: torch.Tensor, sec: torch.Tensor, priv: bool
+        self, cat: torch.Tensor, sec: torch.Tensor, priv: bool, *, bf16_bwd: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """扁平 token（`cat` `[N, N_CAT]`，`sec` `[N]`）的逐 token 查表：返回
         分区、ID 与小类别列 embedding 的总和 `[N, D]`，以及 `X_ID_MAIN` 对应的
@@ -2057,7 +2077,7 @@ class E2ENet(nn.Module):
             x = x + self.ids(cat[:, col]) * gain[k]
         v = cat[:, self.small_cols]
         idx = torch.where(v == self.small_absent, 0, v + self.small_off)
-        x = x + small_bag(idx, self.small.weight)
+        x = x + small_bag(idx, self.small.weight, disjoint_nonzero=True, bf16_bwd=bf16_bwd)
         return x, self.prior[cat[:, self.layout.main_col]]
 
     def embed_packed(
@@ -2072,18 +2092,19 @@ class E2ENet(nn.Module):
         priv: bool = False,
     ) -> torch.Tensor:
         """紧排 token `[N, D]` 上的 `embed`：稀疏池化条目按归一化权重 `pool_wn` 累加到 `pool_tok`。"""
+        bf16_ac = (
+            torch.is_autocast_enabled(cat.device.type)
+            and torch.get_autocast_dtype(cat.device.type) == torch.bfloat16
+        )
         with torch.autocast(cat.device.type, enabled=False):
-            x, prior = self._lookups(cat, sec, priv)
+            x, prior = self._lookups(cat, sec, priv, bf16_bwd=bf16_ac)
             wn = pool_wn.float()[:, None]
             pe = self.ids.weight[pool_vid] * (wn * self.pool_gain)
             pp = self.prior[pool_vid] * wn
             x = x.index_add(0, pool_tok, pe)
             prior = prior.index_add(0, pool_tok, pp)
         out = x + self.num(torch.cat([cont, prior], -1))
-        if (
-            torch.is_autocast_enabled(cat.device.type)
-            and torch.get_autocast_dtype(cat.device.type) == torch.bfloat16
-        ):
+        if bf16_ac:
             out = out.to(torch.bfloat16)
         return out
 
@@ -2668,17 +2689,33 @@ def check_serving(stamps: Mapping[str, Any], where: str = "checkpoint") -> None:
         raise SchemaMismatch(f"{where}: it read {missing}, which this wheel does not fill")
     from . import factory
 
+    filled_set = set(stamps.get("filled") or ())
     # GH #1197：读取过 "chars" 列（X_CHAR、orbs、Doom）的网络，若在未开启该事件的进程中
     # 运行，看到的 Ironclad 行中这些列全为零。
-    if C.FILL_CHARS in set(stamps.get("filled") or ()) and not factory.fill_chars():
+    if C.FILL_CHARS in filled_set and not factory.fill_chars():
         raise SchemaMismatch(
             f'{where}: it read "{C.FILL_CHARS}", which this {factory.CHARACTER} process does'
             f" not fill: set {factory.CHARS_ENV}=1"
         )
-    if C.FILL_RUN_HISTORY in set(stamps.get("filled") or ()) and not factory.fill_run_history():
+    if C.FILL_RUN_HISTORY in filled_set and not factory.fill_run_history():
         raise SchemaMismatch(
             f'{where}: it read "{C.FILL_RUN_HISTORY}", which this process does'
             f" not fill: set {factory.RUN_HISTORY_ENV}=1"
+        )
+    if C.FILL_DECK_SELECT in filled_set and not factory.fill_deck_select():
+        raise SchemaMismatch(
+            f'{where}: it read "{C.FILL_DECK_SELECT}", which this process does'
+            f" not fill: set {factory.DECK_SELECT_ENV}=1"
+        )
+    if C.FILL_OOC_POTION in filled_set and not factory.fill_ooc_potion():
+        raise SchemaMismatch(
+            f'{where}: it read "{C.FILL_OOC_POTION}", which this process does'
+            f" not fill: set {factory.OOC_POTION_ENV}=1"
+        )
+    if C.FILL_REWARD_SCREEN in filled_set and not factory.fill_reward_screen():
+        raise SchemaMismatch(
+            f'{where}: it read "{C.FILL_REWARD_SCREEN}", which this process does'
+            f" not fill: set {factory.REWARD_SCREEN_ENV}=1"
         )
 
 

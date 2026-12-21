@@ -421,7 +421,31 @@ class BossTracker:
             )
             self._at = where
 
-    def finish(self, won: bool) -> list[dict[str, Any]]:
+    def finish(self, won: bool, rm: Any = None) -> list[dict[str, Any]]:
+        if rm is not None:
+            room = rm.current_room() or {}
+            coord = tuple(room.get("map_coord") or ())
+            where = (int(rm.act_index), coord)
+            if self._at is not None and where != self._at:
+                self.bosses[-1]["won"] = True
+                self._at = None
+            if room.get("room_type") == "boss" and (
+                not self.bosses or self.bosses[-1]["_where"] != where
+            ):
+                slot, boss = boss_slot(rm, coord)
+                self.bosses.append(
+                    {
+                        "act": int(rm.act_index),
+                        "slot": slot,
+                        "boss": boss,
+                        "entry_hp": int(rm.current_hp),
+                        "entry_max_hp": int(rm.max_hp),
+                        "entry_potions": sum(1 for p in rm.potions() if p),
+                        "won": bool(won),
+                        "_where": where,
+                    }
+                )
+                self._at = None
         if self._at is not None:
             self.bosses[-1]["won"] = bool(won)
             self._at = None
@@ -652,7 +676,7 @@ class Player:
             "n_decisions": decisions,
             "final": metrics_snapshot(rm),
             "reached_second_boss": _reached_second_boss(rm),
-            "bosses": tracker.finish(won),
+            "bosses": tracker.finish(won, rm=rm),
             "end": {
                 "act": int(rm.act_index),
                 "floor": int(rm.total_floor()),

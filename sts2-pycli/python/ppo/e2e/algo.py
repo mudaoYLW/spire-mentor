@@ -1486,8 +1486,21 @@ class Ema:
         return {"decays": list(self.decays), "shadows": self.shadows}
 
     def load_state_dict(self, d: Mapping[str, Any]) -> None:
+        dev: torch.device | None = None
+        for sh in self.shadows.values():
+            for t in sh.values():
+                dev = t.device
+                break
+            if dev is not None:
+                break
         self.decays = tuple(float(x) for x in d["decays"])
-        self.shadows = {k: dict(v) for k, v in d["shadows"].items()}
+        if dev is not None:
+            self.shadows = {
+                k: {pk: pv.detach().to(device=dev) for pk, pv in v.items()}
+                for k, v in d["shadows"].items()
+            }
+        else:
+            self.shadows = {k: dict(v) for k, v in d["shadows"].items()}
 
 
 # ── 优化器（§6 Optimizer） ───────────────────────────────────────────────
