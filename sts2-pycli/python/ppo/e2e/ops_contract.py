@@ -263,6 +263,47 @@ def worker_thread_env() -> Iterator[None]:
                 os.environ[k] = v
 
 
+# CUDA primary-context schedule flags (cudaDeviceSchedule*). Must be applied
+# before the process initializes its CUDA context so GPU waits yield CPU cores
+# to rollout workers instead of spinning at 100% vCPU.
+_CUDA_SYNC_FLAGS: dict[str, int] = {
+    "auto": 0x00,
+    "spin": 0x01,
+    "yield": 0x02,
+    "blocking": 0x04,
+    "1": 0x04,
+}
+
+
+def configure_cuda_sync(device: str) -> str | None:
+    """Apply `STS2_CUDA_SYNC_MODE` (`blocking`/`yield`/`spin`/`auto`) via `libcudart`
+    before the CUDA primary context is initialized on `device`. Returns a short status
+    string when attempted, or `None` when disabled/non-CUDA."""
+    mode = os.environ.get("STS2_CUDA_SYNC_MODE", "").strip().lower()
+    if not mode or mode in ("0", "off", "false") or not str(device).startswith("cuda"):
+        return None
+    flag = _CUDA_SYNC_FLAGS.get(mode)
+    if flag is None:
+        return f"ignored unknown STS2_CUDA_SYNC_MODE={mode!r}"
+    import ctypes
+
+    dev_idx = 0
+    if ":" in str(device):
+        try:
+            dev_idx = int(str(device).split(":", 1)[1])
+        except ValueError:
+            dev_idx = 0
+    for lib_name in ("libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0"):
+        try:
+            cudart = ctypes.CDLL(lib_name)
+        except OSError:
+            continue
+        cudart.cudaSetDevice(ctypes.c_int(dev_idx))
+        rc = int(cudart.cudaSetDeviceFlags(ctypes.c_uint(flag)))
+        return f"{mode}(0x{flag:02x}) dev={dev_idx} rc={rc}"
+    return f"{mode}: libcudart not found"
+
+
 # ── gates and pre-registered constants (PREREG-0 P6, plan §7, §8, §10.4) ────
 
 _CET = _dt.timezone(_dt.timedelta(hours=1), "CET")

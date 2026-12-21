@@ -59,6 +59,7 @@ import torch
 from . import algo as A
 from . import ckpt, rowstore
 from . import contracts as C
+from . import ops_contract as OC
 from . import schedules as S
 from .net import (
     INPUT_ROOTS,
@@ -1463,6 +1464,9 @@ def rank_main(
     dist = None
     try:
         torch.set_num_threads(max(1, int(cfg.rank_threads)))
+        cuda_sync = OC.configure_cuda_sync(device)
+        if cuda_sync:
+            print(f"[e2e] rank {rank} cuda_sync: {cuda_sync}", flush=True)
         if world > 1:
             import torch.distributed as dist
 

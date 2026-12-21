@@ -286,6 +286,7 @@ class Cfg:
     serve_amp: str = ""
     update_amp: str = ""
     rank_threads: int = 2
+    learner_threads: int = 0  # >0: cap Learner main process torch.set_num_threads (avoids worker CPU contention)
     sync_rounds: bool = False  # 每轮按 worker 顺序等待所有 worker 就绪
     sync_updates: bool = False  # 每次更新完成后再采集下一批次
     # 在后台线程中接收 worker 消息（`ProcessSource` 的 `reader`），使管道读取与推理
@@ -986,16 +987,17 @@ class ProcessUpdater:
         self.outq = ctx.Queue()
         self.inqs: list[Any] = []
         self.procs: list[Any] = []
-        for r, d in enumerate(devices):
-            q = ctx.Queue()
-            p = ctx.Process(
-                target=rank_main,
-                args=(r, len(devices), d, store, rcfg, init_path, q, self.outq),
-                daemon=True,
-            )
-            p.start()
-            self.inqs.append(q)
-            self.procs.append(p)
+        with OC.worker_thread_env():
+            for r, d in enumerate(devices):
+                q = ctx.Queue()
+                p = ctx.Process(
+                    target=rank_main,
+                    args=(r, len(devices), d, store, rcfg, init_path, q, self.outq),
+                    daemon=True,
+                )
+                p.start()
+                self.inqs.append(q)
+                self.procs.append(p)
         self._inbox: queue.Queue[tuple[str, int, Any]] = queue.Queue()
         self._reader = threading.Thread(target=self._read, name="e2e-rank-reader", daemon=True)
         self._reader.start()
@@ -1203,6 +1205,11 @@ class Learner:
             raise UsageError(str(e)) from None
         except C.SchemaError as e:
             raise UsageError(f"--filled: {e}") from None
+        if int(cfg.learner_threads) > 0:
+            torch.set_num_threads(int(cfg.learner_threads))
+        cuda_sync = OC.configure_cuda_sync(cfg.infer_device)
+        if cuda_sync:
+            print(f"[e2e] learner cuda_sync: {cuda_sync}", flush=True)
         self.dev_i = torch.device(cfg.infer_device)
         self.teachers = self._load_teachers()
         combat = getattr(self.teachers, "combat", None)
@@ -1237,6 +1244,16 @@ class Learner:
                 raise UsageError(f"{cfg.resume}: not an e2e learner state ({st.get('format')!r})")
             self._check_resume_stamps(st.get("stamps") or {})
             algo = A.AlgoState.from_dict(st["algo"], cfg=cfg.schedule() if cfg.sched else None)
+            if (
+                any(a == "--lam-r" or a.startswith("--lam-r=") for a in (argv or ()))
+                or not math.isclose(float(cfg.lam_r), float(A.LAM_R))
+            ):
+                if not math.isclose(float(algo.lam_r), float(cfg.lam_r)):
+                    print(
+                        f"[e2e] resume override lam_r: {algo.lam_r} -> {float(cfg.lam_r)}",
+                        flush=True,
+                    )
+                algo.lam_r = float(cfg.lam_r)
             net_ck, opt_state, ema_state = st["net"], st["opt"], st["ema"]
             loss_scale = st.get("loss_scale")  # None：非 fp16 更新或更早版本的 state
             ls = st["learner"]
