@@ -624,3 +624,22 @@
 - **3. 方案 1 正式热切上线（`698731e`，`186 passed` + A100 CUDA BF16 X-B 实机全绿，从 `50.62M state.pt` 无损 `--resume`）**：
   - **阶梯一无损提速包**：Prepass 死 `held` 行位精确剪枝（~50.5k 行）、合并 `absorb()` 单次 H2D 上传、BF16 残差流（砍 `-10%` HBM 搬运）、`_SmallBagGemmBwd` BF16 非原子 `scatter_`、跳过死 `out.logp`、`_combat_lut` 替代每 chunk `torch.isin`，配合 `--ppg-every 0` + `--iter-decisions 393216 --minibatch 16384` + `--fwd-chunk 8192 --update-chunk 3300` + `--serve-min-workers 5 --serve-coalesce-ms 6.0` + `--pack-threads 2 --state-every 4000000`；
   - **阶梯三 `2.3×` 双 Boss 样本效率包**：`--practice true --practice-mix '{"share":0.10,"boss":1.0,"boss_mix":{"BOSS_ACT3_DOUBLE":1.0},"fail_weight":2.0}'`（`8/72 = 18×4` 精准对齐 `seed_group=4`），温和回调防锁死熵 `ent_combat=[0.008, 0.002], ent_ooc=[0.022, 0.010]`。
+
+### GR-A10 `100M` 里程碑狂飙 `33.40%`（`+4.40pp / 50M`）、10 路全链路审计 #7 与全量修复上线（2026-12-21 14:40Z–16:05Z）
+
+- **1. 方案 1（`698731e`）`50M → 100M` 稳态实测大捷**：
+  - **吞吐破万级稳定输出**：实测稳态 **`9,750–9,912 dec/s`（峰值 `10,553/s`，`~35.1M/hr`，较前段含 PPG 摊薄 `~8,500/s` 净提速 `+14.7%`）**，CPU `collect_s = 38.0s` 与 GPU `rank_s = 38.9s` 实现 ~98% 满载双端对齐；Prepass 稳定剪枝 `~40.8k` 死 `held` 行/轮（79%）；VRAM 连续 90 轮锁死 **`35,069 / 40,960 MiB`** 零漂移，`0` errors / `0` NaN / `0` F9。
+- **2. 10 路全链路只读审计 #7（`it 1..217` 快照 + 全代码库）发现与全量修复（`12d2b44` + `d9eaf88`，`209 passed` CPU + `4 passed` A100 CUDA）**：
+  - **算法与训练质量（2 项 HIGH）**：
+    1. `ooc_pi_weight=2.0` 仅放大 OOC 策略梯度而未放缩熵项，导致 `ent_ooc=0.022` 实际有效 `β/w = 0.011` 反降 `-26.8%`（`CARD_TRANSFORM / BOSS_RELIC / NEOW` 早期回落）→ 尊重 `test_ooc_pi_weight` 契约，于 `100M` 切参调升 **`ent_ooc=[0.030, 0.014]`**（有效 `β/w = 0.015` 回归精准平衡）；
+    2. `practice.py` 队列满时无上限优先级淘汰 + `take()` 加权双重叠加，将 `BOSS_ACT3_DOUBLE` 失败抽样放大至 **`90.1%`（等效 `~5×`）** 且存在进行中快照被提前淘汰竞态 → 新增 `Entry.pending` 保护 + 优先级淘汰 **50% 队列上限**（高败率 Boss 自动切回 FIFO 淘汰，精确回归 `fail_weight=2.0 / ~78.5%`）+ 隔离练习槽回退种子 `fallback_seeds` + 延迟 `BOSS_ACT3_DOUBLE` `pending_cap` 至终态。
+  - **评测防呆、契约与运维加固**：
+    - `eval_runner.fill_set_env` 补传 `RUN_HISTORY_ENV` / `ASCENSION_ENV` / `STS2_E2E_EVAL_LOOPS`；`net.check_serving` 补全 `deck-select` / `ooc-potion` / `reward-screen` 强校验；
+    - `evaluate.py:BossTracker.finish(won, rm=rm)` 补终态核对，根治 0-决策 Boss #2 漏记与误归因（100M 盲测实证 `A9-est 609 == Boss #2 entered 609`、`596 == 596` 逐局精确对齐！）；
+    - `_SmallBagGemmBwd` 拆出显式 `disjoint_nonzero` / `bf16_bwd` 恢复通用/CUDA 单测契约；`Ema.load_state_dict` 保留 CUDA 设备避免热启掉回 CPU `lerp_`；补齐 `update.py` 多卡/FP16 `aux_head`、RLOO `t==0` 守卫、EMA 非有限保护、`sampler_seed_offset` 热启恢复、消除 Dynamo `lru_cache` 警告；
+    - 运维脚本 `sync_gr_curr_to_drive.sh` 加固 `flock` + SSH 超时 + `state.pt/state.json` SHA256 校验 + `pinned` 优先 + 真实远程心跳 `mon_age`，`--slim-every` 调至 `10M` 控盘 Drive 体积（VM 24h 上限精校为 `2026-12-22 07:31Z`，计划 `07:15Z` 优雅 `DONE` 落盘）。
+- **3. `GR-A10 100M` 全量 A10 DEV-1000 盲测（`pinned_d0000100054042_milestone.pt`，`r=3` 贪心，A100 原地各 ~3 分钟，`0` 异常、`caps {}`）**：
+  - **`100M ema0996`**：**`311 / 1000 = 31.10%`（`+2.20pp` vs `50M`，`+4.50pp` vs `0M`，Wilson `[28.31%, 34.04%]`）**，`A9-est 60.90%`（`609 == 609`），死亡 `118 / 139 / 432`（三幕死再降 `-54`），Boss #2 转化 **`51.07%`（`311/609`：`TEST_SUBJECT 55.1% / AEONGLASS 50.8% / QUEEN 46.9%`）**，`191s`；
+  - **`100M ema0990`（低滞后，充分反映方案 1 新权重）**：**`334 / 1000 = 33.40%`（单段暴涨 `+4.40pp` vs `50M`，`+6.80pp` vs `0M`！Wilson `[30.55%, 36.38%]`）**，`A9-est 59.60%`（`596 == 596`），**三幕死亡暴降至 `377`（较 `0M 525` 狂砍 `-148` 局！较 `50M 459` 再砍 `-82` 局！）**，**Boss #2 转化率跃升至 `56.04%`（`334/596`，较 `0M 42.9%` 暴涨 `+13.14pp`！`TEST_SUBJECT 60.7% (+17.7pp)`、`QUEEN 53.8% (+16.2pp)`、`AEONGLASS 53.2%`）**；同期一幕死小幅抬升至 `155`（印证 90.1% 练习失衡与低 OOC 熵副作用，已随 `d9eaf88` + `ent_ooc=[0.030, 0.014]` 同步根治），`189s`；
+  - 已于 **`16:04Z`** 在 `d9eaf88` 上从 `it 324 / 101.23M` 无损热恢复（`PID=135987`），冲刺 **`150M`**（ETA `~17:30Z`）。
+
