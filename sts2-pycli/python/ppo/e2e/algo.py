@@ -495,7 +495,7 @@ def seed_group_rloo(
     `alpha < 0` 时按本批次最优控制变量公式 `clip(Cov / Var, 0, 1)` 自适应估计。"""
     comb = _col(table, "is_combat", bool)
     seeds = np.asarray(run_seeds, np.int64)
-    ooc_tr = np.asarray(ret.trained, bool) & ~comb & (seeds > 0)
+    ooc_tr = np.asarray(ret.pi, bool) & ~comb & (seeds > 0)
     empty_stats: dict[str, float | int] = {
         "groups": 0,
         "runs": 0,
@@ -520,10 +520,13 @@ def seed_group_rloo(
     u_first_row = ord_i[u_starts]
     u_seed = seeds[u_first_row]
     u_res = ret.adv[u_first_row]
+    # 仅起点行 t==0 的完整局可作为同种子起点残差；超时局部释放的半截局（t>0）不混入兄弟均值。
+    u_is_start = t_col[u_first_row] == 0
 
     by_seed: dict[int, list[int]] = {}
     for k, s in enumerate(u_seed.tolist()):
-        by_seed.setdefault(s, []).append(k)
+        if u_is_start[k]:
+            by_seed.setdefault(s, []).append(k)
 
     cv = np.zeros(len(ret.adv), np.float64)
     matched = np.zeros(len(ret.adv), bool)

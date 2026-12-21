@@ -1216,9 +1216,15 @@ def to_packed(
     )
 
 
-@cache
+_CUDA_CAP: dict[int, tuple[int, int]] = {}
+
+
 def _cuda_capability(index: int) -> tuple[int, int]:
-    return torch.cuda.get_device_capability(index)
+    cap = _CUDA_CAP.get(index)
+    if cap is None:
+        cap = torch.cuda.get_device_capability(index)
+        _CUDA_CAP[index] = cap
+    return cap
 
 
 def flash_attn_ok(device: torch.device) -> bool:

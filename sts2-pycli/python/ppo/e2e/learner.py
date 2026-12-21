@@ -1311,6 +1311,9 @@ class Learner:
             self.lc_first = [float(x) for x in ls["lc_first"]]
             self.lc_last.extend(float(x) for x in ls["lc_last"])
             self.totals.update(ls.get("totals", {}))
+            if int(cfg.sampler_seed_offset) == 0 and int(ls.get("sampler_seed_offset", 0)) != 0:
+                cfg = dataclasses.replace(cfg, sampler_seed_offset=int(ls["sampler_seed_offset"]))
+                self.cfg = cfg
             saved_mix = ls.get("mix")  # None：单角色 lane 或更早版本的 state
             saved_forced = ls.get("forced")  # None：未开启强制卡组或更早版本的 state
             saved_human = ls.get("human")  # None：未开启人类开局或更早版本的 state

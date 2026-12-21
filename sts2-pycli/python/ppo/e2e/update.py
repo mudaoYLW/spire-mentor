@@ -1534,7 +1534,7 @@ class Rank:
         update_s = time.time() - tu
         ent_mean = np.where(ent_c_np > 0, ent_s_np / np.maximum(ent_c_np, 1.0), np.nan)
         info = a.end(table, ret, probe_kl=kls[-1] if kls else None, entropy_per_type=ent_mean)
-        if self.ema is not None:
+        if self.ema is not None and not nonfinite:
             self.ema.update(self.net.state_dict())
         self._check_in_sync()
 
