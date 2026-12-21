@@ -1559,14 +1559,24 @@ class Block(nn.Module):
         """Pre-concatenate `qkv+gate` and `w1+v` weights in-place for eval serving."""
         if self.gate is not None:
             qg = torch.cat([self.qkv.weight.detach(), self.gate.weight.detach()], dim=0)
-            if self._serve_qg_w is not None and self._serve_qg_w.shape == qg.shape and self._serve_qg_w.device == qg.device and self._serve_qg_w.dtype == qg.dtype:
+            if (
+                self._serve_qg_w is not None
+                and self._serve_qg_w.shape == qg.shape
+                and self._serve_qg_w.device == qg.device
+                and self._serve_qg_w.dtype == qg.dtype
+            ):
                 self._serve_qg_w.copy_(qg)
             else:
                 self._serve_qg_w = qg
         else:
             self._serve_qg_w = None
         wv = torch.cat([self.w1.weight.detach(), self.v.weight.detach()], dim=0)
-        if self._serve_wv_w is not None and self._serve_wv_w.shape == wv.shape and self._serve_wv_w.device == wv.device and self._serve_wv_w.dtype == wv.dtype:
+        if (
+            self._serve_wv_w is not None
+            and self._serve_wv_w.shape == wv.shape
+            and self._serve_wv_w.device == wv.device
+            and self._serve_wv_w.dtype == wv.dtype
+        ):
             self._serve_wv_w.copy_(wv)
         else:
             self._serve_wv_w = wv
@@ -1740,8 +1750,14 @@ class ValueModule(nn.Module):
             nn.init.zeros_(head.bias)
 
     def forward(
-        self, x: torch.Tensor, pad: torch.Tensor, e_priv: torch.Tensor, ppad: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self,
+        x: torch.Tensor,
+        pad: torch.Tensor,
+        e_priv: torch.Tensor,
+        ppad: torch.Tensor,
+        *,
+        return_hs: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         z = torch.cat([x, e_priv.to(x.dtype)], 1)
         keep = ~torch.cat([pad, ppad], 1)[:, None, None, :]
         for blk in self.blocks[:-1]:
@@ -1752,11 +1768,19 @@ class ValueModule(nn.Module):
             hs = self.norm(z0.float())
             vc = F.linear(hs, self.v_combat.weight, self.v_combat.bias).squeeze(-1)
             vr = F.linear(hs, self.v_run.weight, self.v_run.bias).squeeze(-1)
+        if return_hs:
+            return vc, vr, hs
         return vc, vr
 
     def forward_packed(
-        self, x: torch.Tensor, e_priv: torch.Tensor, pb: PackedBatch, mode: str = "auto"
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self,
+        x: torch.Tensor,
+        e_priv: torch.Tensor,
+        pb: PackedBatch,
+        mode: str = "auto",
+        *,
+        return_hs: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         """在 `PackedBatch` 上执行 `forward`：每行先拼接其 honest residual stream
         （`x` `[N, D]`），再接其 PRIV token（`e_priv` `[Np, D]`），保持紧排。仅读取
         RUNCTX，因此最后一个 block 只在该位置计算 query 和 MLP。"""
@@ -1780,6 +1804,8 @@ class ValueModule(nn.Module):
             hs = self.norm(z0.float())
             vc = F.linear(hs, self.v_combat.weight, self.v_combat.bias).squeeze(-1)
             vr = F.linear(hs, self.v_run.weight, self.v_run.bias).squeeze(-1)
+        if return_hs:
+            return vc, vr, hs
         return vc, vr
 
 
@@ -2192,6 +2218,23 @@ class E2ENet(nn.Module):
         value = torch.where(b.is_combat, v_combat, v_run)
         return NetOut(logits, logp, v_combat, v_run, value)
 
+    def forward_with_vhs(
+        self, b: TokenBatch, *, bf16: bool | None = None
+    ) -> tuple[NetOut, torch.Tensor]:
+        """同 `forward`，额外返回 `ValueModule` 归一化隐藏态 `v_hs`（供训练期辅助头使用）。"""
+        with self._autocast(b.cat.device, bf16):
+            x, h = self.trunk(b)
+            logits = self._logits(h, b)
+            e_priv = self.embed(
+                b.pcat, b.pcont, b.psec, b.ppool_t, b.ppool_ok, b.ppool_cnt, priv=True
+            )
+            if self.cfg.valve:
+                x, e_priv = x.detach(), e_priv.detach()
+            v_combat, v_run, v_hs = self.value(x, b.pad, e_priv, b.ppad, return_hs=True)
+        logp = torch.log_softmax(logits.float(), dim=-1)
+        value = torch.where(b.is_combat, v_combat, v_run)
+        return NetOut(logits, logp, v_combat, v_run, value), v_hs
+
     def _trunk_packed(self, pb: PackedBatch, mode: str) -> tuple[torch.Tensor, torch.Tensor]:
         """在 `PackedBatch` 上执行 `trunk`：返回 `[N, D]` 的 residual stream 与 normed
         outputs，仅基于 honest token 字段计算（不读取任何 PRIV 字段）。"""
@@ -2360,6 +2403,29 @@ class E2ENet(nn.Module):
         logp = torch.log_softmax(logits.float(), dim=-1)
         value = torch.where(pb.is_combat, v_combat, v_run)
         return NetOut(logits, logp, v_combat, v_run, value)
+
+    def forward_packed_with_vhs(
+        self, pb: PackedBatch, *, bf16: bool | None = None, attn: str = "auto"
+    ) -> tuple[NetOut, torch.Tensor]:
+        """同 `forward_packed`，额外返回 `ValueModule` 归一化隐藏态 `v_hs`（供训练期辅助头使用）。"""
+        with self._autocast(pb.cat.device, bf16):
+            x, h = self._trunk_packed(pb, attn)
+            logits = self._logits_packed(h, pb)
+            e_priv = self.embed_packed(
+                pb.pcat,
+                pb.pcont,
+                pb.psec,
+                pb.ppool_tok,
+                pb.ppool_vid,
+                pb.ppool_wn,
+                priv=True,
+            )
+            if self.cfg.valve:
+                x, e_priv = x.detach(), e_priv.detach()
+            v_combat, v_run, v_hs = self.value.forward_packed(x, e_priv, pb, attn, return_hs=True)
+        logp = torch.log_softmax(logits.float(), dim=-1)
+        value = torch.where(pb.is_combat, v_combat, v_run)
+        return NetOut(logits, logp, v_combat, v_run, value), v_hs
 
     @torch.no_grad()
     def act_greedy(self, b: TokenBatch, *, bf16: bool | None = None) -> torch.Tensor:

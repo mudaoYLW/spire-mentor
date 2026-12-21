@@ -55,6 +55,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from . import algo as A
 from . import ckpt, rowstore
@@ -534,6 +535,7 @@ class Rank:
         self.loss_cfg = loss_cfg(cfg)
         self._packed: Any = None  # `_fwd_packed` 对应的 pre-pass 前向函数
         self._packed_train: Any = None  # `compile_update` 对应的训练前向/反向函数
+        self._packed_train_vhs: Any = None  # 启用训练期辅助头时的训练前向/反向函数（附带 v_hs）
         self._policy_packed: Any = None  # `_probe_kl` 对应的纯策略前向函数（跳过 PRIV 与 Value）
         self.params = [p for p in self.net.parameters() if p.requires_grad]
         # 蒸馏 teacher（`ScheduleCfg.distill_ckpt`）：作为普通属性挂载，绝不作为
@@ -541,6 +543,22 @@ class Rank:
         # 当指定 checkpoint 且 distill_source 为 "update" 时即加载（即使 lambda 为 0
         # 也会校验 sha）；但仅在 lambda > 0 时运行。使用 "acting" 时，learner 在
         # serving 阶段已对行打分（`tprob`），因此 rank 无需加载 teacher。
+        self._run_meta: dict[int, tuple[int, int, int]] = {}
+        self._run_aux_coef = float(getattr(cfg, "run_aux_coef", 0.0))
+        self.aux_head: torch.nn.Linear | None = None
+        self.aux_opt: torch.optim.AdamW | None = None
+        if self._run_aux_coef > 0.0:
+            self.aux_head = torch.nn.Linear(int(self.net.cfg.dim), 3).to(self.dev)
+            torch.nn.init.zeros_(self.aux_head.weight)
+            torch.nn.init.zeros_(self.aux_head.bias)
+            if init.get("aux_head") is not None:
+                self.aux_head.load_state_dict(init["aux_head"])
+            self.aux_opt = torch.optim.AdamW(
+                self.aux_head.parameters(),
+                lr=float(self.algo.cfg.base_lrs()["value"]),
+                weight_decay=float(cfg.weight_decay),
+                fused=(self.dev.type == "cuda"),
+            )
         self.distill: E2ENet | None = None
         self.distill_ids = np.zeros(0, np.int64)
         dc = self.algo.cfg
@@ -641,7 +659,12 @@ class Rank:
         it = int(job["it"])
         if a.clocks.it != it:
             raise RuntimeError(f"rank {self.rank}: AlgoState at iteration {a.clocks.it}, job {it}")
+        if job.get("run_meta"):
+            self._run_meta.update(job["run_meta"])
         dropped = a.hold.drop(job["drop_uids"]) if len(job["drop_uids"]) else 0
+        if len(job["drop_uids"]):
+            for du in job["drop_uids"].tolist():
+                self._run_meta.pop(int(du), None)
         sched = a.begin(int(job["n_collected"]), float(job["t_wall"]))
         table = a.join(job["fresh"])
         if not np.array_equal(table["ref"], job["refs"]):
@@ -658,6 +681,14 @@ class Rank:
                 res["held"], res["stats"]["held_pack_s"] = self._pack_held(
                     table, rows, job.get("owner")
                 )
+            # 清理已离开 HoldBack 的 run 元数据，避免内存增长。
+            if self._run_meta:
+                alive_uids = (
+                    set(np.unique(a.hold.cols["run_uid"]).tolist()) if len(a.hold) else set()
+                )
+                for uid in list(self._run_meta):
+                    if uid not in alive_uids:
+                        del self._run_meta[uid]
             del rows
         finally:
             try:
@@ -665,6 +696,24 @@ class Rank:
             except BufferError:  # 异常导致某个 view 仍存活；映射会随进程退出自动释放
                 pass
         return res
+
+    @staticmethod
+    def _run_aux_loss(
+        v_hs: torch.Tensor,
+        aux_head: torch.nn.Linear,
+        mask: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> tuple[torch.Tensor, int]:
+        """局外稠密辅助头损失（floor/48 MSE + reach_a2/reach_a3 BCE），返回 `(sum_loss, count)`。"""
+        cnt = int(mask.sum().item())
+        if cnt == 0:
+            return v_hs.new_zeros(()), 0
+        pred = aux_head(v_hs[mask].float())
+        tgt = targets[mask]
+        l_floor = 0.5 * ((pred[:, 0] - tgt[:, 0]) ** 2)
+        l_a2 = F.binary_cross_entropy_with_logits(pred[:, 1], tgt[:, 1], reduction="none")
+        l_a3 = F.binary_cross_entropy_with_logits(pred[:, 2], tgt[:, 2], reduction="none")
+        return (l_floor + 0.25 * l_a2 + 0.25 * l_a3).sum(), cnt
 
     def _pack_held(
         self, table: dict[str, np.ndarray], rows: Chunk, owner: int | None = None
@@ -695,7 +744,35 @@ class Rank:
         cfg, a, dev = self.cfg, self.algo, self.dev
         n = len(table["ref"])
         world, rank = self.world, self.rank
-        masks = a.returns(table, np.zeros(n))
+        seed_group = max(1, int(getattr(cfg, "seed_group", 1)))
+        run_uids = np.asarray(table["run_uid"], np.int64)
+        run_seeds = np.zeros(n, np.int64)
+        aux_valid = np.zeros(n, bool)
+        aux_tgt = np.zeros((n, 3), np.float32)
+        if self._run_meta and n:
+            u_uniq, u_inv = np.unique(run_uids, return_inverse=True)
+            s_u = np.zeros(len(u_uniq), np.int64)
+            v_u = np.zeros(len(u_uniq), bool)
+            t_u = np.zeros((len(u_uniq), 3), np.float32)
+            meta = self._run_meta
+            for ui, uid in enumerate(u_uniq.tolist()):
+                m = meta.get(uid)
+                if m is not None:
+                    sd, fl, ac = m
+                    s_u[ui] = sd
+                    v_u[ui] = True
+                    t_u[ui, 0] = min(float(fl), 48.0) / 48.0
+                    t_u[ui, 1] = 1.0 if ac >= 2 else 0.0
+                    t_u[ui, 2] = 1.0 if ac >= 3 else 0.0
+            run_seeds = s_u[u_inv]
+            aux_valid = v_u[u_inv]
+            aux_tgt = t_u[u_inv]
+        masks = a.returns(
+            table,
+            np.zeros(n),
+            seed_group=seed_group,
+            run_seeds=run_seeds if seed_group > 1 else None,
+        )
         trained_idx = np.flatnonzero(masks.trained)
         n_tok = np.asarray(table["n_tok"], np.int64)
         per_mb = int(cfg.strata_per_mb)
@@ -886,10 +963,24 @@ class Rank:
             nonfinite.append(f"log pi_prox (it {it})")
 
         # ── 回报、advantage 与学习率 ──
-        ret = a.returns(table, values_np)
+        ret = a.returns(
+            table,
+            values_np,
+            seed_group=seed_group,
+            run_seeds=run_seeds if seed_group > 1 else None,
+        )
         if not (np.array_equal(ret.trained, masks.trained) and np.array_equal(ret.pi, masks.pi)):
             raise RuntimeError("the loss masks moved with the values")
-        adv = a.normalize(table, ret)
+        sg_stats: dict[str, Any] | None = None
+        adv_rloo: np.ndarray | None = None
+        if seed_group > 1:
+            adv_rloo, sg_stats = A.seed_group_rloo(
+                table,
+                ret,
+                run_seeds,
+                alpha=float(getattr(cfg, "seed_group_alpha", -1.0)),
+            )
+        adv = a.normalize(table, ret, adv_override=adv_rloo)
         # `adv_filter`（GH #1538），在更新矩之后执行：低于阈值的行将去掉策略项
         # （"pi"）或整个移出 minibatch（"pi+v"）。`ret` 本身保持完整，供 hold-back、
         # probe 与统计使用。
@@ -925,6 +1016,9 @@ class Rank:
             else None
         )
         applied = A.set_lr(self.opt, sched.lr_frac)
+        if self.aux_opt is not None:
+            for g in self.aux_opt.param_groups:
+                g["lr"] = float(applied["value"])
         has_t = np.asarray(table["has_t"], bool)
         beta = sched.beta_rows(dt_all, comb_all)
         # `adv_filter_beta_rescale`：过滤会连同丢弃的行一并拿走其熵奖励（筛选实验中的
@@ -1052,11 +1146,25 @@ class Rank:
             return [rows_[i::k] for i in range(k)]
 
         compile_upd = bool(getattr(cfg, "compile_update", False)) and merged and dev.type == "cuda"
-        if compile_upd and self._packed_train is None:
-            self._packed_train = torch.compile(self.net.forward_packed, dynamic=True)
-        upd_fwd = (
-            self._packed_train if compile_upd else (self.net.forward_packed if merged else self.net)
-        )
+        want_vhs = self.aux_head is not None
+        if want_vhs:
+            if compile_upd and self._packed_train_vhs is None:
+                self._packed_train_vhs = torch.compile(
+                    self.net.forward_packed_with_vhs, dynamic=True
+                )
+            upd_fwd = (
+                self._packed_train_vhs
+                if compile_upd
+                else (self.net.forward_packed_with_vhs if merged else self.net.forward_with_vhs)
+            )
+        else:
+            if compile_upd and self._packed_train is None:
+                self._packed_train = torch.compile(self.net.forward_packed, dynamic=True)
+            upd_fwd = (
+                self._packed_train
+                if compile_upd
+                else (self.net.forward_packed if merged else self.net)
+            )
         build = self._packed_batch if merged else self._batch
         # 在 epoch 循环前于 CPU 端一次性校验全部训练行的 (n_classes, action)，
         # 彻底消除每个 micro-chunk 内 `ppo_losses` 的 `bool(bad.any())` CUDA 流同步。
@@ -1069,6 +1177,9 @@ class Rank:
                     " (a stored row needs 2 or more classes and an action among them)"
                 )
         prefetch_lr = not use_teacher and not distill_live
+        aux_loss_sum = 0.0
+        aux_rows_tot = 0
+        aux_ooc_mask = ret.trained & ~comb_all & aux_valid
         for epoch in range(int(cfg.epochs)):
             if not trained_idx.size or nonfinite:
                 break
@@ -1087,7 +1198,11 @@ class Rank:
                     continue
                 for idx in gs:
                     batch, lr_pre = next(batches)
-                    out = upd_fwd(batch)
+                    if want_vhs:
+                        out, v_hs = upd_fwd(batch)
+                    else:
+                        out = upd_fwd(batch)
+                        v_hs = None
                     lr_in = (
                         lr_pre if lr_pre is not None else loss_rows(idx, int(out.logits.shape[1]))
                     )
@@ -1101,12 +1216,27 @@ class Rank:
                         n_types=n_ct,
                         check_actions=False,
                     )
+                    tot_loss = lo.loss
+                    if self.aux_head is not None and v_hs is not None:
+                        am_np = aux_ooc_mask[idx]
+                        if am_np.any():
+                            al_sum, al_cnt = self._run_aux_loss(
+                                v_hs,
+                                self.aux_head,
+                                upload(am_np, dev).bool(),
+                                upload(aux_tgt[idx], dev),
+                            )
+                            tot_loss = tot_loss + (self._run_aux_coef / denom) * al_sum
+                            aux_loss_sum += float(al_sum.detach().item())
+                            aux_rows_tot += al_cnt
                     ls = self.loss_scale
-                    (lo.loss if ls is None else lo.loss * ls.scale).backward()
+                    (tot_loss if ls is None else tot_loss * ls.scale).backward()
                     for k, v in lo.stats.items():
                         acc[k] = acc[k] + v
                 if self.world == 1 and self.loss_scale is None:
                     gparams = [p for p in self.params if p.grad is not None]
+                    if self.aux_head is not None:
+                        gparams.extend(p for p in self.aux_head.parameters() if p.grad is not None)
                     gn = (
                         torch.nn.utils.clip_grad_norm_(gparams, float(cfg.grad_clip))
                         if gparams
@@ -1115,8 +1245,13 @@ class Rank:
                     if not bool(torch.isfinite(gn)):
                         nonfinite.append(f"gradient (it {it}, epoch {epoch})")
                         self.opt.zero_grad(set_to_none=True)
+                        if self.aux_opt is not None:
+                            self.aux_opt.zero_grad(set_to_none=True)
                         continue
                     self.opt.step()
+                    if self.aux_opt is not None:
+                        self.aux_opt.step()
+                        self.aux_opt.zero_grad(set_to_none=True)
                     gnorms.append(gn.detach())
                     self.opt.zero_grad(set_to_none=True)
                     steps += 1
@@ -1126,14 +1261,21 @@ class Rank:
                         unscaled = self.loss_scale.unscale(g)
                         if unscaled is None:  # fp16 溢出：跳过本步，不触发 NaN 中止
                             self.opt.zero_grad(set_to_none=True)
+                            if self.aux_opt is not None:
+                                self.aux_opt.zero_grad(set_to_none=True)
                             continue
                         g = unscaled
                     if not bool(torch.isfinite(g).all()):
                         nonfinite.append(f"gradient (it {it}, epoch {epoch})")
                         self.opt.zero_grad(set_to_none=True)
+                        if self.aux_opt is not None:
+                            self.aux_opt.zero_grad(set_to_none=True)
                         continue
                     self._set_grads(g)
                     gnorms.append(A.clip_and_step(self.opt, float(cfg.grad_clip)).detach())
+                    if self.aux_opt is not None:
+                        self.aux_opt.step()
+                        self.aux_opt.zero_grad(set_to_none=True)
                     self.opt.zero_grad(set_to_none=True)
                     steps += 1
             batches.close()
@@ -1143,6 +1285,122 @@ class Rank:
             if a.kl.stop(kl, sched, a.cfg):
                 stopped = True
                 break
+
+        # ── 轻量 OOC PPG 阶段（仅局外行、每 ppg_every 轮执行一次）──
+        ppg_stats: dict[str, Any] | None = None
+        ppg_every = int(getattr(cfg, "ppg_every", 0))
+        if (
+            ppg_every > 0
+            and it > 0
+            and (it % ppg_every == 0)
+            and sched.policy_on
+            and not nonfinite
+            and self.world == 1
+            and self.loss_scale is None
+        ):
+            ooc_idx = trained_idx[~comb_all[trained_idx]]
+            if len(ooc_idx) >= 256:
+                t_ppg = time.time()
+                ppg_ep = max(1, int(getattr(cfg, "ppg_epochs", 2)))
+                ppg_beta = float(getattr(cfg, "ppg_beta_clone", 1.0))
+                ppg_lr_scale = float(getattr(cfg, "ppg_lr_scale", 0.5))
+                ppg_mb = max(256, int(getattr(cfg, "ppg_minibatch", 8192)))
+                max_nc = int(nc_all[ooc_idx].max())
+                old_lp_ooc = torch.zeros((len(ooc_idx), max_nc), device=dev, dtype=torch.float32)
+                self.net.eval()
+                with torch.no_grad():
+                    for s0 in range(0, len(ooc_idx), step):
+                        s1 = min(len(ooc_idx), s0 + step)
+                        ci = ooc_idx[s0:s1]
+                        out_p = pre_run(pre_build(rows, ci))
+                        w_p = int(nc_all[ci].max())
+                        lg_p = out_p.logits[:, :w_p].float()
+                        cm_p = A.class_mask(upload(nc_all[ci], dev), w_p)
+                        lp_p = torch.log_softmax(lg_p.masked_fill(~cm_p, A.NEG), dim=-1)
+                        old_lp_ooc[s0:s1, :w_p] = torch.where(cm_p, lp_p, torch.zeros_like(lp_p))
+                self.net.train()
+                ppg_applied = A.set_lr(self.opt, sched.lr_frac * ppg_lr_scale)
+                if self.aux_opt is not None:
+                    for g in self.aux_opt.param_groups:
+                        g["lr"] = float(ppg_applied["value"])
+                rng_ppg = np.random.default_rng(int(cfg.seed) * 1_000_003 + it)
+                pv_sum = pkl_sum = paux_sum = 0.0
+                p_rows = p_aux_rows = p_steps = 0
+                for _pe in range(ppg_ep):
+                    perm = rng_ppg.permutation(len(ooc_idx))
+                    for m0 in range(0, len(perm), ppg_mb):
+                        loc = perm[m0 : m0 + ppg_mb]
+                        mb_len = float(len(loc))
+                        k_c = -(-len(loc) // chunk)
+                        loc_sorted = loc[np.argsort(n_tok[ooc_idx[loc]], kind="stable")]
+                        sub_locs = [loc_sorted[i::k_c] for i in range(k_c)] if k_c > 1 else [loc]
+                        for sl in sub_locs:
+                            ci = ooc_idx[sl]
+                            if want_vhs:
+                                out_p, v_hs_p = upd_fwd(build(rows, ci))
+                            else:
+                                out_p = upd_fwd(build(rows, ci))
+                                v_hs_p = None
+                            tgt_t = upload(target[ci], dev).float()
+                            vl_t = 0.5 * ((out_p.v_run.float() - tgt_t) ** 2).sum()
+                            w_t = int(nc_all[ci].max())
+                            lg_t = out_p.logits[:, :w_t].float()
+                            cm_t = A.class_mask(upload(nc_all[ci], dev), w_t)
+                            new_lp = torch.log_softmax(lg_t.masked_fill(~cm_t, A.NEG), dim=-1)
+                            new_lp_safe = torch.where(cm_t, new_lp, torch.zeros_like(new_lp))
+                            old_lp = torch.where(
+                                cm_t, old_lp_ooc[upload(sl, dev), :w_t], torch.zeros_like(new_lp)
+                            )
+                            old_p = torch.where(cm_t, old_lp.exp(), torch.zeros_like(old_lp))
+                            kl_t = (old_p * (old_lp - new_lp_safe)).sum(-1).sum()
+                            loss_p = (vl_t + ppg_beta * kl_t) / mb_len
+                            if self.aux_head is not None and v_hs_p is not None:
+                                am_p = aux_ooc_mask[ci]
+                                if am_p.any():
+                                    al_s, al_c = self._run_aux_loss(
+                                        v_hs_p,
+                                        self.aux_head,
+                                        upload(am_p, dev).bool(),
+                                        upload(aux_tgt[ci], dev),
+                                    )
+                                    loss_p = loss_p + (self._run_aux_coef / mb_len) * al_s
+                                    paux_sum += float(al_s.detach().item())
+                                    p_aux_rows += al_c
+                            loss_p.backward()
+                            pv_sum += float(vl_t.detach().item())
+                            pkl_sum += float(kl_t.detach().item())
+                            p_rows += len(ci)
+                        gparams = [p for p in self.params if p.grad is not None]
+                        if self.aux_head is not None:
+                            gparams.extend(
+                                p for p in self.aux_head.parameters() if p.grad is not None
+                            )
+                        gn_p = (
+                            torch.nn.utils.clip_grad_norm_(gparams, float(cfg.grad_clip))
+                            if gparams
+                            else torch.zeros((), device=dev)
+                        )
+                        if bool(torch.isfinite(gn_p)):
+                            self.opt.step()
+                            if self.aux_opt is not None:
+                                self.aux_opt.step()
+                            p_steps += 1
+                        self.opt.zero_grad(set_to_none=True)
+                        if self.aux_opt is not None:
+                            self.aux_opt.zero_grad(set_to_none=True)
+                A.set_lr(self.opt, sched.lr_frac)
+                if self.aux_opt is not None:
+                    for g in self.aux_opt.param_groups:
+                        g["lr"] = float(applied["value"])
+                ppg_stats = {
+                    "s": time.time() - t_ppg,
+                    "rows": len(ooc_idx),
+                    "epochs": ppg_ep,
+                    "steps": p_steps,
+                    "vloss": pv_sum / max(1, p_rows),
+                    "kl": pkl_sum / max(1, p_rows),
+                    "aux": paux_sum / max(1, p_aux_rows) if p_aux_rows else 0.0,
+                }
         update_s = time.time() - tu
         ent_mean = np.where(ent_c_np > 0, ent_s_np / np.maximum(ent_c_np, 1.0), np.nan)
         info = a.end(table, ret, probe_kl=kls[-1] if kls else None, entropy_per_type=ent_mean)
@@ -1200,6 +1458,16 @@ class Rank:
             stats["prepass_rows_served"] = int(served.sum())
         if diag is not None:
             stats["adv_diag"] = diag
+        if sg_stats is not None:
+            stats["seed_group"] = sg_stats
+        if self.aux_head is not None:
+            stats["run_aux"] = {
+                "loss": aux_loss_sum / max(1, aux_rows_tot) if aux_rows_tot else 0.0,
+                "rows": aux_rows_tot,
+                "coef": self._run_aux_coef,
+            }
+        if ppg_stats is not None:
+            stats["ppg"] = ppg_stats
         for k, v in means.items():
             if isinstance(v, np.ndarray):
                 if k not in ("n_pi_t", "n_v_t", "n_ks_t"):
@@ -1332,6 +1600,7 @@ class Rank:
             # 仅用于 fp16（`update_amp`）；bf16 或 fp32 恢复时忽略该项，
             # 而 fp16 恢复不含该项的状态时会从初始 scale 重新开始。
             "loss_scale": None if self.loss_scale is None else self.loss_scale.state(),
+            "aux_head": None if self.aux_head is None else self.aux_head.state_dict(),
             "algo": self.algo.to_dict(),
             "learner": job["learner_state"],
             "held": held_blob(job.get("held")),

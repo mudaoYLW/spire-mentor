@@ -435,6 +435,21 @@ class Cfg:
     # run（非战斗）行的 PPO policy loss 权重；1.0 表示与战斗行等权
     # （`algo.LossCfg.ooc_pi_weight`）。
     ooc_pi_weight: float = 1.0
+    # 同种子分组（RLOO/GRPO 控制变量，默认 1 = 关闭）：每 worker 将同一 run seed
+    # 连续分发给 `seed_group` 个槽位，HoldBack 等待兄弟对局收齐后，从局外策略 advantage
+    # 扣除留一法种子运气残差；`seed_group_alpha < 0` 时按批次最优 Cov/Var 自适应估计。
+    seed_group: int = 1
+    seed_group_alpha: float = -1.0
+    # 局外稠密辅助头权重（0 = 关闭）：训练期外挂在 `ValueModule` 归一化隐藏态上的零初始化
+    # 线性头（预测 final_floor/48、reach_a2、reach_a3），不改动 E2ENet 权重结构。
+    run_aux_coef: float = 0.0
+    # 轻量 OOC PPG 阶段（0 = 关闭）：每隔 `ppg_every` 轮在局外行上额外执行 `ppg_epochs`
+    # 轮 Critic + Aux + KL 锚定更新（`ppg_beta_clone`），提升 `ev_run` 且开销 < 2%。
+    ppg_every: int = 0
+    ppg_epochs: int = 2
+    ppg_beta_clone: float = 1.0
+    ppg_lr_scale: float = 0.5
+    ppg_minibatch: int = 8192
     grad_clip: float = 1.0
     weight_decay: float = 1e-4
     adv_decay: float = 5e-4
@@ -1264,7 +1279,7 @@ class Learner:
         self.lost_uids: list[int] = []
         # resume 时丢弃的 held 行数（`HoldBack.resume`），计入下一条 stats 行。
         self.held_lost = 0
-        opt_state = ema_state = loss_scale = None
+        opt_state = ema_state = loss_scale = aux_head = None
         saved_mix = None
         saved_forced = None
         saved_human = None
@@ -1285,6 +1300,7 @@ class Learner:
                 algo.lam_r = float(cfg.lam_r)
             net_ck, opt_state, ema_state = st["net"], st["opt"], st["ema"]
             loss_scale = st.get("loss_scale")  # None：非 fp16 更新或更早版本的 state
+            aux_head = st.get("aux_head")
             ls = st["learner"]
             self.decisions, self.runs_done = int(ls["decisions"]), int(ls["runs_done"])
             self.version, self.next_ref = int(ls["version"]), int(ls["next_ref"])
@@ -1479,6 +1495,7 @@ class Learner:
                     "opt": opt_state,
                     "ema": ema_state,
                     "loss_scale": loss_scale,
+                    "aux_head": aux_head,
                     "schema_sha256": SCHEMA_SHA256,
                     "vocab_sha256": self.stamps["vocab_sha256"],
                     "dtypes": list(DTYPE_NAMES),
@@ -1488,6 +1505,7 @@ class Learner:
         )
         self.gen = torch.Generator(device=self.dev_i)
         self.segs: dict[int, Seg] = {}
+        self._pending_run_meta: dict[int, tuple[int, int, int]] = {}
         self.n_new = 0
         self.n_dispatched = self.algo.clocks.it
         self.inflight: dict[str, Any] | None = None
@@ -1727,6 +1745,7 @@ class Learner:
             "distill_rare": self.distill_rare if self.distill_scorer is not None else None,
             "forced": dict(cfg.forced) if cfg.forced else None,
             "human": dict(cfg.human) if cfg.human else None,
+            "seed_group": max(1, int(cfg.seed_group)),
         }
 
     def start(self) -> None:
@@ -2372,6 +2391,11 @@ class Learner:
             st["practice"] += 1
             st["practice_cells"][str(e.get("cell"))] += 1
             return
+        self._pending_run_meta[int(seg.uid)] = (
+            int(e.get("seed", 0)),
+            int(e.get("floor", 0)),
+            int(e.get("act", 1)),
+        )
         self.runs_done += 1
         st["runs"] += 1
         st["run_ends"].append(e)
@@ -2516,6 +2540,12 @@ class Learner:
         self.held = held  # 剔除被 drop 掉的那些行
         src = RowRefs(chunks, ck, ci)
         c = self.n_dispatched
+        table_uids = set(np.unique(table["run_uid"]).tolist()) if len(table["run_uid"]) else set()
+        run_meta = {
+            uid: self._pending_run_meta.pop(uid)
+            for uid in list(self._pending_run_meta)
+            if uid in table_uids
+        }
         job: dict[str, Any] = {
             "it": c,
             "n_collected": self.n_new,
@@ -2523,6 +2553,7 @@ class Learner:
             "fresh": fresh,
             "refs": refs,
             "drop_uids": np.asarray(drop, np.int64),
+            "run_meta": run_meta,
             "stamps": self.stamps,
             "pack_held": True,  # 由 rank 0 拷贝其 hold-back 保留的行（`_land_held`）
             "owner": os.getpid(),  # 用于命名 rank 0 产出的 held 共享内存块（`rowstore.shm_name`）

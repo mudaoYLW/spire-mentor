@@ -304,6 +304,8 @@ def compute_returns(
     lam_c: float = LAM_C,
     lam_r: float = LAM_R,
     hold_iters: int = HOLD_ITERS,
+    seed_group: int = 1,
+    run_seeds: np.ndarray | None = None,
 ) -> Returns:
     """在单次迭代的 table 上计算双链 GAE（γ = 1，见模块文档字符串）。
 
@@ -311,7 +313,10 @@ def compute_returns(
     则读取 ``age`` / ``waited`` / ``carried``（由 `HoldBack.join` 添加；新行
     的 age 为 0）。一条 run 行参与训练当且仅当其所在 run 在本 table 中结束，或
     其 age 至少达到 ``hold_iters``（0 表示不启用 hold-back：run 行像 combat 行
-    一样直接截断）。``waited`` 仅用于计算 ``overdue``。
+    一样直接截断）。启用同种子分组（``seed_group > 1`` 且传入 ``run_seeds``）时，
+    已结束的完整对局会继续暂存至同种子已结束局数达到 ``seed_group`` 或该局最大
+    ``age >= hold_iters``，从而消除异步起止带来的幸存者偏差。``waited`` 仅用于
+    计算 ``overdue``。
     当 table 格式非法时抛出 ValueError：存在重复的 (run_uid, t)、bootstrap 或
     done 行不在所在 run 末尾、carried 行为 combat 或 bootstrap 行、包含新行的
     run 既无终态也无 bootstrap 行，或被用到的 value / reward 存在非有限值。
@@ -378,7 +383,8 @@ def compute_returns(
     has_fresh = np.logical_or.reduceat(~k_, starts)
     _bad((open_run & has_fresh)[rid] & last, "new rows but neither a terminal nor a bootstrap row")
     dorm = open_run[rid]  # 仅有暂存行且无结尾：无需计算
-    ended = (end_term | (end_boot & d_[ends]))[rid]
+    run_ended = end_term | (end_boot & d_[ends])
+    ended = run_ended[rid]
 
     cn = c_ & ~b_  # combat 链节点
     rn = ~c_ & ~b_ & ~dorm  # run 链节点
@@ -429,7 +435,24 @@ def compute_returns(
     cut_end[rp[~hq]] = b_[e_end]
     bw_s = _scan(cut_end, nxt, mult)
 
-    release = ended | (g_ >= hold_iters)
+    if int(seed_group) > 1 and run_seeds is not None:
+        rs_ = np.asarray(run_seeds, np.int64)[order]
+        run_seed_val = rs_[ends]
+        run_max_age = np.maximum.reduceat(g_, starts)
+        ended_full = run_ended & (run_seed_val > 0)
+        if ended_full.any():
+            _, inv_s, cnt_s = np.unique(
+                run_seed_val[ended_full], return_inverse=True, return_counts=True
+            )
+            grp_ready = np.ones(len(starts), bool)
+            grp_ready[ended_full] = (cnt_s[inv_s] >= int(seed_group)) | (
+                run_max_age[ended_full] >= hold_iters
+            )
+            release = (ended & grp_ready[rid]) | (g_ >= hold_iters)
+        else:
+            release = ended | (g_ >= hold_iters)
+    else:
+        release = ended | (g_ >= hold_iters)
     trained = cn | (rn & release)
     held = (rn & ~release) | dorm
     adv_s = np.where(trained, adv_s, np.nan)
@@ -455,6 +478,94 @@ def compute_returns(
         succ=back(succ_s),
         order=order,
     )
+
+
+def seed_group_rloo(
+    table: Mapping[str, Any],
+    ret: Returns,
+    run_seeds: np.ndarray,
+    *,
+    alpha: float = -1.0,
+) -> tuple[np.ndarray, dict[str, float | int]]:
+    """同种子留一法控制变量（RLOO Control Variate，不改变 `ret.target`）：
+    对本轮同种子一起释放的多局完整对局，以其余同种子兄弟对局在起点处的 GAE 残差
+    均值 `delta_{s,-u}` 估计种子运气偏置，并从局外策略 advantage 中减去 `alpha * delta`。
+    `alpha < 0` 时按本批次最优控制变量公式 `clip(Cov / Var, 0, 1)` 自适应估计。"""
+    comb = _col(table, "is_combat", bool)
+    seeds = np.asarray(run_seeds, np.int64)
+    ooc_tr = np.asarray(ret.trained, bool) & ~comb & (seeds > 0)
+    empty_stats: dict[str, float | int] = {
+        "groups": 0,
+        "runs": 0,
+        "rows": 0,
+        "corr": 0.0,
+        "alpha": 0.0,
+        "var_red": 0.0,
+    }
+    if not ooc_tr.any():
+        return ret.adv, empty_stats
+
+    run_uid = _col(table, "run_uid", np.int64)
+    t_col = _col(table, "t", np.int64)
+    idx = np.flatnonzero(ooc_tr)
+    # 按 (run_uid, t) 排序以精确取出每局最早的 OOC 行（起点残差）及同局行切片。
+    ord_i = idx[np.lexsort((t_col[idx], run_uid[idx]))]
+    u_ord = run_uid[ord_i]
+    first = np.ones(len(ord_i), bool)
+    first[1:] = u_ord[1:] != u_ord[:-1]
+    u_starts = np.flatnonzero(first)
+    u_ends = np.append(u_starts[1:], len(ord_i))
+    u_first_row = ord_i[u_starts]
+    u_seed = seeds[u_first_row]
+    u_res = ret.adv[u_first_row]
+
+    by_seed: dict[int, list[int]] = {}
+    for k, s in enumerate(u_seed.tolist()):
+        by_seed.setdefault(s, []).append(k)
+
+    cv = np.zeros(len(ret.adv), np.float64)
+    matched = np.zeros(len(ret.adv), bool)
+    n_groups = 0
+    n_runs = 0
+    for ks in by_seed.values():
+        m = len(ks)
+        if m < 2:
+            continue
+        n_groups += 1
+        n_runs += m
+        total = sum(float(u_res[k]) for k in ks)
+        denom = float(m - 1)
+        for k in ks:
+            delta_loo = (total - float(u_res[k])) / denom
+            rows_k = ord_i[u_starts[k] : u_ends[k]]
+            cv[rows_k] = delta_loo
+            matched[rows_k] = True
+
+    n_rows = int(matched.sum())
+    if n_rows < 2:
+        return ret.adv, empty_stats
+
+    x = cv[matched]
+    y = ret.adv[matched]
+    vx = float(np.var(x))
+    vy = float(np.var(y))
+    cov = float(np.mean((x - x.mean()) * (y - y.mean())))
+    corr = cov / math.sqrt(vx * vy) if (vx > 1e-12 and vy > 1e-12) else 0.0
+    if alpha < 0.0:
+        alpha_used = float(np.clip(cov / max(vx, 1e-12), 0.0, 1.0)) if vx > 1e-12 else 0.0
+    else:
+        alpha_used = float(alpha)
+    adj = ret.adv.copy()
+    adj[matched] = y - alpha_used * x
+    var_red = 1.0 - float(np.var(adj[matched])) / max(vy, 1e-12) if vy > 1e-12 else 0.0
+    return adj, {
+        "groups": n_groups,
+        "runs": n_runs,
+        "rows": n_rows,
+        "corr": corr,
+        "alpha": alpha_used,
+        "var_red": var_red,
+    }
 
 
 #: `Cfg.adv_filter` 的可选模式。
@@ -596,6 +707,21 @@ class HoldBack:
         idx = order[kp]
         new = {k: np.asarray(v)[idx] for k, v in table.items()}
         new["reward"] = folded
+        # 若某局已结束的对局因等待同种子兄弟而继续暂存，将其最后一条保留 OOC 行标记为
+        # done=True（其 folded reward 已折叠终局奖励），下轮可精确复现终局 GAE 与目标。
+        done_s = _col(table, "done", bool)[order]
+        last_s = np.ones(n, bool)
+        last_s[:-1] = run_s[:-1] != run_s[1:]
+        rid_s = np.cumsum(first) - 1
+        run_term = (done_s & ~boot_s)[last_s]
+        if run_term.any():
+            kept_rid = rid_s[kp]
+            kept_last = np.ones(len(kp), bool)
+            kept_last[:-1] = kept_rid[:-1] != kept_rid[1:]
+            mark = kept_last & run_term[kept_rid]
+            if mark.any():
+                new["done"] = np.asarray(new["done"], bool).copy()
+                new["done"][mark] = True
         age = _col(table, "age", np.int64, default=0)[idx]
         new["age"] = age + np.where(np.asarray(ret.dormant, bool)[idx], 0, 1)
         new["waited"] = _col(table, "waited", np.int64, default=0)[idx] + 1
@@ -1582,21 +1708,43 @@ class AlgoState:
     def join(self, fresh: Mapping[str, Any]) -> dict[str, np.ndarray]:
         return self.hold.join(fresh)
 
-    def returns(self, table: Mapping[str, Any], values: np.ndarray) -> Returns:
+    def returns(
+        self,
+        table: Mapping[str, Any],
+        values: np.ndarray,
+        *,
+        seed_group: int = 1,
+        run_seeds: np.ndarray | None = None,
+    ) -> Returns:
         return compute_returns(
-            table, values, lam_c=self.lam_c, lam_r=self.lam_r, hold_iters=self.hold.hold_iters
+            table,
+            values,
+            lam_c=self.lam_c,
+            lam_r=self.lam_r,
+            hold_iters=self.hold.hold_iters,
+            seed_group=seed_group,
+            run_seeds=run_seeds,
         )
 
-    def normalize(self, table: Mapping[str, Any], ret: Returns) -> np.ndarray:
+    def normalize(
+        self,
+        table: Mapping[str, Any],
+        ret: Returns,
+        *,
+        adv_override: np.ndarray | None = None,
+    ) -> np.ndarray:
         """计算 ``ret.pi`` 行的归一化 advantage（其余为 NaN），并更新一次矩统计。
 
         使用行的 ``is_combat`` 为尚在预热期的决策类型选择对应大类池（见 `AdvNorm`）。
+        若传入 ``adv_override``（例如同种子 RLOO 减方差后的策略 advantage），则以其
+        替代 ``ret.adv`` 进行归一化，同时保持 ``ret.target`` 不变。
         """
         if self._normalized:
             raise RuntimeError("normalize() runs once per iteration")
         self._normalized = True
+        adv_in = ret.adv if adv_override is None else adv_override
         return self.adv.update_normalize(
-            ret.adv, _col(table, "dtype", np.int64), ret.pi, _col(table, "is_combat", bool)
+            adv_in, _col(table, "dtype", np.int64), ret.pi, _col(table, "is_combat", bool)
         )
 
     def filter_rows(self, ret: Returns, frac: float) -> tuple[np.ndarray, float]:

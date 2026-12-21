@@ -301,6 +301,17 @@ def _seeds(cfg: dict[str, Any], wid: int, slot: int) -> Iterator[int]:
         n += 1
 
 
+def _group_seeds(cfg: dict[str, Any], wid: int, group: int) -> Iterator[int]:
+    """在同一 worker 内按 `group` 份连续分发相同 run seed（同种子分组 RLOO/GRPO），
+    所有槽位共享该迭代器以零等待同步起局。"""
+    n = 0
+    while True:
+        s = run_seed(cfg, wid, 0, n)
+        for _ in range(group):
+            yield s
+        n += 1
+
+
 def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
     import faulthandler
 
@@ -383,13 +394,15 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
     def now() -> int:
         return clock["decisions"]
 
+    seed_group = max(1, int(cfg.get("seed_group", 1)))
+    shared_seeds = _group_seeds(cfg, wid, seed_group) if seed_group > 1 else None
     slots = [
         Slot(
             wid,
             k,
             SegmentSource(
                 queues,
-                _seeds(cfg, wid, k),
+                shared_seeds if shared_seeds is not None else _seeds(cfg, wid, k),
                 n_slots=n_envs,
                 cfg=env_cfg,
                 clock=now,
