@@ -612,3 +612,15 @@
      - **🔴 P0 显存逼近硬 OOM（`39,889 / 40,960 MiB`）**：`launch_a10.sh` 漏配 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`（碎片多占 `5–8 GiB`），叠加未交错 `fwd_chunk=8192` prepass 与 `update_chunk=3072` 边界跳变；修复补齐 `expandable_segments:True` + `--fwd-chunk 4096` + `--update-chunk 2560` + `--pack-threads 2` + `--state-every 4000000` + prepass 交错切片，将显存压回 `~25–28 GiB`（留足 `13–16 GiB` 裕量）。
      - **🟠 P1 `ent_ooc=0.035` 对 1.0B 权重过热**：14.4% OOC 行贡献 49.6% 总熵奖推高 `REST (0.221→0.348) / BOSS_RELIC (+120%) / CARD_REWARD (+29%)`，回调为 `ent_ooc=[0.015, 0.008]`、`ent_combat=[0.006, 0.002]`。
      - **🟠 P1 仅局外 PPG 引发战斗侧无锚定漂移（PPG #2 后 `is_tails` 截断率 `2.79×`）**：升级为**双锚定 PPG**（`--ppg-combat-anchor 12288` 混入分层战斗行同步施加 `KL_combat` 锚定 + `policy_only` 快照 + PPG 后复测 `probe_kl_after`），并顺手补齐 `aux_opt` 持久化、消除 `_run_aux_loss` 每 chunk `.item()` 同步、`algo.py` 组级安全阀 `grp_max_age` 与 `actors.py` 续训种子步长。
+
+### GR-A10 `50M` 里程碑盲测、10 路深度审计 #6 与方案 1（`698731e` 冲万速 + 双 Boss 专项复训）上线（2026-12-21 13:50Z–14:27Z）
+
+- **1. 10 路只读深度审计 #6（`it 1..147 / 38.55M`，5 路健康 + 5 路零换硬件提速）核心结论**：
+  - **健康体检**：热修后 98 轮 `0` OOM / `0` 报错 / `0` F9 / VRAM 锁死 `27.07 GiB`（`13.56 GiB` 自由裕量）；同种子 RLOO 99.998% 4/4 成组、`corr=0.247 / var_red=6.33%` 零衰减；`run_aux_coef=0.15` 丝滑收敛至 `0.128`；但实测 12 周期双锚定 PPG 的跨轮样本外 `ev_run` 增益为 `0`（`+0.0041, t=+0.36`，局外行本身已占 PPO `vloss` 76.9%），且三幕双 Boss 占总败场 **`54.3%`**（第二 Boss `39.0%`）却仅占 `8.7%` 训练决策，近期一二幕精英贪死率微升（`24.5% → 31.3%`）。
+  - **零换硬件双墙物理分析**：A100 已被 400W TDP（70% HBM 搬运受限）顶死，6c/12t Xeon 活态 CPU 达 `1,061%/1,200%`（硬地板 `~11.8–12.5k dec/s`）；证伪 `--prepass-reuse true`（关 `serve_policy_only` 拖慢 `collect_s` + `staleness=1` 炸 KL）、`--update-amp fp16` 与当前低胜率开 `--adv-filter pi+v`。
+- **2. `GR-A10 50M` 全量 A10 DEV-1000 盲测（`pinned_d0000050090960_milestone.pt`，`r=3` 贪心，A100 原地各 3 分钟，`0` 异常、`caps {}`）**：
+  - **`50M ema0996`**：**`289 / 1000 = 28.90%`（`+2.30pp` vs `0M 26.60%`，Wilson `[26.18%, 31.79%]`）**，`A9-est 60.40%`，三幕第二 Boss 转化率大涨 **`+4.95pp`（`42.9% → 47.85%`：`TEST_SUBJECT 50.5% (+7.5pp)`、`QUEEN 44.2% (+6.6pp)`、`AEONGLASS 49.0%`）**，三幕死亡 `525 → 486 (-39)`，`190s`；
+  - **`50M ema0990`（低滞后，85% 新 A10 权重）**：**`290 / 1000 = 29.00%`（`+2.40pp` vs `0M`，Wilson `[26.27%, 31.89%]`）**，`A9-est 60.50%`，三幕死亡进一步降至 **`459 (-66)`**，首 Boss `AEONGLASS 87.7% (+3.9pp)` / `TEST_SUBJECT 83.0% (+4.1pp)`，**进第二 Boss 留药水已明显学出（`QUEEN 1.07→1.35` 胜率 `37.6%→47.4% [+9.8pp]`、`TEST_SUBJECT 0.94→1.37` 胜率 `43.0%→47.4%`）**，同期一二幕贪死 `209 → 251` 印证 Agent 1 预警，`192s`。
+- **3. 方案 1 正式热切上线（`698731e`，`186 passed` + A100 CUDA BF16 X-B 实机全绿，从 `50.62M state.pt` 无损 `--resume`）**：
+  - **阶梯一无损提速包**：Prepass 死 `held` 行位精确剪枝（~50.5k 行）、合并 `absorb()` 单次 H2D 上传、BF16 残差流（砍 `-10%` HBM 搬运）、`_SmallBagGemmBwd` BF16 非原子 `scatter_`、跳过死 `out.logp`、`_combat_lut` 替代每 chunk `torch.isin`，配合 `--ppg-every 0` + `--iter-decisions 393216 --minibatch 16384` + `--fwd-chunk 8192 --update-chunk 3300` + `--serve-min-workers 5 --serve-coalesce-ms 6.0` + `--pack-threads 2 --state-every 4000000`；
+  - **阶梯三 `2.3×` 双 Boss 样本效率包**：`--practice true --practice-mix '{"share":0.10,"boss":1.0,"boss_mix":{"BOSS_ACT3_DOUBLE":1.0},"fail_weight":2.0}'`（`8/72 = 18×4` 精准对齐 `seed_group=4`），温和回调防锁死熵 `ent_combat=[0.008, 0.002], ent_ooc=[0.022, 0.010]`。
