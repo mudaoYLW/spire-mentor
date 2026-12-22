@@ -109,11 +109,17 @@ def arm_name(req: Mapping[str, Any], state_sha256: str, stack: str = "") -> str:
 
 def stack_id(pin: str | None, device: str, policy: str) -> str:
     """8 hex characters over what `evaluate` writes into an arm's config besides
-    the checkpoint: the checkout's HEAD and dirty flag, the pin, device, policy."""
+    the checkpoint: the checkout's HEAD and dirty flag, the pin, device, policy,
+    and active ascension / eval-loops env overrides."""
     from .evaluate import git_head
 
     sha, dirty = git_head()
-    text = f"{sha}|{int(dirty)}|{pin or '-'}|{device}|{policy}"
+    parts = [sha, str(int(dirty)), pin or "-", device, policy]
+    for k in ("STS2_E2E_ASCENSION", "STS2_E2E_EVAL_LOOPS"):
+        v = os.environ.get(k, "")
+        if v != "":
+            parts.append(f"{k}={v}")
+    text = "|".join(parts)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
 

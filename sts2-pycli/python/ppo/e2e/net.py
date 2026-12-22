@@ -2984,6 +2984,9 @@ class TokenizerRows:
     def begin_run(self, seed: int | None = None) -> None:
         self.tokens.clear_cache()
 
+    def end_run(self, key: int | None = None) -> None:
+        self.tokens.clear_cache(key)
+
     def __call__(self, d: Any) -> dict[str, np.ndarray]:
         tk = self.tokens.encode(d, rare=self.rare, priv=False)
         return self.tokens.row_batch([tk], run_uid=[d.run_uid], t=[d.row])
@@ -3045,6 +3048,12 @@ class StudentPolicy:
         begin = getattr(self.encode_row, "begin_run", None)
         if begin is not None:
             begin(seed)
+
+    def end_run(self, key: int | None = None) -> None:
+        """每局结束后调用（`ppo.e2e.evaluate`）：仅驱逐本局对应 `rm` 键的缓存条目。"""
+        end = getattr(self.encode_row, "end_run", None)
+        if end is not None:
+            end(key)
 
     @torch.no_grad()
     def act(self, rb: Mapping[str, np.ndarray]) -> list[int]:

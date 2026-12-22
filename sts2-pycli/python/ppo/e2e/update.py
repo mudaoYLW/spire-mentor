@@ -543,23 +543,35 @@ class Rank:
         # 当指定 checkpoint 且 distill_source 为 "update" 时即加载（即使 lambda 为 0
         # 也会校验 sha）；但仅在 lambda > 0 时运行。使用 "acting" 时，learner 在
         # serving 阶段已对行打分（`tprob`），因此 rank 无需加载 teacher。
-        self._run_meta: dict[int, tuple[int, int, int]] = {}
+        self._run_meta: dict[int, tuple[int, ...]] = {}
         self._run_aux_coef = float(getattr(cfg, "run_aux_coef", 0.0))
+        self._aux_mode = str(getattr(cfg, "run_aux_mode", "legacy"))
+        if self._aux_mode not in ("legacy", "a3"):
+            raise ValueError(f"run_aux_mode {self._aux_mode!r}: expected 'legacy' or 'a3'")
+        self._resumed_cold = bool(init.get("opt") is not None)
         self.aux_head: torch.nn.Linear | None = None
         self.aux_opt: torch.optim.AdamW | None = None
         if self._run_aux_coef > 0.0:
             self.aux_head = torch.nn.Linear(int(self.net.cfg.dim), 3).to(self.dev)
             torch.nn.init.zeros_(self.aux_head.weight)
             torch.nn.init.zeros_(self.aux_head.bias)
-            if init.get("aux_head") is not None:
+            saved_aux_mode = str(init.get("run_aux_mode", "legacy"))
+            same_mode = saved_aux_mode == self._aux_mode
+            if init.get("aux_head") is not None and same_mode:
                 self.aux_head.load_state_dict(init["aux_head"])
+            elif init.get("aux_head") is not None and not same_mode and rank == 0:
+                print(
+                    f"[e2e] run_aux_mode changed ({saved_aux_mode} -> {self._aux_mode}); "
+                    "resetting aux_head to zeros",
+                    flush=True,
+                )
             self.aux_opt = torch.optim.AdamW(
                 self.aux_head.parameters(),
                 lr=float(self.algo.cfg.base_lrs()["value"]),
                 weight_decay=float(cfg.weight_decay),
                 fused=(self.dev.type == "cuda"),
             )
-            if init.get("aux_opt") is not None:
+            if init.get("aux_opt") is not None and same_mode:
                 self.aux_opt.load_state_dict(init["aux_opt"])
                 for g in self.aux_opt.param_groups:
                     g["weight_decay"] = float(cfg.weight_decay)
@@ -766,12 +778,21 @@ class Rank:
             for ui, uid in enumerate(u_uniq.tolist()):
                 m = meta.get(uid)
                 if m is not None:
-                    sd, fl, ac = m
+                    if len(m) >= 6:
+                        sd, fl, ac, bs, rb2, wn = m[:6]
+                    else:
+                        sd, fl, ac = m[:3]
+                        bs, rb2, wn = 0, 0, 0
                     s_u[ui] = sd
                     v_u[ui] = True
-                    t_u[ui, 0] = min(float(fl), 48.0) / 48.0
-                    t_u[ui, 1] = 1.0 if ac >= 2 else 0.0
-                    t_u[ui, 2] = 1.0 if ac >= 3 else 0.0
+                    if self._aux_mode == "a3":
+                        t_u[ui, 0] = min(float(bs), 4.0) / 4.0
+                        t_u[ui, 1] = 1.0 if rb2 else 0.0
+                        t_u[ui, 2] = 1.0 if wn else 0.0
+                    else:
+                        t_u[ui, 0] = min(float(fl), 48.0) / 48.0
+                        t_u[ui, 1] = 1.0 if ac >= 2 else 0.0
+                        t_u[ui, 2] = 1.0 if ac >= 3 else 0.0
             run_seeds = s_u[u_inv]
             aux_valid = v_u[u_inv]
             aux_tgt = t_u[u_inv]
@@ -1104,6 +1125,30 @@ class Rank:
         d_lam = float(dcfg.distill_lambda)
         distill_s = 0.0
         distill_rows = 0
+        cold_ooc_skip = False
+        if self._resumed_cold:
+            self._resumed_cold = False
+            ooc_tr = ret.trained & ~comb_all
+            n_ooc_tr = int(ooc_tr.sum())
+            age_col = np.asarray(table["age"], np.int64) if "age" in table else None
+            max_ooc_age = (
+                int(age_col[ooc_tr].max()) if (age_col is not None and n_ooc_tr > 0) else 0
+            )
+            # 冷启续训首轮仅捕获少量全早死一幕局（<5% 训练行且 age==0），跳过该轮 OOC V_run 与
+            # aux_head 更新，避免早死选择偏差冲击 Critic（战斗 Critic 与策略仍照常更新）。
+            if (
+                n_ooc_tr > 0
+                and n_ooc_tr < max(1, int(0.05 * len(trained_idx)))
+                and max_ooc_age == 0
+            ):
+                cold_ooc_skip = True
+                if rank == 0:
+                    print(
+                        f"[e2e] cold-resume iter {it}: skipping OOC V_run/aux shock "
+                        f"({n_ooc_tr}/{len(trained_idx)} early-death OOC rows, age=0)",
+                        flush=True,
+                    )
+        v_train_mask = (ret.trained & comb_all) if cold_ooc_skip else ret.trained
 
         def loss_rows(idx: np.ndarray, width: int) -> A.LossRows:
             nonlocal distill_s, distill_rows
@@ -1141,7 +1186,7 @@ class Rank:
                 adv=adv[idx],
                 target=target[idx],
                 pi=pi_rows[idx],
-                v=ret.trained[idx],
+                v=v_train_mask[idx],
                 beta=beta[idx],
                 ks=ks_i,
                 dtype=ct_all[idx],  # 仅用于统计分桶；loss 本身不读取类型
@@ -1215,10 +1260,10 @@ class Rank:
                     f"row {bi}: n_classes {int(nc_all[bi])}, action {int(act_all[bi])}"
                     " (a stored row needs 2 or more classes and an action among them)"
                 )
-        prefetch_lr = not use_teacher and not distill_live
+        prefetch_lr = not use_teacher and not (distill_live and bool(d_sel_all.any()))
         aux_loss_acc = torch.zeros((), device=dev)
         aux_rows_tot = 0
-        aux_ooc_mask = ret.trained & ~comb_all & aux_valid
+        aux_ooc_mask = np.zeros(n, bool) if cold_ooc_skip else (ret.trained & ~comb_all & aux_valid)
         for epoch in range(int(cfg.epochs)):
             if not trained_idx.size or nonfinite:
                 break
@@ -1732,6 +1777,7 @@ class Rank:
             "loss_scale": None if self.loss_scale is None else self.loss_scale.state(),
             "aux_head": None if self.aux_head is None else self.aux_head.state_dict(),
             "aux_opt": None if self.aux_opt is None else self.aux_opt.state_dict(),
+            "run_aux_mode": self._aux_mode,
             "algo": self.algo.to_dict(),
             "learner": job["learner_state"],
             "held": held_blob(job.get("held")),

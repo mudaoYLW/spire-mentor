@@ -650,3 +650,62 @@ def test_a_bad_decision_costs_only_its_own_run_in_a_batch(monkeypatch):
     assert done[0][1]["outcome"] == "error" and "tokenize differently" in done[0][1]["error"]
     assert sorted(g.seed for g in pl._games) == [1, 3]
     assert all(g.decisions == 1 for g in pl._games)
+
+
+def test_batched_player_uses_per_run_end_run_eviction(monkeypatch):
+    """When policy implements end_run(rm_id), opening additional concurrent games
+    must NOT call begin_run() to wipe other live games' caches, and ending/erroring
+    a game must evict only its own id(rm)."""
+    monkeypatch.setattr(E, "eval_stamps", lambda: {})
+
+    class Env:
+        def __init__(self, seed):
+            self.seed = seed
+            self.rm = SimpleNamespace(seed=seed)
+
+        def reset(self):
+            return SimpleNamespace(members=[[0], [1]], seed=self.seed)
+
+        def step(self, choice):
+            if self.seed == 2:
+                raise RuntimeError("boom")
+            return self.reset()
+
+    begins: list[int] = []
+    evicted: list[int] = []
+
+    class Policy:
+        def begin_run(self, seed):
+            begins.append(seed)
+
+        def end_run(self, key):
+            evicted.append(key)
+
+        def act_decisions(self, decisions):
+            return [0] * len(decisions)
+
+    pl = E.Player.__new__(E.Player)
+    pl.policy_spec, pl.make_env, pl.policy, pl.sink = "fake", Env, Policy(), None
+    pl._games, pl._done = [], []
+    monkeypatch.setattr(E, "BossTracker", lambda: SimpleNamespace(observe=lambda rm: None))
+    for s in (1, 2, 3):
+        pl.start(s)
+    rm2_id = id(pl._games[1].env.rm)
+    # begin_run called ONLY on the first game (empty pool), never wiping concurrent games
+    assert begins == [1]
+    done = pl.advance()
+    assert [seed for seed, _ in done] == [2]
+    assert evicted == [rm2_id]
+
+
+def test_eval_runner_stack_id_tracks_ascension_and_loops(monkeypatch):
+    from ppo.e2e import eval_runner as R
+
+    monkeypatch.delenv("STS2_E2E_ASCENSION", raising=False)
+    monkeypatch.delenv("STS2_E2E_EVAL_LOOPS", raising=False)
+    base = R.stack_id("/pin", "cpu", R.DEFAULT_POLICY)
+    monkeypatch.setenv("STS2_E2E_ASCENSION", "10")
+    s_a10 = R.stack_id("/pin", "cpu", R.DEFAULT_POLICY)
+    monkeypatch.setenv("STS2_E2E_EVAL_LOOPS", "4")
+    s_a10_r4 = R.stack_id("/pin", "cpu", R.DEFAULT_POLICY)
+    assert len({base, s_a10, s_a10_r4}) == 3

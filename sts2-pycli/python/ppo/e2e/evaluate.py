@@ -563,10 +563,21 @@ class Player:
 
     def _open(self, seed: int) -> _Game:
         begin = getattr(self.policy, "begin_run", None)
-        if begin is not None:
+        end = getattr(self.policy, "end_run", None)
+        # 若策略支持按局驱逐（end_run），多局并发时仅在空池首局调用 begin_run，
+        # 避免全局清缓存误伤同 worker 中其他正在进行的对局（_STATIC/_MEMO）。
+        if begin is not None and (end is None or not self._games):
             begin(seed)
         env = self.make_env(seed)
         return _Game(seed, env, BossTracker(), env.reset())
+
+    def _evict(self, g: _Game) -> None:
+        end = getattr(self.policy, "end_run", None)
+        if end is None:
+            return
+        rm = getattr(g.env, "rm", None)
+        if rm is not None:
+            end(id(rm))
 
     @staticmethod
     def _step(g: _Game, choice: Any) -> None:
@@ -603,6 +614,7 @@ class Player:
                 except BaseException as e:
                     if isinstance(e, (KeyboardInterrupt, SystemExit)):
                         raise
+                    self._evict(g)
                     done.append((g.seed, self._error(g.seed)))
                     continue
             try:
@@ -610,6 +622,7 @@ class Player:
             except BaseException as e:
                 if isinstance(e, (KeyboardInterrupt, SystemExit)):
                     raise
+                self._evict(g)
                 done.append((g.seed, self._error(g.seed)))
         self._games = []
         if not live:
@@ -631,6 +644,7 @@ class Player:
                 except BaseException as e1:
                     if isinstance(e1, (KeyboardInterrupt, SystemExit)):
                         raise
+                    self._evict(g)
                     done.append((g.seed, self._error(g.seed)))
                     continue
                 ok.append(g)
@@ -643,6 +657,7 @@ class Player:
             except BaseException as e:
                 if isinstance(e, (KeyboardInterrupt, SystemExit)):
                     raise
+                self._evict(g)
                 done.append((g.seed, self._error(g.seed)))
         return done
 
@@ -654,36 +669,39 @@ class Player:
         from ppo.env import metrics_snapshot
         from ppo.workers import _reached_second_boss
 
-        seed, env, tracker, out, decisions = g.seed, g.env, g.tracker, g.out, g.decisions
-        if is_decision(out):
-            raise RuntimeError("the env ended a full run on a bootstrap row")
-        self._log_run(out)
-        if out.outcome == "error":
-            return error_row(seed, self.policy_spec, _tail(str(getattr(out, "error", ""))))
-        rm = env.rm
-        won = bool(out.won)
-        room = rm.current_room() or {}
-        return {
-            "seed": seed,
-            "policy": self.policy_spec,
-            "ascension": int(rm.ascension_level),
-            "character": str(rm.character),
-            "act1": str(rm.act1),
-            "outcome": "won" if won else str(out.outcome),
-            "won": won,
-            "cap": getattr(out, "cap", None),
-            "steps": int(getattr(out, "steps", 0)),
-            "n_decisions": decisions,
-            "final": metrics_snapshot(rm),
-            "reached_second_boss": _reached_second_boss(rm),
-            "bosses": tracker.finish(won, rm=rm),
-            "end": {
-                "act": int(rm.act_index),
-                "floor": int(rm.total_floor()),
-                "room": room.get("room_type"),
-            },
-            **eval_stamps(),  # 包含 wheel 与 py_src 等戳记
-        }
+        try:
+            seed, env, tracker, out, decisions = g.seed, g.env, g.tracker, g.out, g.decisions
+            if is_decision(out):
+                raise RuntimeError("the env ended a full run on a bootstrap row")
+            self._log_run(out)
+            if out.outcome == "error":
+                return error_row(seed, self.policy_spec, _tail(str(getattr(out, "error", ""))))
+            rm = env.rm
+            won = bool(out.won)
+            room = rm.current_room() or {}
+            return {
+                "seed": seed,
+                "policy": self.policy_spec,
+                "ascension": int(rm.ascension_level),
+                "character": str(rm.character),
+                "act1": str(rm.act1),
+                "outcome": "won" if won else str(out.outcome),
+                "won": won,
+                "cap": getattr(out, "cap", None),
+                "steps": int(getattr(out, "steps", 0)),
+                "n_decisions": decisions,
+                "final": metrics_snapshot(rm),
+                "reached_second_boss": _reached_second_boss(rm),
+                "bosses": tracker.finish(won, rm=rm),
+                "end": {
+                    "act": int(rm.act_index),
+                    "floor": int(rm.total_floor()),
+                    "room": room.get("room_type"),
+                },
+                **eval_stamps(),  # 包含 wheel 与 py_src 等戳记
+            }
+        finally:
+            self._evict(g)
 
 
 # ── Worker 进程池 ─────────────────────────────────────────────────────────

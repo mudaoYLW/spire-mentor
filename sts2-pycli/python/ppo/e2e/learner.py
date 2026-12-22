@@ -443,6 +443,8 @@ class Cfg:
     # 局外稠密辅助头权重（0 = 关闭）：训练期外挂在 `ValueModule` 归一化隐藏态上的零初始化
     # 线性头（预测 final_floor/48、reach_a2、reach_a3），不改动 E2ENet 权重结构。
     run_aux_coef: float = 0.0
+    # 辅助头目标模式："legacy"（floor/48, act>=2, act>=3）或 "a3"（bosses/4, reached_boss2, won）。
+    run_aux_mode: str = "legacy"
     # 轻量 OOC PPG 阶段（0 = 关闭）：每隔 `ppg_every` 轮在局外行上额外执行 `ppg_epochs`
     # 轮 Critic + Aux + KL 锚定更新（`ppg_beta_clone`），提升 `ev_run` 且开销 < 2%。
     ppg_every: int = 0
@@ -1282,6 +1284,7 @@ class Learner:
         # resume 时丢弃的 held 行数（`HoldBack.resume`），计入下一条 stats 行。
         self.held_lost = 0
         opt_state = ema_state = loss_scale = aux_head = aux_opt = None
+        saved_aux_mode = "legacy"
         saved_mix = None
         saved_forced = None
         saved_human = None
@@ -1304,6 +1307,7 @@ class Learner:
             loss_scale = st.get("loss_scale")  # None：非 fp16 更新或更早版本的 state
             aux_head = st.get("aux_head")
             aux_opt = st.get("aux_opt")
+            saved_aux_mode = str(st.get("run_aux_mode", "legacy"))
             ls = st["learner"]
             self.decisions, self.runs_done = int(ls["decisions"]), int(ls["runs_done"])
             self.version, self.next_ref = int(ls["version"]), int(ls["next_ref"])
@@ -1503,6 +1507,7 @@ class Learner:
                     "loss_scale": loss_scale,
                     "aux_head": aux_head,
                     "aux_opt": aux_opt,
+                    "run_aux_mode": saved_aux_mode,
                     "schema_sha256": SCHEMA_SHA256,
                     "vocab_sha256": self.stamps["vocab_sha256"],
                     "dtypes": list(DTYPE_NAMES),
@@ -1512,7 +1517,7 @@ class Learner:
         )
         self.gen = torch.Generator(device=self.dev_i)
         self.segs: dict[int, Seg] = {}
-        self._pending_run_meta: dict[int, tuple[int, int, int]] = {}
+        self._pending_run_meta: dict[int, tuple[int, int, int, int, int, int]] = {}
         self.n_new = 0
         self.n_dispatched = self.algo.clocks.it
         self.inflight: dict[str, Any] | None = None
@@ -2399,9 +2404,12 @@ class Learner:
             st["practice_cells"][str(e.get("cell"))] += 1
             return
         self._pending_run_meta[int(seg.uid)] = (
-            int(e.get("seed", 0)),
+            0 if e.get("fallback") else int(e.get("seed", 0)),
             int(e.get("floor", 0)),
             int(e.get("act", 1)),
+            int(e.get("bosses", 0)),
+            int(bool(e.get("reached_boss2"))),
+            int(bool(e.get("won"))),
         )
         self.runs_done += 1
         st["runs"] += 1

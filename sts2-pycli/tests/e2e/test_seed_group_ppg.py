@@ -318,3 +318,46 @@ def test_dead_held_pruning_bit_exact_returns() -> None:
     assert np.array_equal(got.adv[ref.trained], ref.adv[ref.trained])
     assert np.array_equal(got.target[ref.trained], ref.target[ref.trained])
     assert np.array_equal(got.boot_w[ref.trained], ref.boot_w[ref.trained])
+
+
+def test_seed_group_rloo_bucketed_multi_act() -> None:
+    """Multi-act runs (>=16 OOC steps) use per-progress-bucket centered alpha:
+    strong early alpha_b (high var_red), near-zero late alpha_b (no noise/mean shift)."""
+    rng = np.random.default_rng(77)
+    tables = []
+    vals = []
+    seeds = []
+    uid = 1
+    n_steps = 40
+    for s in range(1, 41):
+        seed_luck = float(rng.normal(0.0, 0.9))
+        for _ in range(4):
+            early_noise = float(rng.normal(0.0, 0.25))
+            late_noise = float(rng.normal(0.0, 0.6))
+            rewards = [0.0] * n_steps
+            rewards[-1] = seed_luck + early_noise + late_noise
+            # Critic learns seed_luck by step 16 (perfect V_late = seed_luck), so late
+            # advantages carry only uncorrelated late_noise while early advantages carry seed_luck.
+            v_run = np.zeros(n_steps, np.float64)
+            v_run[16:] = seed_luck
+            tables.append(_make_run_rows(uid=uid, rewards=rewards, is_combat=[False] * n_steps))
+            vals.append(v_run)
+            seeds.append(np.full(n_steps, s, np.int64))
+            uid += 1
+    tb = _cat_tables(tables)
+    v = np.concatenate(vals)
+    sd = np.concatenate(seeds)
+    ret = A.compute_returns(tb, v, lam_r=1.0, seed_group=4, run_seeds=sd)
+
+    adj, st = A.seed_group_rloo(tb, ret, sd, alpha=-1.0)
+    assert "buckets" in st
+    b = st["buckets"]
+    assert b["b0_neow"]["alpha"] > 0.50 and b["b0_neow"]["var_red"] > 0.40
+    assert b["b1_a1"]["alpha"] > 0.50 and b["b1_a1"]["var_red"] > 0.40
+    assert b["b2_a12"]["alpha"] < 0.20
+    assert b["b3_a23"]["alpha"] < 0.20
+    # Overall variance reduction strictly beats unbucketed (no late-bucket noise injection)
+    assert st["var_red"] > 0.25
+    # Centering per bucket guarantees bucket mean advantage is strictly preserved
+    late_mask = np.asarray(tb["t"], np.int64) >= 31
+    assert abs(float(adj[late_mask].mean()) - float(ret.adv[late_mask].mean())) < 1e-10

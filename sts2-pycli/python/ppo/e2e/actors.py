@@ -130,6 +130,7 @@ def end_record(
     character: str | None = None,
     forced_card: str | None = None,
     human_start: dict[str, Any] | None = None,
+    fallback: bool = False,
 ) -> dict[str, Any]:
     """从 `E2ETerminal` 提取 learner 所需字段（仅包含基础类型）。`f9_texts` 为该 segment
     的前若干条 F9 违规文本（`f9_samples`）；`character` 为该 segment 对局的角色
@@ -154,6 +155,7 @@ def end_record(
         "seed": int(term.seed),
         "kind": kind,
         "cell": cell,
+        "fallback": bool(fallback),
         "character": character,
         "forced_card": forced_card,
         "human_key": human_start["key"] if human_start else None,
@@ -272,6 +274,7 @@ class Slot:
         self.t = 0
         self.kind = "run"
         self.cell: str | None = None
+        self.fallback = False
         self.t0 = time.time()
         # 开启失败/重伤优先重打时，记录当前进行中的精英/Boss 战前快照：(entry, entry_hp, entry_max_hp, seen_combat)
         self.pending_cap: tuple[Any, int, int, bool] | None = None
@@ -410,7 +413,7 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                 mix=mix_cfg,
                 forced=forced_cfg,
                 human=human_cfg,
-                fallback_seeds=_seeds(cfg, wid, k) if shared_seeds is not None else None,
+                fallback_seeds=_seeds(cfg, wid, k + n_envs) if shared_seeds is not None else None,
             ),
         )
         for k in range(n_envs)
@@ -446,12 +449,13 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
         # `run_key`）为键并持有其引用。此处仅清除本槽位上一局的缓存条目，保证其他槽位的
         # 缓存保持预热，同时缓存中每个槽位最多保留一局。
         old = s.env
-        s.env, s.kind, s.cell = None, "run", None
+        s.env, s.kind, s.cell, s.fallback = None, "run", None, False
         if old is not None and not getattr(old, "rust", False):
             TK.clear_cache(id(old.rm))
         s.env = s.source.next(s.k, clock["decisions"])
         seg = s.env.segment
         s.kind, s.cell = seg.kind, seg.cell
+        s.fallback = bool(getattr(s.source, "last_fallback", False))
         s.d = s.env.reset()
 
     # 尚未发送的 segment 结束记录；step 报错会暂存于此并随下一轮一并发出。
@@ -576,6 +580,7 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                             character=getattr(s.env, "character", None),
                             forced_card=getattr(s.env, "forced_card", None),
                             human_start=getattr(s.env, "human_start", None),
+                            fallback=s.fallback,
                         )
                     )
                     log_end(s, d)
@@ -655,6 +660,7 @@ def worker_main(wid: int, conn: Any, cfg: dict[str, Any]) -> None:
                             character=getattr(s.env, "character", None),
                             forced_card=getattr(s.env, "forced_card", None),
                             human_start=getattr(s.env, "human_start", None),
+                            fallback=s.fallback,
                         )
                     )
                     log_end(s, s.env.terminal)

@@ -480,6 +480,7 @@ class SegmentSource:
         self.t = 0
         self.clock = clock or (lambda: self.t)
         self.stats: collections.Counter = collections.Counter()
+        self.last_fallback = False
 
     def next(self, slot: int, t: int) -> E2EEnv:
         self.t = int(t)
@@ -487,10 +488,12 @@ class SegmentSource:
         if self.queues.wants_practice(slot, self.n_slots, t):
             st = self.queues.start(now=self.t, t=self.t, cfg=self.cfg)
             if st.env is not None:
+                self.last_fallback = False
                 self.stats[f"practice/{st.cell}"] += 1
                 return st.env
             self.stats["practice/run_fallback"] += 1
             is_fallback = True
+        self.last_fallback = is_fallback
         cfg = self.cfg
         self.stats["run"] += 1
         src_seeds = (

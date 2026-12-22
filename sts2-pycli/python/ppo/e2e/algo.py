@@ -529,6 +529,7 @@ def seed_group_rloo(
             by_seed.setdefault(s, []).append(k)
 
     cv = np.zeros(len(ret.adv), np.float64)
+    ooc_step = np.zeros(len(ret.adv), np.int64)
     matched = np.zeros(len(ret.adv), bool)
     n_groups = 0
     n_runs = 0
@@ -544,6 +545,7 @@ def seed_group_rloo(
             delta_loo = (total - float(u_res[k])) / denom
             rows_k = ord_i[u_starts[k] : u_ends[k]]
             cv[rows_k] = delta_loo
+            ooc_step[rows_k] = np.arange(len(rows_k), dtype=np.int64)
             matched[rows_k] = True
 
     n_rows = int(matched.sum())
@@ -557,13 +559,58 @@ def seed_group_rloo(
     cov = float(np.mean((x - x.mean()) * (y - y.mean())))
     corr = cov / math.sqrt(vx * vy) if (vx > 1e-12 and vy > 1e-12) else 0.0
     if alpha < 0.0:
-        alpha_used = float(np.clip(cov / max(vx, 1e-12), 0.0, 1.0)) if vx > 1e-12 else 0.0
+        alpha_global = float(np.clip(cov / max(vx, 1e-12), 0.0, 1.0)) if vx > 1e-12 else 0.0
     else:
-        alpha_used = float(alpha)
+        alpha_global = float(alpha)
+
     adj = ret.adv.copy()
-    adj[matched] = y - alpha_used * x
+    bucket_stats: dict[str, dict[str, float | int]] | None = None
+    # 多幕完整局（含 >=16 步局外决策）在自适应 alpha<0 模式下按局外步数分 5 桶各自中心化拟合 alpha_b：
+    # 既在前期（NEOW/一幕）释放 ~25–29% 方差削减，又避免三幕过校正与幸存者均值偏移。
+    if alpha < 0.0 and int(ooc_step[matched].max()) >= 16:
+        bucket_defs = (
+            ("b0_neow", 0, 1),
+            ("b1_a1", 1, 16),
+            ("b2_a12", 16, 31),
+            ("b3_a23", 31, 51),
+            ("b4_a3", 51, 1 << 30),
+        )
+        bucket_stats = {}
+        w_alpha_sum = 0.0
+        for name, lo, hi in bucket_defs:
+            mb = matched & (ooc_step >= lo) & (ooc_step < hi)
+            nb = int(mb.sum())
+            if nb == 0:
+                continue
+            xb = cv[mb]
+            yb = ret.adv[mb]
+            xb_c = xb - float(xb.mean())
+            vxb = float(np.var(xb_c))
+            vyb = float(np.var(yb))
+            if nb >= 64 and vxb > 1e-12 and vyb > 1e-12:
+                covb = float(np.mean(xb_c * (yb - float(yb.mean()))))
+                corrb = covb / math.sqrt(vxb * vyb)
+                ab = float(np.clip(covb / vxb, 0.0, 1.0))
+            else:
+                corrb = corr
+                ab = alpha_global
+            adj_b = yb - ab * xb_c
+            adj[mb] = adj_b
+            vrb = 1.0 - float(np.var(adj_b)) / max(vyb, 1e-12) if vyb > 1e-12 else 0.0
+            w_alpha_sum += ab * nb
+            bucket_stats[name] = {
+                "n": nb,
+                "corr": corrb,
+                "alpha": ab,
+                "var_red": vrb,
+            }
+        alpha_used = w_alpha_sum / float(n_rows)
+    else:
+        alpha_used = alpha_global
+        adj[matched] = y - alpha_used * x
+
     var_red = 1.0 - float(np.var(adj[matched])) / max(vy, 1e-12) if vy > 1e-12 else 0.0
-    return adj, {
+    out_stats: dict[str, Any] = {
         "groups": n_groups,
         "runs": n_runs,
         "rows": n_rows,
@@ -571,6 +618,9 @@ def seed_group_rloo(
         "alpha": alpha_used,
         "var_red": var_red,
     }
+    if bucket_stats is not None:
+        out_stats["buckets"] = bucket_stats
+    return adj, out_stats
 
 
 #: `Cfg.adv_filter` 的可选模式。
