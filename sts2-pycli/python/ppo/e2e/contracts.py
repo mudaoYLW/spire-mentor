@@ -350,6 +350,8 @@ RESERVED_SECTIONS: Final = frozenset(
         "RES_56",
         "RES_57",
         "RES_58",
+        "RES_59",
+        "RES_60",
         "RES_OPT_POTION_USE",
         "RES_OPT_REWARD",
     )
@@ -1042,6 +1044,23 @@ _RUN_HISTORY_LIVE: Final[Mapping[int, tuple[tuple[int, ...], tuple[int, ...]]]] 
     SEC["HIST_EVENTS"]: ((), ()),
 }
 
+# 4g. "route-relic" 填充事件：全界面（非 MAP 与战斗）前方路线摘要 + 下一跳子节点预览，
+#     以及局外（OOC）RELIC Token 的 4 维计数器（SCTX_RELIC_COLS：R_CTR/R_HAS/R_WAX/R_MELT）。
+#     别名占用 RES_59..60，复用已冻结的 X_ROOM/X_POS/_ROUTE_COLS/SCTX_RELIC_COLS，
+#     不改变 schema_sha256。
+FILL_ROUTE_RELIC: Final = "route-relic"
+ROUTE_RELIC_SECTIONS: Final[Mapping[str, str]] = {
+    "ROUTE_CTX": "RES_59",
+    "ROUTE_NEXT": "RES_60",
+}
+MAX_ROUTE_NEXT: Final = 7
+SEC.update({a: SEC[r] for a, r in ROUTE_RELIC_SECTIONS.items()})  # type: ignore[attr-defined]
+ROUTE_RELIC_SECTION_IDS: Final = tuple(SEC[a] for a in ("ROUTE_CTX", "ROUTE_NEXT"))
+_ROUTE_RELIC_LIVE: Final[Mapping[int, tuple[tuple[int, ...], tuple[int, ...]]]] = {
+    SEC["ROUTE_CTX"]: (_cat("X_ROOM", "X_POS"), _xf("M_")),
+    SEC["ROUTE_NEXT"]: (_cat("X_ROOM", "X_POS"), _xf("M_")),
+}
+
 
 # 每个 Section 的完整活跃列集合：冻结基础表加上各填充事件追加的槽位。
 # `schema_sha256` 仅对 `_SECTION_LIVE_BASE` 计算哈希。
@@ -1053,12 +1072,15 @@ _FOOL_LIVE: Final[Mapping[int, tuple[tuple[int, ...], tuple[int, ...]]]] = {
 SECTION_LIVE: Final[Mapping[int, tuple[tuple[int, ...], tuple[int, ...]]]] = _with_fill(
     _with_fill(
         _with_fill(
-            _with_fill(_with_fill(_SECTION_LIVE_BASE, _CHARS_LIVE), _OOC_POTION_LIVE),
-            _REWARD_SCREEN_LIVE,
+            _with_fill(
+                _with_fill(_with_fill(_SECTION_LIVE_BASE, _CHARS_LIVE), _OOC_POTION_LIVE),
+                _REWARD_SCREEN_LIVE,
+            ),
+            _with_fill(_FOOL_LIVE, _DECK_SELECT_LIVE),
         ),
-        _with_fill(_FOOL_LIVE, _DECK_SELECT_LIVE),
+        _RUN_HISTORY_LIVE,
     ),
-    _RUN_HISTORY_LIVE,
+    _ROUTE_RELIC_LIVE,
 )
 # 各填充事件在列状态之外额外占用的预留输入槽位（对于声明了该事件的启动配置，
 # `net.layout(filled)` 会将这些槽位初始化为活跃状态）。
@@ -1086,11 +1108,17 @@ FILL_SLOTS: Final[Mapping[str, Mapping[str, tuple[int, ...]]]] = {
         "cat": (),
         "cont": tuple(XF[a] for a in RUN_HISTORY_CONT),
     },
+    FILL_ROUTE_RELIC: {
+        "sections": ROUTE_RELIC_SECTION_IDS,
+        "cat": (),
+        "cont": (),
+    },
 }
 # 填充事件向策略门面（policy facade）额外开放的 `rm.*` 读取接口（`POLICY_CALLS` 已参与哈希）。
 FILL_POLICY_CALLS: Final[Mapping[str, frozenset[str]]] = {
     FILL_CHARS: frozenset({"rm.character"}),
     FILL_RUN_HISTORY: frozenset({"rm.run_history"}),
+    FILL_ROUTE_RELIC: frozenset({"rm.relic_states"}),
 }
 
 
@@ -1452,6 +1480,7 @@ FILL_EVENTS: Final = (
     FILL_FOOL,
     FILL_DECK_SELECT,
     FILL_RUN_HISTORY,
+    FILL_ROUTE_RELIC,
 )
 
 
@@ -2280,6 +2309,20 @@ def _check_row(
         body0 += 3
     if np.isin(sec[body0:], RUN_HISTORY_SECTION_IDS).any():
         _fail(f"{where}: HIST_* tokens may appear only as a triple right after BOSS")
+    # "route-relic" 填充事件（第 4g 节）：位于 BOSS / HIST_* 之后的 ROUTE_CTX（1 个）
+    # 以及非 MAP 行上的 0..MAX_ROUTE_NEXT 个 ROUTE_NEXT Token。
+    if body0 < nt and sec[body0] == SEC["ROUTE_CTX"]:
+        body0 += 1
+        n_rn = 0
+        while body0 + n_rn < nt and sec[body0 + n_rn] == SEC["ROUTE_NEXT"]:
+            n_rn += 1
+        if n_rn > MAX_ROUTE_NEXT:
+            _fail(f"{where}: more than {MAX_ROUTE_NEXT} ROUTE_NEXT tokens")
+        if n_rn and dtype == DT["MAP"]:
+            _fail(f"{where}: ROUTE_NEXT tokens must not appear on MAP rows")
+        body0 += n_rn
+    if np.isin(sec[body0:], ROUTE_RELIC_SECTION_IDS).any():
+        _fail(f"{where}: ROUTE_* tokens may appear only right after BOSS / HIST_*")
     # "chars" 填充事件（第 4b 节）：战斗行的 ALLY 与 ORB Token 位于头部与 S_ctx 块之间；
     # 仅当设置了 X_CHAR（其余角色的对局或显式声明）时，行内才允许携带该事件的输入。
     n_ext = 0

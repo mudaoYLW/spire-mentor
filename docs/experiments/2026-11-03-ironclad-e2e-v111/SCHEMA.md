@@ -1718,4 +1718,27 @@ continuous columns `X_C_RES0..5` without changing `schema_sha256`:
 - `HIST_EVENTS` (`RES_58`, `TF_POOLED`): pooled `event` vocab IDs already
   visited in the current run (weight `1.0` each).
 
+## 19. The "route-relic" fill event
+
+When `"route-relic"` is declared (`STS2_E2E_ROUTE_RELIC=1`,
+`factory.fill_route_relic()`), every row appends honest ahead-of-player route
+head tokens right after `BOSS` / `HIST_*` (and before any combat
+`"chars"`/`"fool"` tokens), aliased onto reserved sections `RES_59` and
+`RES_60`, and OOC `RELIC` tokens carry their live 4-column relic counters, all
+without changing `schema_sha256`:
+
+- `ROUTE_CTX` (`RES_59`, 1 token per row): ahead-of-player route summary
+  aggregated across the current map node's direct next-hop children —
+  `X_ROOM` = shared room type if all next hops share one type (`0` otherwise),
+  `X_POS` = `1 + len(next_hops)`, plus the 8 `_ROUTE_COLS` (`M_ELITE_MIN`,
+  `M_ELITE_MAX`, `M_REST_MIN`, `M_REST_MAX`, `M_SHOP_MAX`, `M_UNKNOWN_MAX`,
+  `M_FIGHTS_TO_REST`, `M_ROWS_LEFT`).
+- `ROUTE_NEXT` (`RES_60`, `0..MAX_ROUTE_NEXT` tokens on non-`MAP` rows only):
+  one token per direct next-hop child (sorted by `(col, row)`, capped at 7),
+  carrying its `X_ROOM`, column `X_POS`, and its own 8 `_ROUTE_COLS` (matching
+  `OPT_MOVE`).
+- OOC `RELIC` counters: OOC `RELIC` tokens populate `SCTX_RELIC_COLS` (`R_CTR`,
+  `R_HAS`, `R_WAX`, `R_MELT`) from `rm.relic_states()`, matching combat `RELIC`
+  tokens bit-for-bit.
+
 

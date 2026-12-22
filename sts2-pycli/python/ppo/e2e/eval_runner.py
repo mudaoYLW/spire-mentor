@@ -75,11 +75,19 @@ def fill_set_env(environ: Mapping[str, str]) -> list[str]:
         DECK_SELECT_ENV,
         OOC_POTION_ENV,
         REWARD_SCREEN_ENV,
+        ROUTE_RELIC_ENV,
         RUN_HISTORY_ENV,
     )
 
     out: list[str] = []
-    for k in (CHARS_ENV, OOC_POTION_ENV, REWARD_SCREEN_ENV, DECK_SELECT_ENV, RUN_HISTORY_ENV):
+    for k in (
+        CHARS_ENV,
+        OOC_POTION_ENV,
+        REWARD_SCREEN_ENV,
+        DECK_SELECT_ENV,
+        RUN_HISTORY_ENV,
+        ROUTE_RELIC_ENV,
+    ):
         if environ.get(k, "") == "1":
             out += ["--set-env", f"{k}=1"]
     for k in (ASCENSION_ENV, "STS2_E2E_EVAL_LOOPS"):

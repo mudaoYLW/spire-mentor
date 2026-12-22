@@ -469,6 +469,13 @@ pub const RUN_HISTORY_ALIASES: [(&str, &str); 9] = [
     ("H_UNK_SHOP", "X_C_RES4"),
     ("H_UNK_TREASURE", "X_C_RES5"),
 ];
+/// The "route-relic" fill event's names: all-screen ahead-of-player route
+/// context & next-hop preview tokens (`RES_59..60`), paired with OOC relic
+/// counters (`SCTX_RELIC_COLS`).
+pub const ROUTE_RELIC_ALIASES: [(&str, &str); 2] =
+    [("ROUTE_CTX", "RES_59"), ("ROUTE_NEXT", "RES_60")];
+/// `ROUTE_NEXT` tokens per row at most (`contracts.MAX_ROUTE_NEXT`).
+pub const MAX_ROUTE_NEXT: usize = 7;
 /// ARROW tokens per row at most (`MAX_ARROW_TOKENS`).
 pub const MAX_ARROW_TOKENS: usize = 8;
 /// The cap of a count in an `X_FOOL` column (`FOOL_COUNT_CAP`; 16 rows).
@@ -512,6 +519,13 @@ const fn unalias(name: &str) -> &str {
     while i < RUN_HISTORY_ALIASES.len() {
         if str_eq(RUN_HISTORY_ALIASES[i].0, name) {
             return RUN_HISTORY_ALIASES[i].1;
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < ROUTE_RELIC_ALIASES.len() {
+        if str_eq(ROUTE_RELIC_ALIASES[i].0, name) {
+            return ROUTE_RELIC_ALIASES[i].1;
         }
         i += 1;
     }

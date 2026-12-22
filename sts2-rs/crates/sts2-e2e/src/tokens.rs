@@ -123,12 +123,22 @@ impl From<TokRow> for crate::net::PolicyRow {
 }
 
 #[derive(Clone, Debug)]
+struct RouteCtxCache {
+    ctx_room: i16,
+    n_next: i64,
+    agg: [f64; 8],
+    next_items: Vec<(i16, i64, [f64; 8])>,
+}
+
+#[derive(Clone, Debug)]
 struct Static {
     key: (u8, i32),
     fm: Value,
     bosses: Vec<String>,
     /// PRIV_RUN of this `(act, floor)`, made at its first PRIV read.
     priv_run: std::sync::OnceLock<PrivRun>,
+    /// Route context & next-hop preview of this `(act, floor)`.
+    route_ctx: std::sync::OnceLock<RouteCtxCache>,
 }
 
 /// The tokenizer's per-run state: the run-static reads (map, bosses) of the
@@ -146,6 +156,10 @@ pub struct TokCache {
     /// (`factory.fill_run_history()`): honest per-act encounter & event history
     /// plus live `?`-room pity odds.
     run_history: bool,
+    /// Whether rows carry the "route-relic" fill event
+    /// (`factory.fill_route_relic()`): all-screen route context & next-hop
+    /// preview plus OOC relic 4-dim counters.
+    route_relic: bool,
 }
 
 impl TokCache {
@@ -166,6 +180,11 @@ impl TokCache {
     /// Declare (or drop) the "run-history" fill event.
     pub fn set_run_history(&mut self, on: bool) {
         self.run_history = on;
+    }
+
+    /// Declare (or drop) the "route-relic" fill event.
+    pub fn set_route_relic(&mut self, on: bool) {
+        self.route_relic = on;
     }
 
     /// Drop the run-static reads (`tokens.clear_cache()` at a run start).
@@ -459,6 +478,7 @@ fn static_of_key<'c>(
             fm,
             bosses,
             priv_run: std::sync::OnceLock::new(),
+            route_ctx: std::sync::OnceLock::new(),
         }));
     }
     cache.stat.as_ref().expect("static entry")
@@ -920,10 +940,121 @@ fn head(
         let hist = run.rm.run_state.run_history();
         run_history_tokens(&mut buf, &hist);
     }
+    if cache.route_relic {
+        route_context_tokens(&mut buf, d, &st);
+    }
     if let Some(p) = player {
         chars_tokens(&mut buf, p);
     }
     (buf, st)
+}
+
+fn write_route_cols(buf: &mut Buf, t: usize, st: &[f64; 8]) {
+    buf.f(t, const { xf("M_ELITE_MIN") }, st[0] / 5.0);
+    buf.f(t, const { xf("M_ELITE_MAX") }, st[1] / 5.0);
+    buf.f(t, const { xf("M_REST_MIN") }, st[2] / 5.0);
+    buf.f(t, const { xf("M_REST_MAX") }, st[3] / 5.0);
+    buf.f(t, const { xf("M_SHOP_MAX") }, st[4] / 5.0);
+    buf.f(t, const { xf("M_UNKNOWN_MAX") }, st[5] / 5.0);
+    buf.f(t, const { xf("M_FIGHTS_TO_REST") }, st[6] / 5.0);
+    buf.f(t, const { xf("M_ROWS_LEFT") }, st[7] / 17.0);
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn route_context_tokens(buf: &mut Buf, d: &Decision, st: &Static) {
+    let cached = st.route_ctx.get_or_init(|| {
+        let fm = &st.fm;
+        let mn = map_nodes(fm);
+        let br = boss_row(fm);
+        let rt = route(&mn, br);
+        let cur = get(fm, "current_coord").filter(|c| truthy(c));
+        let mut cr = cur
+            .and_then(|c| get(c, "row"))
+            .and_then(py_int)
+            .unwrap_or(-1);
+        let mut cur_key = cur.map(|c| (get(c, "col").and_then(py_int).unwrap_or(0), cr));
+        if cur.is_none() {
+            let row0: Vec<Coord> = mn.order.iter().copied().filter(|k| k.1 == 0).collect();
+            if let [k] = row0[..] {
+                cr = 0;
+                cur_key = Some(k);
+            }
+        }
+        let raw_kids: Vec<Coord> = match cur_key.and_then(|k| mn.nodes.get(&k)) {
+            Some(n) => kids(n)
+                .into_iter()
+                .filter(|k| mn.nodes.contains_key(k))
+                .collect(),
+            None => mn
+                .order
+                .iter()
+                .copied()
+                .filter(|k| k.1 == cr + 1)
+                .collect(),
+        };
+        let unique: std::collections::BTreeSet<Coord> = raw_kids.into_iter().collect();
+        let next_items: Vec<(i16, i64, [f64; 8])> = unique
+            .into_iter()
+            .take(schema::MAX_ROUTE_NEXT)
+            .filter_map(|k| {
+                let s = *rt.get(&k)?;
+                let rid = room_of_node(&node_type(mn.nodes[&k]));
+                Some((rid, k.0, s))
+            })
+            .collect();
+        let rooms: std::collections::BTreeSet<i16> =
+            next_items.iter().map(|&(rid, _, _)| rid).collect();
+        let ctx_room = if rooms.len() == 1 {
+            *rooms.iter().next().unwrap_or(&0)
+        } else {
+            0
+        };
+        let rows_left = (br - cr).max(0) as f64;
+        let agg = if next_items.is_empty() {
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, rows_left]
+        } else {
+            let mn_ = |i: usize| {
+                next_items
+                    .iter()
+                    .map(|(_, _, k)| k[i])
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let mx_ = |i: usize| {
+                next_items
+                    .iter()
+                    .map(|(_, _, k)| k[i])
+                    .fold(f64::NEG_INFINITY, f64::max)
+            };
+            [
+                mn_(0),
+                mx_(1),
+                mn_(2),
+                mx_(3),
+                mx_(4),
+                mx_(5),
+                mn_(6),
+                rows_left,
+            ]
+        };
+        RouteCtxCache {
+            ctx_room,
+            n_next: i64::try_from(next_items.len()).unwrap_or(0),
+            agg,
+            next_items,
+        }
+    });
+    let t = buf.new_tok(const { schema::sec("ROUTE_CTX") }, 0);
+    buf.c(t, const { xc("X_ROOM") }, cached.ctx_room);
+    buf.c(t, const { xc("X_POS") }, pos(cached.n_next));
+    write_route_cols(buf, t, &cached.agg);
+    if d.dtype != dt::MAP {
+        for &(room_id, col, ref item_st) in &cached.next_items {
+            let nt = buf.new_tok(const { schema::sec("ROUTE_NEXT") }, 0);
+            buf.c(nt, const { xc("X_ROOM") }, room_id);
+            buf.c(nt, const { xc("X_POS") }, pos(col));
+            write_route_cols(buf, nt, item_st);
+        }
+    }
 }
 
 fn run_history_tokens(buf: &mut Buf, h: &sts2_core::RunHistory) {
@@ -2313,9 +2444,24 @@ fn encode_ooc(d: &Decision, rm: &RunManager, cache: &mut TokCache) -> Result<Tok
     let run = Run::new(rm, Some(&ov.run_obs));
     let (mut buf, fm) = head(d, &run, cache, None, None, None, None);
     deck_tokens(&mut buf, &run);
-    for r in &run.relics {
+    for (j, r) in run.relics.iter().enumerate() {
         let t = buf.new_tok(const { schema::sec("RELIC") }, 0);
         buf.c(t, const { xc("X_ID_MAIN") }, vid_s(Reg::Relic, Some(r)));
+        if cache.route_relic {
+            if let Some(&rid) = rm.run_state.relics.get(j) {
+                let shown = sts2_core::relic_status::run_relic_display(&rm.run_state, rid);
+                if let Some(ctr) = shown.counter {
+                    buf.f(t, const { sc("R_CTR") }, f64::from(ctr) / 10.0);
+                    buf.f(t, const { sc("R_HAS") }, 1.0);
+                }
+                if rm.run_state.wax_relics.contains(&rid) {
+                    buf.f(t, const { sc("R_WAX") }, 1.0);
+                }
+                if rm.run_state.melted_relics.contains(&rid) {
+                    buf.f(t, const { sc("R_MELT") }, 1.0);
+                }
+            }
+        }
     }
     for (j, p) in run.potions.iter().enumerate() {
         if !p.is_empty() {
@@ -2411,6 +2557,7 @@ pub fn encode_for(
 ) -> Result<TokRow, String> {
     cache.set_chars(net.fills("chars"));
     cache.set_run_history(net.fills("run-history"));
+    cache.set_route_relic(net.fills("route-relic"));
     let _tables = crate::build::Scope::enter(net.build()?);
     let row = encode(d, rm, cache)?;
     dump_row(d, &row);

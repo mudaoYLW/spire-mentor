@@ -2931,6 +2931,11 @@ def check_serving(stamps: Mapping[str, Any], where: str = "checkpoint") -> None:
             f'{where}: it read "{C.FILL_RUN_HISTORY}", which this process does'
             f" not fill: set {factory.RUN_HISTORY_ENV}=1"
         )
+    if C.FILL_ROUTE_RELIC in filled_set and not factory.fill_route_relic():
+        raise SchemaMismatch(
+            f'{where}: it read "{C.FILL_ROUTE_RELIC}", which this process does'
+            f" not fill: set {factory.ROUTE_RELIC_ENV}=1"
+        )
     if C.FILL_DECK_SELECT in filled_set and not factory.fill_deck_select():
         raise SchemaMismatch(
             f'{where}: it read "{C.FILL_DECK_SELECT}", which this process does'

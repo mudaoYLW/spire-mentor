@@ -213,7 +213,7 @@ def check(rb: Mapping[str, np.ndarray], filled: Iterable[str]) -> FillCheck:
     opt = (rb["tok_flags"] & np.uint8(C.TF_OPTION)) != 0
     for ev in C.FILL_EVENTS:
         if ev in key:
-            if ev not in (WP, CHARS, FOOL, C.FILL_RUN_HISTORY):
+            if ev not in (WP, CHARS, FOOL, C.FILL_RUN_HISTORY, C.FILL_ROUTE_RELIC):
                 unchecked.append(ev)
             continue
         cols = reserved_cols(ev)
@@ -239,6 +239,10 @@ def check(rb: Mapping[str, np.ndarray], filled: Iterable[str]) -> FillCheck:
         if ev == C.FILL_DECK_SELECT:  # a picked card's DECK token
             picked = (sec == C.SEC["DECK"]) & (cont[:, C.XF["K_PICKED"]] != 0)
             hits += int(picked.sum())
+        if ev == C.FILL_ROUTE_RELIC:  # OOC RELIC tokens carrying SCTX_RELIC_COLS
+            ooc_rel = (sec == C.SEC["RELIC"]) & ~tok_comb
+            ooc_rel_nz = (cont[:, list(C.SCTX_RELIC_COLS)] != 0).any(axis=1)
+            hits += int((ooc_rel & ooc_rel_nz).sum())
         hits += int(np.isin(rb["dtype"], dts).sum()) if dts else 0
         hits += int((opt & np.isin(kinds, aks)).sum()) if aks else 0
         if hits:
@@ -252,6 +256,15 @@ def check(rb: Mapping[str, np.ndarray], filled: Iterable[str]) -> FillCheck:
             problems.append(
                 f"{C.FILL_RUN_HISTORY} declared but HIST_CTX is present on {nh}/{n} rows "
                 f"(< {CHAR_MIN:.0%}): the workers do not tokenize with it (factory.fill_run_history)"
+            )
+    if C.FILL_ROUTE_RELIC in key and n:
+        route_row = np.zeros(n, bool)
+        route_row[tok_row[sec == C.SEC["ROUTE_CTX"]]] = True
+        nr = int(route_row.sum())
+        if nr < CHAR_MIN * n:
+            problems.append(
+                f"{C.FILL_ROUTE_RELIC} declared but ROUTE_CTX is present on {nr}/{n} rows "
+                f"(< {CHAR_MIN:.0%}): the workers do not tokenize with it (factory.fill_route_relic)"
             )
     if combat_rows < MIN_ROWS:
         problems.append(f"inconclusive: {combat_rows} combat rows < {MIN_ROWS}")

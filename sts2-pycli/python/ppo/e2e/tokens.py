@@ -880,9 +880,71 @@ def _head(
 
     if factory.fill_run_history():
         _run_history_tokens(buf, run)
+    if factory.fill_route_relic():
+        _route_context_tokens(buf, d, stc)
     if player is not None:
         _chars_tokens(buf, player)
     return buf, deck, ench
+
+
+def _route_context_tokens(buf: _Buf, d: Any, stc: dict[str, Any]) -> None:
+    """生成 "route-relic" 填充事件的头部路线摘要 Token（ROUTE_CTX 与非 MAP 下的 ROUTE_NEXT），
+    与 Rust 侧 `sts2_e2e::tokens::route_context_tokens` 逐比特一致。"""
+    cached = stc.get("route_ctx")
+    if cached is None:
+        fm = stc["fm"]
+        nodes = _map_nodes(fm)
+        boss_row = _boss_row(fm)
+        rt = _route(nodes, boss_row)
+        cur = fm.get("current_coord")
+        if not cur:
+            row0 = [k for k in nodes if k[1] == 0]
+            if len(row0) == 1:
+                cur = {"col": row0[0][0], "row": 0}
+        cur_row = int(cur["row"]) if cur else -1
+        if cur and (int(cur["col"]), cur_row) in nodes:
+            raw_kids = [k for k in _kids(nodes[int(cur["col"]), cur_row]) if k in nodes]
+        else:
+            raw_kids = [k for k in nodes if k[1] == cur_row + 1]
+        next_keys = sorted(set(raw_kids), key=lambda k: (k[0], k[1]))[: CT.MAX_ROUTE_NEXT]
+        next_items = [
+            (
+                CT.ROOM_ID[_ROOM_OF_NODE.get(str(nodes[k].get("type")), "unknown")],
+                k[0],
+                rt[k],
+            )
+            for k in next_keys
+            if k in rt
+        ]
+        rooms = {r for r, _col, _st in next_items}
+        ctx_room = next(iter(rooms)) if len(rooms) == 1 else 0
+        if next_items:
+            ks = [st for _r, _col, st in next_items]
+            agg: tuple[float, ...] = (
+                min(k[0] for k in ks),
+                max(k[1] for k in ks),
+                min(k[2] for k in ks),
+                max(k[3] for k in ks),
+                max(k[4] for k in ks),
+                max(k[5] for k in ks),
+                min(k[6] for k in ks),
+                float(max(0, boss_row - cur_row)),
+            )
+        else:
+            agg = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, float(max(0, boss_row - cur_row)))
+        cached = (ctx_room, len(next_items), agg, next_items)
+        stc["route_ctx"] = cached
+    ctx_room, n_next, agg, next_items = cached
+    cat, cont = buf.new("ROUTE_CTX")
+    cat[XC["X_ROOM"]] = ctx_room
+    cat[XC["X_POS"]] = _pos(n_next)
+    _route_cols(cont, agg)
+    if d.dtype != DT["MAP"]:
+        for room_id, col, st in next_items:
+            ncat, ncont = buf.new("ROUTE_NEXT")
+            ncat[XC["X_ROOM"]] = room_id
+            ncat[XC["X_POS"]] = _pos(col)
+            _route_cols(ncont, st)
 
 
 def _run_history_tokens(buf: _Buf, run: _Run) -> None:
@@ -1725,9 +1787,22 @@ def encode_ooc(d: Any, *, priv: bool = True) -> Tok:
     run = _Run(d)
     buf, deck, ench = _head(d, run, None, None)
     _deck_tokens(buf, deck, ench, run.obs.get("deck_select_picked_deck"))
-    for r in run.relics():
-        cat, _cont = buf.new("RELIC")
+    from . import factory
+
+    rel_states = (run.read("relic_states") or []) if factory.fill_route_relic() else ()
+    for j, r in enumerate(run.relics()):
+        cat, cont = buf.new("RELIC")
         cat[XC["X_ID_MAIN"]] = _vid("relic", r)
+        if j < len(rel_states):
+            rs = rel_states[j]
+            ctr = rs.get("counter")
+            if ctr is not None:
+                cont[CT.SCTX_C["R_CTR"]] = float(ctr) / 10.0
+                cont[CT.SCTX_C["R_HAS"]] = 1.0
+            if rs.get("is_wax"):
+                cont[CT.SCTX_C["R_WAX"]] = 1.0
+            if rs.get("is_melted"):
+                cont[CT.SCTX_C["R_MELT"]] = 1.0
     for j, p in enumerate(run.potions()):
         if p:
             cat, _cont = buf.new("POTION")

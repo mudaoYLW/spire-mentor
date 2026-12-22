@@ -95,6 +95,24 @@ def set_fill_run_history(on: bool) -> None:
         os.environ.pop(RUN_HISTORY_ENV, None)
 
 
+# 本进程的样本行是否携带 "route-relic" fill event：全界面前方路线摘要（ROUTE_CTX /
+# ROUTE_NEXT）与局外遗物 4 维计数器（R_CTR/R_HAS/R_WAX/R_MELT）。
+ROUTE_RELIC_ENV = "STS2_E2E_ROUTE_RELIC"
+
+
+def fill_route_relic() -> bool:
+    """本进程的样本行是否携带 "route-relic" 事件。"""
+    return os.environ.get(ROUTE_RELIC_ENV, "") == "1"
+
+
+def set_fill_route_relic(on: bool) -> None:
+    """为本进程及其子进程声明（或取消）"route-relic" 事件。"""
+    if on:
+        os.environ[ROUTE_RELIC_ENV] = "1"
+    else:
+        os.environ.pop(ROUTE_RELIC_ENV, None)
+
+
 # 本进程的 run 是否提供药水弹窗（"ooc-potion" fill event，GH #1606，SCHEMA.md
 # section 14）：在战斗外饮用或丢弃药水。learner 在 spawn workers 之前根据 `--filled`
 # 进行设置；未设置时，run 既不提供也不触发这两种动作，样本行遵循冻结 schema。

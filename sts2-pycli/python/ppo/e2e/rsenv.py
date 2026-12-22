@@ -314,6 +314,7 @@ class RsE2EEnv:
             rare=rare,
             chars=factory.fill_chars(),
             run_history=factory.fill_run_history(),
+            **({"route_relic": True} if factory.fill_route_relic() else {}),
             caps=caps,
             game_version=factory.GAME_VERSION,
             detail=bool(detail),
