@@ -267,10 +267,12 @@ class RsE2EEnv:
         segment: Segment = RUN,
         rare: Any = None,
         detail: bool = False,
+        priv: bool = True,
         f9_queue_max: int | None = None,
     ) -> None:
         """`detail` adds `members`, `classes`, `act` and `floor` to every row (a per-row
-        copy the worker does not need); `f9_queue_max` overrides the F9 bound (module doc)."""
+        copy the worker does not need); `priv=False` skips PRIV token encoding (eval);
+        `f9_queue_max` overrides the F9 bound (module doc)."""
         import sts2_rs
 
         self.cfg = cfg = cfg or EnvConfig()
@@ -308,7 +310,7 @@ class RsE2EEnv:
             capture=self._on_capture is not None,
             f9_seed=f9_seed,
             f9_rate=float(cfg.f9_p),
-            priv_=True,
+            priv_=bool(priv),
             rare=rare,
             chars=factory.fill_chars(),
             run_history=factory.fill_run_history(),
@@ -572,3 +574,9 @@ def _python_error(etype: str, msg: str) -> BaseException:
     if etype == "NoActions":
         return NoActions(text)
     return RuntimeError(text)
+
+
+def eval_env(seed: int) -> RsE2EEnv:
+    """Eval-mode Rust env factory (`--env ppo.e2e.rsenv:eval_env`): disables unused
+    PRIV token encoding and F9 invariant sampling for fast greedy evaluation."""
+    return RsE2EEnv(seed, cfg=EnvConfig(f9_p=0.0, rust=True), priv=False)

@@ -709,3 +709,146 @@ def test_eval_runner_stack_id_tracks_ascension_and_loops(monkeypatch):
     monkeypatch.setenv("STS2_E2E_EVAL_LOOPS", "4")
     s_a10_r4 = R.stack_id("/pin", "cpu", R.DEFAULT_POLICY)
     assert len({base, s_a10, s_a10_r4}) == 3
+
+
+def test_parse_shards_and_sealed_refusal():
+    assert E._parse_shards(None, 4) is None
+    assert E._parse_shards("0", 4) == [0]
+    assert E._parse_shards("2, 0, 2", 4) == [2, 0]
+    for bad in ("", " ", "4", "-1", "abc"):
+        with pytest.raises(E.EvalError):
+            E._parse_shards(bad, 4)
+    # Sealed panels refuse --shards
+    r = evaluate(
+        "run",
+        "S",
+        "SMOKE_SEALED",
+        2,
+        SMOKE0,
+        "--policy",
+        "first",
+        "--procs",
+        1,
+        "--sealed",
+        "--shards",
+        "0",
+    )
+    assert r.returncode == 2 and "--shards" in r.stderr
+
+
+def test_pool_workers_respect_torch_threads_option(monkeypatch, tmp_path):
+    """Default Pool keeps 1 thread (B3); explicit torch_threads=2 propagates both
+    BLAS env vars and torch.set_num_threads(2) to spawned workers."""
+    import torch
+
+    (tmp_path / "probe_t.py").write_text(
+        "import os, torch\n"
+        "class H:\n"
+        "    def play(self, x):\n"
+        "        return (os.environ.get('OMP_NUM_THREADS'), torch.get_num_threads())\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    got: list[tuple[str | None, int]] = []
+    pool = E.Pool(
+        {"handler": "probe_t:H", "handler_args": {}, "torch_threads": 2},
+        procs=1,
+        hang_timeout_s=30,
+        on_row=lambda _t, r: got.append(r),
+        make_error=lambda _t, w: (_t, w),
+    )
+    pool.run([1])
+    assert got[0][0] == "2"
+    assert got[0][1] == min(2, max(1, os.cpu_count() or 1))
+    assert torch.get_num_threads() >= 1
+
+
+@needs_tree_wheel
+def test_shards_partial_and_finalize_matches_full(tmp_path, monkeypatch):
+    """Running disjoint --shards slices (e.g. Shard-0 screening or dual-host split)
+    must not emit a premature .sha256 manifest, and completing the remaining shards
+    produces the exact same shards and .sha256 manifest as a single full run."""
+    a, b = tmp_path / "full", tmp_path / "split"
+    # Use a 2-shard SMOKE run by monkeypatching SHARD_SIZE=2 inside the subprocess via a helper?
+    # Better: use DEV 500? Too slow; instead test 1-shard SMOKE with --shards 0 plus unit check
+    # on a 2-shard run via in-process SHARD_SIZE=2 + direct run_cmd after clean marker.
+    common = ["SMOKE", 4, SMOKE0, "--policy", "first", "--env", "raw", *LOOSE]
+    # Full 1-shard run
+    r_full = evaluate("run", "SH", *common, "--procs", 1, "--evals", a)
+    assert r_full.returncode == 0, r_full.stderr
+    # Single shard index 0 covers all 4 seeds and produces identical manifest
+    r_s0 = evaluate("run", "SH", *common, "--procs", 1, "--shards", "0", "--evals", b)
+    assert r_s0.returncode == 0, r_s0.stderr
+    assert (a / "SMOKE" / "SH.sha256").read_bytes() == (b / "SMOKE" / "SH.sha256").read_bytes()
+
+    # True 2-shard partial -> complete test in-process with SHARD_SIZE=2
+    c, d = tmp_path / "full2", tmp_path / "split2"
+    monkeypatch.setattr(P, "SHARD_SIZE", 2)
+    monkeypatch.setenv(E.CLEAN_MARKER, "1")
+    rc = E.main(["run", "SH2", *map(str, common), "--procs", "1", "--evals", str(c)])
+    assert rc == 0
+    rc0 = E.main(
+        ["run", "SH2", *map(str, common), "--procs", "1", "--shards", "0", "--evals", str(d)]
+    )
+    assert rc0 == 0
+    assert not (d / "SMOKE" / "SH2.sha256").exists()
+    assert (d / "SMOKE" / "SH2" / "shards" / f"s{SMOKE0}_{SMOKE0 + 2}.jsonl").is_file()
+    assert not (d / "SMOKE" / "SH2" / "shards" / f"s{SMOKE0 + 2}_{SMOKE0 + 4}.jsonl").exists()
+    rc1 = E.main(
+        ["run", "SH2", *map(str, common), "--procs", "1", "--shards", "1", "--evals", str(d)]
+    )
+    assert rc1 == 0
+    assert (d / "SMOKE" / "SH2.sha256").is_file()
+    assert arm_files(c, "SMOKE", "SH2") == arm_files(d, "SMOKE", "SH2")
+    assert (c / "SMOKE" / "SH2.sha256").read_bytes() == (d / "SMOKE" / "SH2.sha256").read_bytes()
+
+
+@needs_tree_wheel
+def test_rs_eval_env_matches_python_env_and_boss_tracker(tmp_path):
+    """`ppo.e2e.rsenv:eval_env` + `StudentPolicy` must produce identical gameplay outcomes,
+    decision counts, steps, bosses, and end state as `ppo.e2e.env:E2EEnv`."""
+    from ppo.e2e import net as N
+
+    ckpt = tmp_path / "tiny.pt"
+    net = N.E2ENet(N.NetConfig(dim=32, n_layers=1, n_heads=2, ffn=64), seed=3).eval()
+    N.save_checkpoint(ckpt, net)
+    a, b = tmp_path / "py", tmp_path / "rs"
+    base = [
+        "run",
+        "CMP",
+        "SMOKE",
+        2,
+        SMOKE0,
+        "--policy",
+        "ppo.e2e.net:make_student",
+        "--ckpt",
+        str(ckpt),
+        "--procs",
+        1,
+        "--games",
+        2,
+        *LOOSE,
+    ]
+    r_py = evaluate(*base, "--env", "ppo.e2e.env:E2EEnv", "--evals", a)
+    assert r_py.returncode == 0, r_py.stderr
+    r_rs = evaluate(*base, "--env", "ppo.e2e.rsenv:eval_env", "--evals", b)
+    assert r_rs.returncode == 0, r_rs.stderr
+    rows_py = [
+        json.loads(x) for x in next(iter(arm_files(a, "SMOKE", "CMP").values())).splitlines()
+    ]
+    rows_rs = [
+        json.loads(x) for x in next(iter(arm_files(b, "SMOKE", "CMP").values())).splitlines()
+    ]
+    for rp, rr in zip(rows_py, rows_rs, strict=True):
+        for k in (
+            "seed",
+            "outcome",
+            "won",
+            "cap",
+            "steps",
+            "n_decisions",
+            "bosses",
+            "end",
+            "final",
+        ):
+            assert rr[k] == rp[k], f"seed {rp['seed']} mismatch on {k}: {rr[k]} != {rp[k]}"

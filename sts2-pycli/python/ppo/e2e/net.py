@@ -80,6 +80,7 @@ token、option、PRIV 和 pool 的数量会填充到固定分桶（`LEN_BUCKETS`
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import os
@@ -1264,6 +1265,7 @@ class Varlen:
         self.cu_q, self.cu_k, self.max_q, self.max_k = cu_q, cu_k, int(max_q), int(max_k)
         self.n_q, self.n_k, self.mode = int(n_q), int(n_k), mode
         self._rc: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._cu_lists: tuple[list[int], list[int]] | None = None
 
     def _row_col(self, which: str) -> tuple[torch.Tensor, torch.Tensor]:
         if which not in self._rc:
@@ -1286,6 +1288,22 @@ class Varlen:
             from torch.nn.attention.varlen import varlen_attn
 
             return varlen_attn(q, k, v, self.cu_q, self.cu_k, self.max_q, self.max_k)
+        if not q.is_cuda and not torch.compiler.is_compiling():
+            if self._cu_lists is None:
+                self._cu_lists = (self.cu_q.tolist(), self.cu_k.tolist())
+            cu_q_l, cu_k_l = self._cu_lists
+            out = q.new_empty(q.shape)
+            for i in range(len(cu_q_l) - 1):
+                qs, qe = cu_q_l[i], cu_q_l[i + 1]
+                ks, ke = cu_k_l[i], cu_k_l[i + 1]
+                if qe == qs:
+                    continue
+                qi = q[qs:qe].transpose(0, 1).unsqueeze(0)
+                ki = k[ks:ke].transpose(0, 1).unsqueeze(0)
+                vi = v[ks:ke].transpose(0, 1).unsqueeze(0)
+                ai = F.scaled_dot_product_attention(qi, ki, vi)
+                out[qs:qe] = ai.squeeze(0).transpose(0, 1)
+            return out
         b = self.cu_q.shape[0] - 1
         rq, cq = self._row_col("q")
         rk, ck = self._row_col("k")
@@ -1673,13 +1691,14 @@ class Block(nn.Module):
         n, d = x.shape
         hd = d // self.heads
         h1 = self.n1(x)
+        h1_at = h1[at]
         w = self.qkv.weight
         kv = F.linear(h1, w[d:]).view(n, 2, self.heads, hd).unbind(1)
-        q = F.linear(h1[at], w[:d]).view(len(at), self.heads, hd)
+        q = F.linear(h1_at, w[:d]).view(len(at), self.heads, hd)
         q, k = self._apply_qk_norm(q, kv[0])
         a = attn(q, k, kv[1]).reshape(len(at), d)
         if self.gate is not None:
-            a = a * torch.sigmoid(self.gate(h1[at]))
+            a = a * torch.sigmoid(self.gate(h1_at))
         y = x[at] + self.out(a)
         return self._mlp_query(y)
 
@@ -1695,6 +1714,9 @@ class Block(nn.Module):
                 h = self.n2(y)
                 return y + self.w2(F.silu(self.w1(h)) * self.v(h))
         h = self.n2(y)
+        if not self.training and self._serve_wv_w is not None:
+            u, v_ff = F.linear(h, self._serve_wv_w).chunk(2, dim=-1)
+            return y + self.w2(F.silu(u) * v_ff)
         return y + self.w2(F.silu(self.w1(h)) * self.v(h))
 
 
@@ -2000,6 +2022,20 @@ class E2ENet(nn.Module):
                 dead = sorted(set(range(1, n)) - set(live))
                 self.small.weight[[off[C.XC[name]] + k for k in dead]] = 0.0
             self.ids.weight[list(zero_id_rows(L.filled))] = 0.0
+        self._serve_num_w_noprior: torch.Tensor | None = None
+        self._serve_core_s_w: torch.Tensor | None = None
+        self._serve_core_x0_w: torch.Tensor | None = None
+        self._serve_kind_combat_lut: torch.Tensor | None = None
+        self._serve_kind_ooc_lut: torch.Tensor | None = None
+
+    def train(self, mode: bool = True) -> E2ENet:
+        if mode:
+            self._serve_num_w_noprior = None
+            self._serve_core_s_w = None
+            self._serve_core_x0_w = None
+            self._serve_kind_combat_lut = None
+            self._serve_kind_ooc_lut = None
+        return super().train(mode)
 
     # ── 阀门开关与先验表 ──
 
@@ -2023,6 +2059,7 @@ class E2ENet(nn.Module):
             raise ValueError(f"prior sha256 {sha256!r} is not the table's ({got})")
         self.prior.copy_(t.to(self.prior.device))
         self.prior_sha256 = got
+        self._serve_num_w_noprior = None
 
     # ── 子组件 ──
 
@@ -2056,6 +2093,7 @@ class E2ENet(nn.Module):
             x, prior = self._lookups(
                 cat.reshape(b * t, n_cat), sec.reshape(b * t), priv, bf16_bwd=bf16_ac
             )
+            assert prior is not None
             x, prior = x.view(b, t, d), prior.view(b, t, -1)
             if pool_cnt.shape[1]:
                 cnt = pool_cnt.float()
@@ -2072,11 +2110,17 @@ class E2ENet(nn.Module):
         return out
 
     def _lookups(
-        self, cat: torch.Tensor, sec: torch.Tensor, priv: bool, *, bf16_bwd: bool = False
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self,
+        cat: torch.Tensor,
+        sec: torch.Tensor,
+        priv: bool,
+        *,
+        bf16_bwd: bool = False,
+        need_prior: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """扁平 token（`cat` `[N, N_CAT]`，`sec` `[N]`）的逐 token 查表：返回
         分区、ID 与小类别列 embedding 的总和 `[N, D]`，以及 `X_ID_MAIN` 对应的
-        content prior 行 `[N, N_PRIOR]`。调用时须关闭 autocast。"""
+        content prior 行 `[N, N_PRIOR]`（`need_prior=False` 时返回 None）。调用时须关闭 autocast。"""
         gain = self.priv_id_gain if priv else self.id_gain
         x = self.sec(sec)
         for k, col in enumerate(self.layout.id_cols):
@@ -2084,7 +2128,8 @@ class E2ENet(nn.Module):
         v = cat[:, self.small_cols]
         idx = torch.where(v == self.small_absent, 0, v + self.small_off)
         x = x + small_bag(idx, self.small.weight, disjoint_nonzero=True, bf16_bwd=bf16_bwd)
-        return x, self.prior[cat[:, self.layout.main_col]]
+        prior = self.prior[cat[:, self.layout.main_col]] if need_prior else None
+        return x, prior
 
     def embed_packed(
         self,
@@ -2102,14 +2147,28 @@ class E2ENet(nn.Module):
             torch.is_autocast_enabled(cat.device.type)
             and torch.get_autocast_dtype(cat.device.type) == torch.bfloat16
         )
+        skip_prior = (
+            not self.training
+            and self._serve_num_w_noprior is not None
+            and self._serve_num_w_noprior.device == cat.device
+        )
         with torch.autocast(cat.device.type, enabled=False):
-            x, prior = self._lookups(cat, sec, priv, bf16_bwd=bf16_ac)
-            wn = pool_wn.float()[:, None]
-            pe = self.ids.weight[pool_vid] * (wn * self.pool_gain)
-            pp = self.prior[pool_vid] * wn
-            x = x.index_add(0, pool_tok, pe)
-            prior = prior.index_add(0, pool_tok, pp)
-        out = x + self.num(torch.cat([cont, prior], -1))
+            x, prior = self._lookups(cat, sec, priv, bf16_bwd=bf16_ac, need_prior=not skip_prior)
+            if pool_tok.numel() > 0:
+                wn = pool_wn.float()[:, None]
+                pe = self.ids.weight[pool_vid] * (wn * self.pool_gain)
+                x = x.index_add(0, pool_tok, pe)
+                if not skip_prior:
+                    assert prior is not None
+                    pp = self.prior[pool_vid] * wn
+                    prior = prior.index_add(0, pool_tok, pp)
+        if skip_prior:
+            assert self._serve_num_w_noprior is not None
+            num_h = F.linear(symlog(cont.float()), self._serve_num_w_noprior, self.num.inp.bias)
+            out = x + self.num.out(F.silu(num_h))
+        else:
+            assert prior is not None
+            out = x + self.num(torch.cat([cont, prior], -1))
         if bf16_ac:
             out = out.to(torch.bfloat16)
         return out
@@ -2140,8 +2199,16 @@ class E2ENet(nn.Module):
         """预计算循环不变量 `x0` 的锚定投影（等价于 `core_adapter` 右半列乘以 `RMSNorm(x0)`）。"""
         assert self.core_x0_norm is not None
         assert self.core_adapter is not None
-        d = x0.shape[-1]
-        return F.linear(self.core_x0_norm(x0), self.core_adapter.weight[:, d:])
+        w = (
+            self._serve_core_x0_w
+            if (
+                not self.training
+                and self._serve_core_x0_w is not None
+                and self._serve_core_x0_w.device == x0.device
+            )
+            else self.core_adapter.weight[:, x0.shape[-1] :]
+        )
+        return F.linear(self.core_x0_norm(x0), w)
 
     def _core_fuse_hoisted(
         self, s: torch.Tensor, x0_proj: torch.Tensor, out_dtype: torch.dtype
@@ -2149,10 +2216,16 @@ class E2ENet(nn.Module):
         """输入锚定融合（复用循环外预计算的 `x0_proj`，并保持残差流为 `out_dtype`）。"""
         assert self.core_s_norm is not None
         assert self.core_adapter is not None
-        d = s.shape[-1]
-        return (F.linear(self.core_s_norm(s), self.core_adapter.weight[:, :d]) + x0_proj).to(
-            out_dtype
+        w = (
+            self._serve_core_s_w
+            if (
+                not self.training
+                and self._serve_core_s_w is not None
+                and self._serve_core_s_w.device == s.device
+            )
+            else self.core_adapter.weight[:, : s.shape[-1]]
         )
+        return (F.linear(self.core_s_norm(s), w) + x0_proj).to(out_dtype)
 
     def _core_fuse(self, s: torch.Tensor, x0: torch.Tensor) -> torch.Tensor:
         """Huginn 风格输入锚定融合：`Linear([RMSNorm(s); RMSNorm(x0)])`。"""
@@ -2231,10 +2304,24 @@ class E2ENet(nn.Module):
 
     @torch.no_grad()
     def refresh_serve_cache(self) -> None:
-        """Refresh pre-concatenated per-block serving weights in-place (for eval mode)."""
+        """Refresh pre-concatenated per-block and eval serving weights in-place."""
         for m in self.modules():
             if isinstance(m, Block):
                 m.refresh_serve_cache()
+        if self.prior_sha256 is None and not bool(self.prior.any()):
+            self._serve_num_w_noprior = self.num.inp.weight[:, : C.N_CONT].detach().contiguous()
+        else:
+            self._serve_num_w_noprior = None
+        if self.core_adapter is not None:
+            d = self.cfg.dim
+            self._serve_core_s_w = self.core_adapter.weight[:, :d].detach().contiguous()
+            self._serve_core_x0_w = self.core_adapter.weight[:, d:].detach().contiguous()
+        else:
+            self._serve_core_s_w = None
+            self._serve_core_x0_w = None
+        kw = self.kind.weight.detach()
+        self._serve_kind_combat_lut = F.linear(kw, self.head_combat.kind.weight.detach())
+        self._serve_kind_ooc_lut = F.linear(kw, self.head_ooc.kind.weight.detach())
 
     def policy(self, b: TokenBatch, *, bf16: bool | None = None) -> torch.Tensor:
         """计算 policy logits `[B, A]`（fp32，`opt_mask` 之外为 -inf）。不读取任何 PRIV 字段。
@@ -2277,9 +2364,13 @@ class E2ENet(nn.Module):
         value = torch.where(b.is_combat, v_combat, v_run)
         return NetOut(logits, logp, v_combat, v_run, value), v_hs
 
-    def _trunk_packed(self, pb: PackedBatch, mode: str) -> tuple[torch.Tensor, torch.Tensor]:
+    def _trunk_packed(
+        self, pb: PackedBatch, mode: str, *, policy_query_last: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """在 `PackedBatch` 上执行 `trunk`：返回 `[N, D]` 的 residual stream 与 normed
-        outputs，仅基于 honest token 字段计算（不读取任何 PRIV 字段）。"""
+        outputs，仅基于 honest token 字段计算（不读取任何 PRIV 字段）。
+        当 `policy_query_last=True` 且存在可裁剪的末层 block 时，仅对 `{RUNCTX} ∪ cls_tok`
+        执行末层 query 与 `self.norm`，返回 `(h_opt, h_state)` 供 `_logits_packed_hs` 直接打分。"""
         x = self.embed_packed(pb.cat, pb.cont, pb.sec, pb.pool_tok, pb.pool_vid, pb.pool_wn)
         n = x.shape[0]
         b = pb.n_real
@@ -2309,9 +2400,20 @@ class E2ENet(nn.Module):
             max_len_use = pb.max_len
             n_use = n
         attn = Varlen(cu_use, cu_use, max_len_use, max_len_use, n_use, n_use, mode)
-        for blk in self.blocks:
-            x = blk.forward_packed(x, attn)
-        if self.core_blocks is not None:
+        n_cls = int(pb.cls_tok.shape[0])
+        prune_last = policy_query_last and b > 0 and n_cls > 0
+        last_blk: Block | None = None
+        if self.core_blocks is None:
+            if prune_last and len(self.blocks) > 0:
+                for blk in self.blocks[:-1]:
+                    x = blk.forward_packed(x, attn)
+                last_blk = self.blocks[-1]
+            else:
+                for blk in self.blocks:
+                    x = blk.forward_packed(x, attn)
+        else:
+            for blk in self.blocks:
+                x = blk.forward_packed(x, attn)
             x0 = x
             res_dtype = x0.dtype
             fixed = self.fixed_loops
@@ -2387,21 +2489,105 @@ class E2ENet(nn.Module):
                         break
                 s_done = torch.cat(list(reversed(done_parts)), dim=0)
                 x = s_done[inv_tok]
-            if self.coda_blocks is not None:
-                for blk in self.coda_blocks:
-                    x = blk.forward_packed(x, attn)
+            if self.coda_blocks is not None and len(self.coda_blocks) > 0:
+                if prune_last:
+                    for blk in self.coda_blocks[:-1]:
+                        x = blk.forward_packed(x, attn)
+                    last_blk = self.coda_blocks[-1]
+                else:
+                    for blk in self.coda_blocks:
+                        x = blk.forward_packed(x, attn)
+        if last_blk is not None:
+            n_cls_row = torch.bincount(pb.cls_row, minlength=b)
+            n_q_row = n_cls_row + 1
+            cu_q = torch.zeros(b + 1, dtype=torch.int32, device=x.device)
+            cu_q[1:] = torch.cumsum(n_q_row, dim=0).to(torch.int32)
+            state_out_idx = cu_q[:-1].long()
+            opt_out_idx = torch.arange(n_cls, device=x.device) + 1 + pb.cls_row
+            at = torch.empty(b + n_cls, dtype=torch.long, device=x.device)
+            at[state_out_idx] = cu_use[:-1].long()
+            at[opt_out_idx] = orig_dst[pb.cls_tok] if orig_dst is not None else pb.cls_tok
+            attn_q = Varlen(cu_q, cu_use, int(n_q_row.max()), max_len_use, b + n_cls, n_use, mode)
+            h_q = self.norm(last_blk.forward_query(x, at, attn_q))
+            return h_q[opt_out_idx], h_q[state_out_idx]
         if orig_dst is not None:
             x = x[orig_dst]
-        return x, self.norm(x)
+        h = self.norm(x)
+        if policy_query_last:
+            return h[pb.cls_tok], h[pb.cu[:-1].long()]
+        return x, h
 
-    def _logits_packed(self, h: torch.Tensor, pb: PackedBatch) -> torch.Tensor:
-        """在紧排输出 `h` `[N, D]` 上执行 `_logits`：返回 `[B, A]`，有效选项类别之外为 -inf。"""
-        h_opt = h[pb.cls_tok]
-        h_state = h[pb.cu[:-1].long()]
-        e_kind = self.kind(pb.cls_kind)
+    def _score_head_eval(
+        self,
+        head: PolicyHead,
+        lut: torch.Tensor | None,
+        h_opt: torch.Tensor,
+        h_state: torch.Tensor,
+        row: torch.Tensor,
+        cls_kind: torch.Tensor,
+    ) -> torch.Tensor:
+        k_proj = (
+            lut[cls_kind]
+            if (lut is not None and lut.device == h_opt.device and lut.dtype == h_opt.dtype)
+            else head.kind(self.kind(cls_kind))
+        )
+        z = F.silu(head.opt(h_opt) + k_proj + head.state(h_state)[row])
+        with torch.autocast(z.device.type, enabled=False):
+            return F.linear(z.float(), head.out.weight, head.out.bias).squeeze(-1)
+
+    def _logits_packed_hs(
+        self, h_opt: torch.Tensor, h_state: torch.Tensor, pb: PackedBatch
+    ) -> torch.Tensor:
+        """在已抽取的 `(h_opt, h_state)` 上执行 `_logits_packed`：返回 `[B, A]`。"""
         row = pb.cls_row
+        if not self.training and not h_opt.is_cuda and not torch.compiler.is_compiling():
+            is_c = pb.is_combat[row]
+            n_c = int(is_c.sum())
+            n_all = int(row.shape[0])
+            ctx = (
+                torch.autocast(h_opt.device.type, enabled=False)
+                if self.cfg.fp32_heads
+                else contextlib.nullcontext()
+            )
+            with ctx:
+                ho = h_opt.float() if self.cfg.fp32_heads else h_opt
+                hs = h_state.float() if self.cfg.fp32_heads else h_state
+                if n_c == n_all:
+                    z = self._score_head_eval(
+                        self.head_combat, self._serve_kind_combat_lut, ho, hs, row, pb.cls_kind
+                    )
+                elif n_c == 0:
+                    z = self._score_head_eval(
+                        self.head_ooc, self._serve_kind_ooc_lut, ho, hs, row, pb.cls_kind
+                    )
+                else:
+                    c_idx = torch.nonzero(is_c, as_tuple=True)[0]
+                    o_idx = torch.nonzero(~is_c, as_tuple=True)[0]
+                    zc = self._score_head_eval(
+                        self.head_combat,
+                        self._serve_kind_combat_lut,
+                        ho[c_idx],
+                        hs,
+                        row[c_idx],
+                        pb.cls_kind[c_idx],
+                    )
+                    zo = self._score_head_eval(
+                        self.head_ooc,
+                        self._serve_kind_ooc_lut,
+                        ho[o_idx],
+                        hs,
+                        row[o_idx],
+                        pb.cls_kind[o_idx],
+                    )
+                    z = zc.new_empty((n_all,))
+                    z[c_idx] = zc
+                    z[o_idx] = zo
+            out = z.new_full((pb.n_real * pb.n_opt,), float("-inf"))
+            out[pb.cls_dst] = z
+            return out.view(pb.n_real, pb.n_opt)
+        e_kind = self.kind(pb.cls_kind)
         if self.cfg.fp32_heads:
-            with torch.autocast(h.device.type, enabled=False):
+            with torch.autocast(h_opt.device.type, enabled=False):
                 h_opt, h_state, e_kind = h_opt.float(), h_state.float(), e_kind.float()
                 zc = self.head_combat.forward_packed(h_opt, h_state, e_kind, row)
                 zo = self.head_ooc.forward_packed(h_opt, h_state, e_kind, row)
@@ -2413,11 +2599,28 @@ class E2ENet(nn.Module):
         out[pb.cls_dst] = z
         return out.view(pb.n_real, pb.n_opt)
 
+    def _logits_packed(self, h: torch.Tensor, pb: PackedBatch) -> torch.Tensor:
+        """在紧排输出 `h` `[N, D]` 上执行 `_logits`：返回 `[B, A]`，有效选项类别之外为 -inf。"""
+        return self._logits_packed_hs(h[pb.cls_tok], h[pb.cu[:-1].long()], pb)
+
     def policy_packed(
-        self, pb: PackedBatch, *, bf16: bool | None = None, attn: str = "auto"
+        self,
+        pb: PackedBatch,
+        *,
+        bf16: bool | None = None,
+        attn: str = "auto",
+        query_last: bool = False,
     ) -> torch.Tensor:
         """在 `PackedBatch` 上执行 `policy`：返回 logits `[B, A]`。不读取任何 PRIV 字段。"""
         with self._autocast(pb.cat.device, bf16):
+            if (
+                query_last
+                and not self.training
+                and not pb.cat.is_cuda
+                and not torch.compiler.is_compiling()
+            ):
+                h_opt, h_state = self._trunk_packed(pb, attn, policy_query_last=True)
+                return self._logits_packed_hs(h_opt, h_state, pb)
             _, h = self._trunk_packed(pb, attn)
             return self._logits_packed(h, pb)
 
@@ -2499,6 +2702,26 @@ class E2ENet(nn.Module):
         self.fixed_loops = loops
         try:
             return self.policy(b, bf16=bf16)[: b.n_real].argmax(-1)
+        finally:
+            self.fixed_loops = prev
+
+    @torch.inference_mode()
+    def act_greedy_packed(
+        self, pb: PackedBatch, *, bf16: bool | None = None, attn: str = "auto"
+    ) -> torch.Tensor:
+        """同 `act_greedy`，但走无填充紧排 `policy_packed` 路径，完全保持 `STS2_E2E_EVAL_LOOPS` / `eval_loops` 语义。"""
+        if self.core_blocks is None or self.fixed_loops is not None:
+            return self.policy_packed(pb, bf16=bf16, attn=attn, query_last=True)[
+                : pb.n_real
+            ].argmax(-1)
+        env_loops = os.environ.get("STS2_E2E_EVAL_LOOPS")
+        loops = int(env_loops) if env_loops else self.cfg.eval_loops
+        prev = self.fixed_loops
+        self.fixed_loops = loops
+        try:
+            return self.policy_packed(pb, bf16=bf16, attn=attn, query_last=True)[
+                : pb.n_real
+            ].argmax(-1)
         finally:
             self.fixed_loops = prev
 
@@ -2991,6 +3214,14 @@ class TokenizerRows:
         tk = self.tokens.encode(d, rare=self.rare, priv=False)
         return self.tokens.row_batch([tk], run_uid=[d.run_uid], t=[d.row])
 
+    def encode_batch(self, decisions: Sequence[Any]) -> dict[str, np.ndarray]:
+        tks = [self.tokens.encode(d, rare=self.rare, priv=False) for d in decisions]
+        return self.tokens.row_batch(
+            tks,
+            run_uid=[d.run_uid for d in decisions],
+            t=[d.row for d in decisions],
+        )
+
 
 class StudentPolicy:
     """基于 `E2ENet` 的贪心策略：在每个决策处选择 argmax 合并选项类别。
@@ -3016,6 +3247,7 @@ class StudentPolicy:
         meta: Mapping[str, Any] | None = None,
     ) -> None:
         self.net = net.to(device).eval()
+        self.net.refresh_serve_cache()
         self.device = torch.device(device)
         self.bf16 = bool(bf16)
         self.tokenizer = tokenizer
@@ -3055,13 +3287,13 @@ class StudentPolicy:
         if end is not None:
             end(key)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(self, rb: Mapping[str, np.ndarray]) -> list[int]:
-        """返回行批次中每一行的贪心合并选项类别索引。"""
+        """返回行批次中每一行的贪心合并选项类别索引（无填充紧排 policy-only 路径）。"""
         if len(rb["n_tok"]) == 0:
             return []
-        b = to_batch(rb, self.device)
-        return [int(i) for i in self.net.act_greedy(b, bf16=self.bf16).cpu()]
+        pb = to_packed(rb, self.device, policy_only=True)
+        return [int(i) for i in self.net.act_greedy_packed(pb, bf16=self.bf16).cpu()]
 
     def row(self, d: Any) -> Mapping[str, np.ndarray]:
         """将决策 `d` 转为单行行批次：优先调用 `encode_row(d)`，否则调用
@@ -3075,7 +3307,23 @@ class StudentPolicy:
         return decision_row(e, self.tokenizer.encode(e))
 
     def act_decisions(self, decisions: Sequence[Any]) -> list[int]:
-        """先对每个决策调用 `row(d)`，再执行 `act`。"""
+        """将决策序列编码为行批次并执行 `act`：支持 `RsDecision` 直通 `raw_row_batch`
+        以及 `TokenizerRows.encode_batch` 免二次拼接。"""
+        if not decisions:
+            return []
+        if hasattr(decisions[0], "raw_tok"):
+            from .rsenv import raw_row_batch
+
+            rb = raw_row_batch(
+                [d.raw_tok for d in decisions],
+                t=[d.row for d in decisions],
+            )
+            return self.act(rb)
+        enc_batch = getattr(self.encode_row, "encode_batch", None)
+        if enc_batch is not None:
+            return self.act(enc_batch(decisions))
+        if len(decisions) == 1:
+            return self.act(self.row(decisions[0]))
         return self.act(concat_rows([self.row(d) for d in decisions]))
 
 

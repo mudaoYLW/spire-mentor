@@ -370,7 +370,7 @@ class RawEnv:
 
 
 def is_decision(out: Any) -> bool:
-    return hasattr(out, "members")
+    return hasattr(out, "n_classes") or hasattr(out, "members")
 
 
 def boss_slot(rm: Any, coord: Sequence[int]) -> tuple[str | None, str | None]:
@@ -500,6 +500,8 @@ class _Game:
     tracker: Any
     out: Any
     decisions: int = 0
+    is_rust: bool = False
+    last_unit: tuple[str, int] | None = None
 
     def live(self) -> bool:
         return is_decision(self.out) and not getattr(self.out, "bootstrap", False)
@@ -556,10 +558,22 @@ class Player:
     def _play(self, seed: int) -> dict[str, Any]:
         g = self._open(seed)
         while g.live():
-            g.tracker.observe(g.env.rm)
+            self._observe(g)
             (choice,) = self.policy.act_decisions([g.out])
             self._step(g, choice)
         return self._finish(g)
+
+    @staticmethod
+    def _observe(g: _Game) -> None:
+        if g.is_rust:
+            d = g.out
+            unit = getattr(d, "unit", None)
+            is_combat = bool(getattr(d, "is_combat", True))
+            if (unit != g.last_unit and is_combat) or (g.tracker._at is not None and not is_combat):
+                g.tracker.observe(g.env.rm)
+            g.last_unit = unit
+            return
+        g.tracker.observe(g.env.rm)
 
     def _open(self, seed: int) -> _Game:
         begin = getattr(self.policy, "begin_run", None)
@@ -569,9 +583,17 @@ class Player:
         if begin is not None and (end is None or not self._games):
             begin(seed)
         env = self.make_env(seed)
-        return _Game(seed, env, BossTracker(), env.reset())
+        return _Game(
+            seed,
+            env,
+            BossTracker(),
+            env.reset(),
+            is_rust=bool(getattr(env, "rust", False)),
+        )
 
     def _evict(self, g: _Game) -> None:
+        if g.is_rust:
+            return
         end = getattr(self.policy, "end_run", None)
         if end is None:
             return
@@ -581,7 +603,7 @@ class Player:
 
     @staticmethod
     def _step(g: _Game, choice: Any) -> None:
-        n = len(g.out.members)
+        n = int(g.out.n_classes) if hasattr(g.out, "n_classes") else len(g.out.members)
         if isinstance(choice, bool) or not 0 <= int(choice) < n:
             raise ValueError(f"policy chose class {choice!r} of {n}")
         g.out = g.env.step(int(choice))
@@ -608,7 +630,7 @@ class Player:
         for g in self._games:
             if g.live():
                 try:
-                    g.tracker.observe(g.env.rm)
+                    self._observe(g)
                     live.append(g)
                     continue
                 except BaseException as e:
@@ -712,7 +734,7 @@ def _worker_main(task_conn: Any, result_conn: Any, cfg: dict[str, Any]) -> None:
 
     ``cfg["handler"]`` 指定一个类（``module:Class``），以 ``cfg["handler_args"]`` 实例化；
     其 ``play(task)`` 必须返回可 pickle 的结果且不应抛出异常（抛出异常会终止 Worker，
-    进程池随后将其记为错误）。若构造处理器时加载了 torch，则将其限制为单线程（B3）。
+    进程池随后将其记为错误）。若构造处理器时加载了 torch，则按 ``torch_threads``（默认 1）设线程数（B3）。
     """
     if cfg.get("quiet_stdout"):
         devnull = os.open(os.devnull, os.O_WRONLY)
@@ -727,7 +749,7 @@ def _worker_main(task_conn: Any, result_conn: Any, cfg: dict[str, Any]) -> None:
         return
     torch = sys.modules.get("torch")  # 运行神经网络的处理器会加载 torch
     if torch is not None:
-        torch.set_num_threads(1)
+        torch.set_num_threads(max(1, int(cfg.get("torch_threads") or 1)))
     result_conn.send(("ready", None))
     games = int(cfg.get("games") or 1)
     if games > 1 and hasattr(handler, "advance"):
@@ -801,8 +823,22 @@ class Pool:
         task_r, task_w = ctx.Pipe(duplex=False)
         res_r, res_w = ctx.Pipe(duplex=False)
         proc = ctx.Process(target=_worker_main, args=(task_r, res_w, self.cfg), daemon=True)
-        with OC.worker_thread_env():  # 从 exec 起生效于 Worker 环境中
-            proc.start()
+        threads = max(1, int(self.cfg.get("torch_threads") or 1))
+        if threads == 1:
+            with OC.worker_thread_env():  # 从 exec 起生效于 Worker 环境中
+                proc.start()
+        else:
+            t_str = str(threads)
+            old = {k: os.environ.get(k) for k in OC.WORKER_THREAD_ENV}
+            os.environ.update({k: t_str for k in OC.WORKER_THREAD_ENV})
+            try:
+                proc.start()
+            finally:
+                for k, v in old.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
         task_r.close()
         res_w.close()
         return _Worker(proc=proc, tasks=task_w, results=res_r)
@@ -1041,6 +1077,30 @@ def _summary(rows: Iterable[dict[str, Any]]) -> str:
     )
 
 
+def _parse_shards(spec: str | None, total: int) -> list[int] | None:
+    """解析逗号分隔的 0-based 分片索引（如 `'0'` 或 `'0,1'`），校验合法范围 `[0, total)`。"""
+    if spec is None:
+        return None
+    out: list[int] = []
+    seen: set[int] = set()
+    for part in spec.split(","):
+        s = part.strip()
+        if not s:
+            continue
+        try:
+            idx = int(s)
+        except ValueError:
+            raise EvalError(f"--shards expects comma-separated integers, got {spec!r}") from None
+        if not 0 <= idx < total:
+            raise EvalError(f"--shards index {idx} out of range 0..{total - 1}")
+        if idx not in seen:
+            seen.add(idx)
+            out.append(idx)
+    if not out:
+        raise EvalError(f"--shards cannot be empty, got {spec!r}")
+    return out
+
+
 def run_cmd(args: argparse.Namespace, argv: Sequence[str]) -> int:
     panel = P.runner_panel(args.panel)
     P.check_slice(panel, args.seed_start, args.n)
@@ -1051,10 +1111,16 @@ def run_cmd(args: argparse.Namespace, argv: Sequence[str]) -> int:
     loose = [f for f in ("allow_unpinned", "allow_dirty", "allow_plain_wheel") if getattr(args, f)]
     if panel.sealed and loose:
         raise EvalError(f"{panel.name} takes no --{loose[0].replace('_', '-')}")
+    if panel.sealed and args.shards:
+        raise EvalError(f"{panel.name} takes no --shards")
     if args.procs < 1:
         raise EvalError("--procs must be positive")
     if args.games < 1:
         raise EvalError("--games must be positive")
+    if args.torch_threads < 1:
+        raise EvalError("--torch-threads must be positive")
+    ranges = shard_ranges(args.seed_start, args.n)
+    shard_indices = _parse_shards(args.shards, len(ranges))
     for kv in args.set_env:
         if "=" not in kv or not kv.split("=", 1)[0]:
             raise EvalError(f"--set-env needs K=V, got {kv!r}")
@@ -1139,11 +1205,11 @@ def run_cmd(args: argparse.Namespace, argv: Sequence[str]) -> int:
         stamp = dt.datetime.now().astimezone().strftime("%FT%T%z")
         f.write(f"{stamp} {' '.join(argv)}\n")
 
-    # 分片执行：仅运行尚未完成的分片，待该分片所有 seed 收齐后再原子落盘。
-    ranges = shard_ranges(args.seed_start, args.n)
+    # 分片执行：仅运行选定且尚未完成的分片，待该分片所有 seed 收齐后再原子落盘。
+    selected = ranges if shard_indices is None else [ranges[i] for i in shard_indices]
     todo = [
         (lo, hi)
-        for lo, hi in ranges
+        for lo, hi in selected
         if not shard_complete(arm_dir / "shards" / f"s{lo}_{hi}.jsonl", lo, hi)
     ]
     worker_cfg = {
@@ -1158,11 +1224,14 @@ def run_cmd(args: argparse.Namespace, argv: Sequence[str]) -> int:
         "quiet_stdout": bool(args.sealed),
         "stderr_log": str(arm_dir / "logs" / "workers.log") if args.sealed else None,
         "games": args.games,
+        "torch_threads": args.torch_threads,
     }
     print(
         f"evaluate: {args.arm} {panel.name} seeds {args.seed_start}..{args.seed_start + args.n - 1}"
         f" at {sha[:12]}; {len(todo)} of {len(ranges)} shard(s) to run, {args.procs} procs"
-        + (f" x {args.games} games" if args.games > 1 else ""),
+        + (f" x {args.games} games" if args.games > 1 else "")
+        + (f" x {args.torch_threads}t" if args.torch_threads > 1 else "")
+        + (f" (shards {args.shards})" if shard_indices is not None else ""),
         flush=True,
     )
     pending: dict[tuple[int, int], dict[int, dict[str, Any]]] = {r: {} for r in todo}
@@ -1203,7 +1272,7 @@ def run_cmd(args: argparse.Namespace, argv: Sequence[str]) -> int:
     # 出错的 seed 使用同一二进制文件重跑一次（P2）。
     retried = {int(p.name[1:-6]) for p in (arm_dir / "retry").glob("s*.jsonl")}
     errored = []
-    for lo, hi in ranges:
+    for lo, hi in selected:
         with open(arm_dir / "shards" / f"s{lo}_{hi}.jsonl", encoding="utf-8") as f:
             for line in f:
                 r = json.loads(line)
@@ -1219,15 +1288,18 @@ def run_cmd(args: argparse.Namespace, argv: Sequence[str]) -> int:
             errored
         )
 
-    digest = write_manifest(arm_dir, panel_dir / f"{args.arm}.sha256")
+    all_complete = all(
+        shard_complete(arm_dir / "shards" / f"s{lo}_{hi}.jsonl", lo, hi) for lo, hi in ranges
+    )
     rows, retry_rows = [], {}
     for p in (arm_dir / "retry").glob("s*.jsonl"):
         for line in p.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 r = json.loads(line)
                 retry_rows[r["seed"]] = r
+    read_ranges = ranges if all_complete else selected
     n_rows = errs = 0
-    for lo, hi in ranges:
+    for lo, hi in read_ranges:
         with open(arm_dir / "shards" / f"s{lo}_{hi}.jsonl", encoding="utf-8") as f:
             for line in f:
                 r = json.loads(line)
@@ -1237,9 +1309,22 @@ def run_cmd(args: argparse.Namespace, argv: Sequence[str]) -> int:
                 errs += r.get("outcome") == "error"
                 if not args.sealed:
                     rows.append(r)
-    print(f"evaluate: {args.arm} {panel.name} done: rows={n_rows} errors_after_retry={errs}")
-    print(f"evaluate: manifest {panel_dir / (args.arm + '.sha256')} ({digest})")
-    _log(arm_dir, f"done rows={n_rows} errors_after_retry={errs} manifest {digest}")
+    if all_complete:
+        digest = write_manifest(arm_dir, panel_dir / f"{args.arm}.sha256")
+        print(f"evaluate: {args.arm} {panel.name} done: rows={n_rows} errors_after_retry={errs}")
+        print(f"evaluate: manifest {panel_dir / (args.arm + '.sha256')} ({digest})")
+        _log(arm_dir, f"done rows={n_rows} errors_after_retry={errs} manifest {digest}")
+    else:
+        n_done = sum(
+            1
+            for lo, hi in ranges
+            if shard_complete(arm_dir / "shards" / f"s{lo}_{hi}.jsonl", lo, hi)
+        )
+        print(
+            f"evaluate: {args.arm} {panel.name} partial ({n_done}/{len(ranges)} shards):"
+            f" rows={n_rows} errors_after_retry={errs}"
+        )
+        _log(arm_dir, f"partial ({n_done}/{len(ranges)} shards) rows={n_rows} errs={errs}")
     if not args.sealed:
         print(f"evaluate: {_summary(rows)}")
     return 0
@@ -1355,6 +1440,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=1,
         help="runs each worker keeps open, their decisions batched into one policy call "
         "(with --device cuda:N: one forward for all of them)",
+    )
+    run.add_argument(
+        "--torch-threads",
+        type=int,
+        default=1,
+        help="PyTorch/BLAS threads per worker process (default 1)",
+    )
+    run.add_argument(
+        "--shards",
+        default=None,
+        help="comma-separated 0-based shard indices to run (unsealed panels only; e.g. 0 or 0,1)",
     )
     run.add_argument("--hang-timeout", type=float, default=DEFAULT_HANG_TIMEOUT_S)
     run.add_argument("--sealed", action="store_true")
