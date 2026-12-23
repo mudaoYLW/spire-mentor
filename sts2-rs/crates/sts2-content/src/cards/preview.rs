@@ -146,6 +146,13 @@ pub fn calculated_block(
     }
 }
 
+/// Whether `card_id` has a `CalculatedBlockVar` preview in `version`.
+#[inline]
+#[must_use]
+pub fn is_calculated_block(card_id: CardId, version: sts2_core::GameVersion) -> bool {
+    matches!(preview_of(card_id, version), Some((_, ValueKind::Block)))
+}
+
 /// The shared `preview_*` behind `card_id`'s `{Calculated*}` placeholder and
 /// what kind of number it is, or `None` for a card without one. The single
 /// `CardId` → preview table: [`calculated_value`] and `cards::live` both read

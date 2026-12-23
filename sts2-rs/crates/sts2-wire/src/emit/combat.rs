@@ -1886,6 +1886,40 @@ pub fn staged_for_play(state: &CombatState, card_uid: CardUid) -> CombatState {
     staged
 }
 
+/// O(1) card lookup by `CardUid` (arena index `uid - 1`) with linear fallback.
+#[inline]
+fn card_by_uid(state: &CombatState, uid: CardUid) -> Option<&Card> {
+    let idx = uid.0.get().wrapping_sub(1) as usize;
+    state
+        .cards
+        .get(idx)
+        .filter(|c| c.uid == uid)
+        .or_else(|| state.cards.iter().find(|c| c.uid == uid))
+}
+
+/// Run a read-only query `f` against `state` staged as if `card_uid` were moved
+/// from `hand` to `play` (identical to [`staged_for_play`]), reusing a single
+/// lazy scratch `CombatState` clone across hand cards.
+fn with_staged<R>(
+    state: &CombatState,
+    scratch: &mut Option<CombatState>,
+    card_uid: CardUid,
+    f: impl FnOnce(&CombatState) -> R,
+) -> R {
+    let staged = scratch.get_or_insert_with(|| state.clone());
+    let pos = staged.player.hand.iter().position(|&u| u == card_uid);
+    if let Some(p) = pos {
+        staged.player.hand.remove(p);
+    }
+    staged.player.play.push(card_uid);
+    let res = f(staged);
+    staged.player.play.pop();
+    if let Some(p) = pos {
+        staged.player.hand.insert(p, card_uid);
+    }
+    res
+}
+
 /// Read-only damage preview for the live hand — `CombatState.card_damage_preview()`.
 ///
 /// For each hand card with base damage, the damage it would deal to each
@@ -1915,30 +1949,34 @@ pub fn staged_for_play(state: &CombatState, card_uid: CardUid) -> CombatState {
 #[must_use]
 pub fn card_damage_preview(state: &CombatState) -> Vec<BTreeMap<usize, i32>> {
     let mut out = Vec::with_capacity(state.player.hand.len());
-    for card_uid in &state.player.hand {
+    let mut scratch: Option<CombatState> = None;
+    let alive_enemies: smallvec::SmallVec<[(usize, CreatureUid); 8]> = state
+        .enemy_uids
+        .iter()
+        .enumerate()
+        .filter(|(_, uid)| alive(state, **uid))
+        .map(|(i, &uid)| (i, uid))
+        .collect();
+    for &card_uid in &state.player.hand {
         let mut entry = BTreeMap::new();
-        if let Some(card) = state.cards.iter().find(|c| c.uid == *card_uid) {
-            let base = card.base_damage;
-            let card_id = card.card_id;
-            if base > 0 {
-                let staged = staged_for_play(state, *card_uid);
-                for (idx, enemy_uid) in staged.enemy_uids.iter().enumerate() {
-                    let alive = staged
-                        .creatures
-                        .iter()
-                        .any(|c| c.id == enemy_uid.0 && c.current_hp > 0);
-                    if !alive {
-                        continue;
-                    }
-                    let dmg = sts2_core::damage::compute_modified_damage(
-                        &staged,
-                        sts2_core::hooks::CreatureRef::Player,
-                        *enemy_uid,
-                        base,
-                        sts2_core::hooks::ValueProps::MOVE,
-                        Some(card_id),
-                    );
-                    entry.insert(idx, dmg);
+        if !alive_enemies.is_empty() {
+            if let Some(card) = card_by_uid(state, card_uid) {
+                let base = card.base_damage;
+                let card_id = card.card_id;
+                if base > 0 {
+                    with_staged(state, &mut scratch, card_uid, |staged| {
+                        for &(idx, enemy_uid) in &alive_enemies {
+                            let dmg = sts2_core::damage::compute_modified_damage(
+                                staged,
+                                sts2_core::hooks::CreatureRef::Player,
+                                enemy_uid,
+                                base,
+                                sts2_core::hooks::ValueProps::MOVE,
+                                Some(card_id),
+                            );
+                            entry.insert(idx, dmg);
+                        }
+                    });
                 }
             }
         }
@@ -1964,20 +2002,19 @@ pub fn card_damage_preview(state: &CombatState) -> Vec<BTreeMap<usize, i32>> {
 #[must_use]
 pub fn card_block_preview(state: &CombatState) -> Vec<Option<i32>> {
     let mut out = Vec::with_capacity(state.player.hand.len());
-    for card_uid in &state.player.hand {
-        let base = state
-            .cards
-            .iter()
-            .find(|c| c.uid == *card_uid)
-            .map_or(0, |c| c.base_block);
+    let mut scratch: Option<CombatState> = None;
+    for &card_uid in &state.player.hand {
+        let base = card_by_uid(state, card_uid).map_or(0, |c| c.base_block);
         if base > 0 {
-            let staged = staged_for_play(state, *card_uid);
-            // A face preview has no `cardPlay`: Stretch answers it unspent.
-            let stretched = sts2_core::fool::stretch_preview_state(&staged, *card_uid);
-            out.push(Some(sts2_core::card_effects::modify_player_block_move(
-                stretched.as_ref().unwrap_or(&staged),
-                base,
-            )));
+            let blk = with_staged(state, &mut scratch, card_uid, |staged| {
+                // A face preview has no `cardPlay`: Stretch answers it unspent.
+                let stretched = sts2_core::fool::stretch_preview_state(staged, card_uid);
+                sts2_core::card_effects::modify_player_block_move(
+                    stretched.as_ref().unwrap_or(staged),
+                    base,
+                )
+            });
+            out.push(Some(blk));
         } else {
             out.push(None);
         }
@@ -2000,26 +2037,94 @@ pub fn card_block_preview(state: &CombatState) -> Vec<Option<i32>> {
 /// omitted, and an empty map means the card deals no damage now. [`card_damage_preview`] is unchanged.
 #[must_use]
 pub fn card_damage_live(state: &CombatState) -> Vec<BTreeMap<usize, (i32, f32)>> {
+    let mut scratch: Option<CombatState> = None;
+    card_damage_live_with(state, &mut scratch)
+}
+
+fn card_damage_live_with(
+    state: &CombatState,
+    scratch: &mut Option<CombatState>,
+) -> Vec<BTreeMap<usize, (i32, f32)>> {
+    let hittable: smallvec::SmallVec<[(usize, CreatureUid); 8]> = state
+        .enemy_uids
+        .iter()
+        .enumerate()
+        .filter(|(_, uid)| state.is_hittable_enemy(**uid))
+        .map(|(i, &uid)| (i, uid))
+        .collect();
     state
         .player
         .hand
         .iter()
-        .map(|card_uid| damage_live_of(state, *card_uid))
+        .map(|&card_uid| damage_live_of_with(state, scratch, &hittable, card_uid))
         .collect()
 }
 
-/// [`card_damage_live`] of one hand card.
-fn damage_live_of(state: &CombatState, card_uid: CardUid) -> BTreeMap<usize, (i32, f32)> {
+/// [`card_damage_live`] of one hand card using a shared lazy scratch state.
+fn damage_live_of_with(
+    state: &CombatState,
+    scratch: &mut Option<CombatState>,
+    hittable: &[(usize, CreatureUid)],
+    card_uid: CardUid,
+) -> BTreeMap<usize, (i32, f32)> {
     let mut entry = BTreeMap::new();
-    let Some(card_id) = state
-        .cards
-        .iter()
-        .find(|c| c.uid == card_uid)
-        .map(|c| c.card_id)
-    else {
+    if hittable.is_empty() {
+        return entry;
+    }
+    let Some(card) = card_by_uid(state, card_uid) else {
         return entry;
     };
-    let staged = staged_for_play(state, card_uid);
+    if card.card_type != sts2_core::cards::CardType::Attack {
+        return entry;
+    }
+    let card_id = card.card_id;
+    let &(first_idx, first_uid) = &hittable[0];
+    let Some(first_la) = sts2_content::cards::live::live_attack(state, card_uid, first_uid) else {
+        return entry;
+    };
+    with_staged(state, scratch, card_uid, |staged| {
+        let dmg0 = sts2_core::damage::compute_modified_damage(
+            staged,
+            first_la.dealer,
+            first_uid,
+            first_la.base,
+            sts2_core::hooks::ValueProps::MOVE,
+            Some(card_id),
+        );
+        entry.insert(first_idx, (dmg0, first_la.hits));
+        for &(idx, enemy_uid) in &hittable[1..] {
+            let Some(la) = sts2_content::cards::live::live_attack(state, card_uid, enemy_uid)
+            else {
+                break;
+            };
+            let dmg = sts2_core::damage::compute_modified_damage(
+                staged,
+                la.dealer,
+                enemy_uid,
+                la.base,
+                sts2_core::hooks::ValueProps::MOVE,
+                Some(card_id),
+            );
+            entry.insert(idx, (dmg, la.hits));
+        }
+    });
+    entry
+}
+
+/// [`card_damage_live`] of one hand card when `staged` is already staged for `card_uid`.
+fn damage_live_of_staged(
+    state: &CombatState,
+    staged: &CombatState,
+    card_uid: CardUid,
+) -> BTreeMap<usize, (i32, f32)> {
+    let mut entry = BTreeMap::new();
+    let Some(card) = card_by_uid(state, card_uid) else {
+        return entry;
+    };
+    if card.card_type != sts2_core::cards::CardType::Attack {
+        return entry;
+    }
+    let card_id = card.card_id;
     for (idx, enemy_uid) in staged.enemy_uids.iter().enumerate() {
         if !staged.is_hittable_enemy(*enemy_uid) {
             continue;
@@ -2028,7 +2133,7 @@ fn damage_live_of(state: &CombatState, card_uid: CardUid) -> BTreeMap<usize, (i3
             break;
         };
         let dmg = sts2_core::damage::compute_modified_damage(
-            &staged,
+            staged,
             la.dealer,
             *enemy_uid,
             la.base,
@@ -2048,27 +2153,56 @@ fn damage_live_of(state: &CombatState, card_uid: CardUid) -> BTreeMap<usize, (i3
 /// none. [`card_block_preview`] is unchanged.
 #[must_use]
 pub fn card_block_live(state: &CombatState) -> Vec<Option<i32>> {
-    let mut out = card_block_preview(state);
-    for (slot, card_uid) in out.iter_mut().zip(&state.player.hand) {
-        if slot.is_some() {
-            continue;
-        }
-        let Some(card) = state.cards.iter().find(|c| c.uid == *card_uid) else {
+    let mut scratch: Option<CombatState> = None;
+    card_block_live_with(state, &mut scratch)
+}
+
+fn card_block_live_with(
+    state: &CombatState,
+    scratch: &mut Option<CombatState>,
+) -> Vec<Option<i32>> {
+    let mut out = Vec::with_capacity(state.player.hand.len());
+    let mut parry_cache: Option<i32> = None;
+    for &card_uid in &state.player.hand {
+        let Some(card) = card_by_uid(state, card_uid) else {
+            out.push(None);
             continue;
         };
-        let staged = staged_for_play(state, *card_uid);
-        *slot = if card.card_id == sts2_core::cards::CardId::SovereignBlade {
-            let parry = state.player_power_amount(sts2_core::powers::PowerKind::Parry);
-            (parry > 0).then(|| {
-                let stretched = sts2_core::fool::stretch_preview_state(&staged, *card_uid);
+        let slot = if card.base_block > 0 {
+            let base = card.base_block;
+            let blk = with_staged(state, scratch, card_uid, |staged| {
+                let stretched = sts2_core::fool::stretch_preview_state(staged, card_uid);
                 sts2_core::card_effects::modify_player_block_move(
-                    stretched.as_ref().unwrap_or(&staged),
-                    parry,
+                    stretched.as_ref().unwrap_or(staged),
+                    base,
                 )
+            });
+            Some(blk)
+        } else if card.card_id == sts2_core::cards::CardId::SovereignBlade {
+            let parry = *parry_cache.get_or_insert_with(|| {
+                state.player_power_amount(sts2_core::powers::PowerKind::Parry)
+            });
+            (parry > 0).then(|| {
+                with_staged(state, scratch, card_uid, |staged| {
+                    let stretched = sts2_core::fool::stretch_preview_state(staged, card_uid);
+                    sts2_core::card_effects::modify_player_block_move(
+                        stretched.as_ref().unwrap_or(staged),
+                        parry,
+                    )
+                })
+            })
+        } else if sts2_content::cards::preview::is_calculated_block(
+            card.card_id,
+            state.game_version,
+        ) {
+            with_staged(state, scratch, card_uid, |staged| {
+                sts2_content::cards::preview::calculated_block(staged, card, None)
+                    .filter(|b| *b > 0)
             })
         } else {
-            sts2_content::cards::preview::calculated_block(&staged, card, None).filter(|b| *b > 0)
+            None
         };
+        out.push(slot);
     }
     out
 }
@@ -2365,7 +2499,7 @@ fn x_table(
             if unit <= 0.0 {
                 return None;
             }
-            let rows = damage_live_of(state, card.uid)
+            let rows = damage_live_of_staged(state, staged, card.uid)
                 .into_iter()
                 .map(|(j, (d, h))| (j, f64::from(d.max(0)) * f64::from(h) / unit))
                 .collect();
@@ -2377,7 +2511,7 @@ fn x_table(
                 return None;
             }
             let unit = f64::from(at_avail);
-            let rows = damage_live_of(state, card.uid)
+            let rows = damage_live_of_staged(state, staged, card.uid)
                 .into_iter()
                 .map(|(j, (d, h))| (j, f64::from(d.max(0)) * f64::from(h) / unit))
                 .collect();
@@ -2432,10 +2566,18 @@ fn x_table(
 /// Random effects stay out (a random orb's own value, random cards).
 #[must_use]
 pub fn card_gen_live(state: &CombatState) -> Vec<Option<GenLive>> {
+    let mut scratch: Option<CombatState> = None;
+    card_gen_live_with(state, &mut scratch)
+}
+
+fn card_gen_live_with(
+    state: &CombatState,
+    scratch: &mut Option<CombatState>,
+) -> Vec<Option<GenLive>> {
     use sts2_core::cards::{CardId, CardTag, HAND_LIMIT};
     let mut out = Vec::with_capacity(state.player.hand.len());
-    for card_uid in &state.player.hand {
-        let Some(card) = state.cards.iter().find(|c| c.uid == *card_uid) else {
+    for &card_uid in &state.player.hand {
+        let Some(card) = card_by_uid(state, card_uid) else {
             out.push(None);
             continue;
         };
@@ -2479,83 +2621,108 @@ pub fn card_gen_live(state: &CombatState) -> Vec<Option<GenLive>> {
             out.push(None);
             continue;
         }
-        let staged = staged_for_play(state, *card_uid);
-        let mut g = GenLive::default();
-        if shivs > 0 {
-            let room = HAND_LIMIT.saturating_sub(staged.player.hand.len());
-            #[allow(clippy::cast_precision_loss)]
-            g.add(&shiv_row(&staged, false), shivs.min(room) as f64);
-        }
-        if card.card_id == CardId::KnifeTrap {
-            for u in &state.player.exhaust {
-                if let Some(c) = state.cards.iter().find(|c| c.uid == *u) {
-                    if c.tags.contains(CardTag::Shiv) {
-                        g.add(&shiv_row(&staged, up || c.upgraded), 1.0);
+        let g = with_staged(state, scratch, card_uid, |staged| {
+            let mut g = GenLive::default();
+            if shivs > 0 {
+                let room = HAND_LIMIT.saturating_sub(staged.player.hand.len());
+                #[allow(clippy::cast_precision_loss)]
+                g.add(&shiv_row(staged, false), shivs.min(room) as f64);
+            }
+            if card.card_id == CardId::KnifeTrap {
+                for &u in &state.player.exhaust {
+                    if let Some(c) = card_by_uid(state, u) {
+                        if c.tags.contains(CardTag::Shiv) {
+                            g.add(&shiv_row(staged, up || c.upgraded), 1.0);
+                        }
                     }
                 }
             }
-        }
-        let belt: Vec<sts2_core::orbs::Orb> = state
-            .player
-            .orbs
-            .slots
-            .iter()
-            .copied()
-            .filter(|o| !o.is_empty())
-            .collect();
-        if let Some(front) = belt.first() {
-            let row = evoke_row(&staged, *front);
-            if evokes > 0 {
-                g.add(&row, f64::from(evokes));
-            }
-            if card.card_id == CardId::MultiCast {
-                g.per_energy = row.clone();
-                if up {
-                    g.add(&row, 1.0);
-                }
-            }
-        }
-        for row in overflow_rows(&staged, &channels) {
-            g.add(&row, 1.0);
-        }
-        if card.card_id == CardId::Ignition {
-            g.add(&ignition_row(&staged), 1.0);
-        }
-        if per_x {
-            // Index k: the play spends k energy, X = `ModifyXValue(k)`.
-            let energy = state.player.energy.max(0);
-            let x_of = |k: i32| sts2_core::relic_effects::dispatch_modify_x_value(state, k);
-            let seq = channel_seq(state, card, x_of(energy));
-            let rows = overflow_rows(&staged, &seq);
-            g.by_x = (0..=energy)
-                .map(|k| {
-                    let n = channel_seq(state, card, x_of(k)).len();
-                    let mut acc = GenLive::default();
-                    for row in rows.iter().take(n) {
-                        acc.add(row, 1.0);
-                    }
-                    acc.flat
-                })
+            let belt: Vec<sts2_core::orbs::Orb> = state
+                .player
+                .orbs
+                .slots
+                .iter()
+                .copied()
+                .filter(|o| !o.is_empty())
                 .collect();
-            if g.by_x.iter().all(BTreeMap::is_empty) {
-                g.by_x.clear();
+            if let Some(front) = belt.first() {
+                let row = evoke_row(staged, *front);
+                if evokes > 0 {
+                    g.add(&row, f64::from(evokes));
+                }
+                if card.card_id == CardId::MultiCast {
+                    g.per_energy = row.clone();
+                    if up {
+                        g.add(&row, 1.0);
+                    }
+                }
             }
-        }
-        if card.card_id == CardId::EndOfDays {
-            g.kills = doom_kills(&staged, if up { 37 } else { 29 });
-        }
-        if let Some(table) = x_table(state, card, &staged, belt.first().copied()) {
-            // The table is the play's whole X damage: Multi-Cast's linear
-            // evokes (and its upgrade evoke) move into it.
-            if card.card_id == CardId::MultiCast {
-                g.per_energy.clear();
-                g.flat.clear();
+            for row in overflow_rows(staged, &channels) {
+                g.add(&row, 1.0);
             }
-            g.by_x = table;
-        }
+            if card.card_id == CardId::Ignition {
+                g.add(&ignition_row(staged), 1.0);
+            }
+            if per_x {
+                // Index k: the play spends k energy, X = `ModifyXValue(k)`.
+                let energy = state.player.energy.max(0);
+                let x_of = |k: i32| sts2_core::relic_effects::dispatch_modify_x_value(state, k);
+                let seq = channel_seq(state, card, x_of(energy));
+                let rows = overflow_rows(staged, &seq);
+                g.by_x = (0..=energy)
+                    .map(|k| {
+                        let n = channel_seq(state, card, x_of(k)).len();
+                        let mut acc = GenLive::default();
+                        for row in rows.iter().take(n) {
+                            acc.add(row, 1.0);
+                        }
+                        acc.flat
+                    })
+                    .collect();
+                if g.by_x.iter().all(BTreeMap::is_empty) {
+                    g.by_x.clear();
+                }
+            }
+            if card.card_id == CardId::EndOfDays {
+                g.kills = doom_kills(staged, if up { 37 } else { 29 });
+            }
+            if let Some(table) = x_table(state, card, staged, belt.first().copied()) {
+                // The table is the play's whole X damage: Multi-Cast's linear
+                // evokes (and its upgrade evoke) move into it.
+                if card.card_id == CardId::MultiCast {
+                    g.per_energy.clear();
+                    g.flat.clear();
+                }
+                g.by_x = table;
+            }
+            g
+        });
         out.push((!g.is_empty()).then_some(g));
     }
     out
+}
+
+/// All four live-chars views for one combat step, sharing a single lazy
+/// scratch `CombatState` across hand-card previews.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CombatLive {
+    pub dmg: Vec<BTreeMap<usize, (i32, f32)>>,
+    pub gen: Vec<Option<GenLive>>,
+    pub blk: Vec<Option<i32>>,
+    pub end: EndTurnLive,
+}
+
+/// Compute [`card_damage_live`], [`card_gen_live`], [`card_block_live`], and
+/// [`end_turn_live`] in one pass, sharing at most one scratch `CombatState`
+/// clone across all hand cards.
+#[must_use]
+pub fn combat_live(state: &CombatState) -> CombatLive {
+    let mut scratch: Option<CombatState> = None;
+    let dmg = card_damage_live_with(state, &mut scratch);
+    let gen = card_gen_live_with(state, &mut scratch);
+    let blk = card_block_live_with(state, &mut scratch);
+    let end = end_turn_live(state);
+    CombatLive { dmg, gen, blk, end }
 }
 
 /// The living enemies `doom` more Doom would kill (`EndOfDays.OnPlay`): the
@@ -2633,6 +2800,52 @@ fn drop_last_orb(state: &mut CombatState) {
     }
 }
 
+/// Conservative O(1) gate proving [`end_turn_walk`] cannot alter block, HP,
+/// enemy liveness, Buffer, or Beating Remnant, so [`end_turn_live`] can skip
+/// cloning `CombatState`.
+fn end_turn_live_trivial(state: &CombatState) -> bool {
+    if state.is_over || sts2_core::combat_loop::combat_is_ending(state) || !state.allies.is_empty()
+    {
+        return false;
+    }
+    if sts2_core::hooks::has_turn_end_power_hook(state)
+        || sts2_core::relic_effects::has_turn_end_relic_hook(state)
+    {
+        return false;
+    }
+    let present = state.powers.present_kinds();
+    if present.contains(PowerKind::ConsumingShadow) || present.contains(PowerKind::Poison) {
+        return false;
+    }
+    if state.player.orbs.slots.iter().any(|o| !o.is_empty()) {
+        return false;
+    }
+    if state.player.exhaust.iter().any(|&uid| {
+        card_by_uid(state, uid)
+            .is_some_and(|c| c.card_id == sts2_core::cards::CardId::HowlFromBeyond)
+    }) {
+        return false;
+    }
+    if state.player.hand.iter().any(|&uid| {
+        card_by_uid(state, uid)
+            .is_some_and(|c| sts2_core::combat_loop::has_turn_end_in_hand_effect(c.card_id))
+    }) {
+        return false;
+    }
+    if !sts2_core::combat_loop::turn_end_ethereal_cards(state).is_empty() {
+        return false;
+    }
+    if state.player.block >= 10
+        && state
+            .relics
+            .iter()
+            .any(|r| r.kind == sts2_core::RelicKind::ParryingShield && !r.is_melted)
+    {
+        return false;
+    }
+    true
+}
+
 /// The deterministic part of the end of the player's turn and of the enemies'
 /// turn start, for the e2e net (GH #1197), in the v0.111.0 order
 /// (`CombatManager.EndPlayerTurnPhaseOneInternal`, `DoTurnEnd`,
@@ -2672,6 +2885,34 @@ fn drop_last_orb(state: &mut CombatState) {
 /// than in its application order.
 #[must_use]
 pub fn end_turn_live(state: &CombatState) -> EndTurnLive {
+    if end_turn_live_trivial(state) {
+        let remnant = state
+            .relics
+            .iter()
+            .find(|r| r.kind == sts2_core::RelicKind::BeatingRemnant && !r.is_melted)
+            .map(|r| (20 - r.counter).max(0));
+        let fast = EndTurnLive {
+            block: 0,
+            dies: Vec::new(),
+            self_loss: 0,
+            buffer: state.player_power_amount(PowerKind::Buffer).max(0),
+            remnant,
+        };
+        #[cfg(debug_assertions)]
+        {
+            let (mut slow, det) = end_turn_read(state, &end_turn_walk(state, None));
+            if !det {
+                for n in 1..END_TURN_RESEEDS {
+                    slow = merge_end_turn(
+                        slow,
+                        end_turn_read(state, &end_turn_walk(state, Some(n))).0,
+                    );
+                }
+            }
+            debug_assert_eq!(fast, slow, "end_turn_live_trivial fast path diverged");
+        }
+        return fast;
+    }
     let (mut out, deterministic) = end_turn_read(state, &end_turn_walk(state, None));
     if !deterministic {
         for n in 1..END_TURN_RESEEDS {

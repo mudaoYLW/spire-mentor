@@ -168,13 +168,14 @@ def ahead(make: Callable[[Any], Any], items: Iterable[Any], depth: int = 2) -> I
 
 
 def upload(x: np.ndarray, dev: torch.device) -> torch.Tensor:
-    """在不触发主机同步的情况下将 `x` 传输到 `dev`：CUDA 拷贝经由 pinned memory
+    """在不触发主机同步的情况下将 `x` 传输到 `dev`：CUDA 拷贝经由可复用 pinned stage
     异步执行，不会阻塞，从而允许主机在设备运算时构建下一个 batch（普通 pageable
     拷贝会等待所有已排队的 kernel 完成）。两种方式得到的数值完全相同。"""
-    t = torch.from_numpy(np.ascontiguousarray(x))
     if dev.type != "cuda":
-        return t.to(dev)
-    return t.pin_memory().to(dev, non_blocking=True)
+        return torch.from_numpy(np.ascontiguousarray(x)).to(dev)
+    from .net import pin_upload
+
+    return pin_upload(x, dev, pinned=True, reuse_stage=True)
 
 
 #: `ppo_losses` 的统计项（先标量，后按类型向量），在各 chunk 与各 rank 之间求和。
@@ -659,7 +660,7 @@ class Rank:
             self._policy_packed = self.net.policy_packed
             if self.dev.type == "cuda":
                 self._policy_packed = torch.compile(self.net.policy_packed, dynamic=True)
-        return self._policy_packed(batch)
+        return self._policy_packed(batch, query_last=True)
 
     def _fwd_packed(self, rows: Chunk, idx: np.ndarray) -> Any:
         """在 packed（无 padding）路径上执行 `idx` 的 pre-pass 前向传播，
@@ -816,12 +817,9 @@ class Rank:
         n_types = a.n_types
         # GH #1197：按 (character, type) 划分的统计分桶（见 N_CHARS）。
         n_ct = N_CHARS * n_types
-        if (
-            not getattr(cfg, "mix", None)
-            and "chars" not in (getattr(cfg, "filled", None) or ())
-            and getattr(cfg, "character", C.CHARACTERS[0]) == C.CHARACTERS[0]
-        ):
-            ct_all = dt_all
+        if not getattr(cfg, "mix", None):
+            char_i = C.CHARACTERS.index(getattr(cfg, "character", C.CHARACTERS[0]))
+            ct_all = dt_all if char_i == 0 else char_i * n_types + dt_all
         else:
             ct_all = rowstore.row_chars(rows.rb) * n_types + dt_all
 
@@ -972,6 +970,7 @@ class Rank:
         pre_build = self._packed_batch if packed else self._batch
         pre_run = self._run_packed if packed else self.net
         self.net.eval()
+        self.net.refresh_serve_cache()
         with torch.no_grad():
             pre_batches = ahead(lambda job: pre_build(rows, job[2]), pre_jobs)
             try:
@@ -1452,6 +1451,7 @@ class Rank:
                 max_nc = int(nc_all[ppg_idx].max())
                 old_lp_ppg = torch.zeros((len(ppg_idx), max_nc), device=dev, dtype=torch.float32)
                 self.net.eval()
+                self.net.refresh_serve_cache()
                 with torch.no_grad():
                     k_snap = max(1, -(-len(ppg_idx) // step))
                     snap_pos = np.array_split(np.arange(len(ppg_idx)), k_snap)
@@ -1728,6 +1728,7 @@ class Rank:
         s = torch.zeros(2, device=self.dev)
         items = list(probe_prox.values())
         self.net.eval()
+        self.net.refresh_serve_cache()
         with torch.no_grad():
             if packed:
                 batches = ahead(

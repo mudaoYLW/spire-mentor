@@ -124,10 +124,16 @@ impl From<TokRow> for crate::net::PolicyRow {
 
 #[derive(Clone, Debug)]
 struct RouteCtxCache {
-    ctx_room: i16,
-    n_next: i64,
-    agg: [f64; 8],
-    next_items: Vec<(i16, i64, [f64; 8])>,
+    /// Total tokens when `ROUTE_NEXT` is included (`1 + n_next`).
+    n_toks: usize,
+    /// `[n_toks * N_CAT]` pre-filled categorical slab (token 0 = `ROUTE_CTX`, rest = `ROUTE_NEXT`).
+    cat: Vec<i16>,
+    /// `[n_toks * N_CONT]` pre-filled f16 continuous slab.
+    cont: Vec<u16>,
+    /// `[n_toks]` section ids.
+    sec: Vec<u8>,
+    /// `[n_toks]` token flags (all 0).
+    flags: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -279,7 +285,7 @@ fn absent_cat() -> [i16; N_CAT] {
 struct Buf {
     absent: [i16; N_CAT],
     cat: Vec<i16>,
-    cont: Vec<f32>,
+    cont: Vec<u16>,
     sec: Vec<u8>,
     flags: Vec<u8>,
     pool_tok: Vec<u16>,
@@ -308,7 +314,7 @@ impl Buf {
     fn new_tok(&mut self, section: u8, flags: u8) -> usize {
         let t = self.sec.len();
         self.cat.extend_from_slice(&self.absent);
-        self.cont.extend(std::iter::repeat_n(0.0f32, N_CONT));
+        self.cont.extend(std::iter::repeat_n(0u16, N_CONT));
         self.sec.push(section);
         self.flags.push(flags);
         t
@@ -321,7 +327,7 @@ impl Buf {
     fn f(&mut self, t: usize, col: usize, x: f64) {
         #[allow(clippy::cast_possible_truncation)]
         {
-            self.cont[t * N_CONT + col] = x as f32;
+            self.cont[t * N_CONT + col] = to_f16(x as f32);
         }
     }
 }
@@ -396,7 +402,7 @@ impl<'a> Run<'a> {
         let n_ench = emit_rm::master_deck_enchantments(rm)
             .into_iter()
             .take(deck.len())
-            .filter(Option::is_some)
+            .flatten()
             .count();
         let relics = emit_rm::relics(rm);
         let potions = emit_rm::potions(rm);
@@ -458,11 +464,11 @@ impl<'a> Run<'a> {
 
 // ── head: RUNCTX, SUMMARY, BOSS ──────────────────────────────────────────
 
-fn static_of_key<'c>(
-    cache: &'c mut TokCache,
+fn static_of_key(
+    cache: &mut TokCache,
     key: (u8, i32),
     make_fm: impl FnOnce() -> Value,
-) -> &'c std::sync::Arc<Static> {
+) -> &std::sync::Arc<Static> {
     if cache.stat.as_ref().is_none_or(|s| s.key != key) {
         let fm = make_fm();
         let mut bosses = Vec::new();
@@ -876,7 +882,14 @@ fn head(
     encounter: Option<&str>,
     player: Option<&Value>,
 ) -> (Buf, std::sync::Arc<Static>) {
-    let mut buf = Buf::new(if d.is_combat() { 8 } else { 64 });
+    let head_cap = if d.is_combat() {
+        8 + if cache.route_relic { 8 } else { 0 }
+            + if cache.run_history { 3 } else { 0 }
+            + if player.is_some() { 4 } else { 0 }
+    } else {
+        64 + if cache.route_relic { 8 } else { 0 }
+    };
+    let mut buf = Buf::new(head_cap);
     let st = static_of(cache, run).clone();
     runctx(
         &mut buf,
@@ -985,12 +998,7 @@ fn route_context_tokens(buf: &mut Buf, d: &Decision, st: &Static) {
                 .into_iter()
                 .filter(|k| mn.nodes.contains_key(k))
                 .collect(),
-            None => mn
-                .order
-                .iter()
-                .copied()
-                .filter(|k| k.1 == cr + 1)
-                .collect(),
+            None => mn.order.iter().copied().filter(|k| k.1 == cr + 1).collect(),
         };
         let unique: std::collections::BTreeSet<Coord> = raw_kids.into_iter().collect();
         let next_items: Vec<(i16, i64, [f64; 8])> = unique
@@ -1036,25 +1044,32 @@ fn route_context_tokens(buf: &mut Buf, d: &Decision, st: &Static) {
                 rows_left,
             ]
         };
+        let n_next = i64::try_from(next_items.len()).unwrap_or(0);
+        let n_toks = 1 + next_items.len();
+        let mut slab = Buf::new(n_toks);
+        let t = slab.new_tok(const { schema::sec("ROUTE_CTX") }, 0);
+        slab.c(t, const { xc("X_ROOM") }, ctx_room);
+        slab.c(t, const { xc("X_POS") }, pos(n_next));
+        write_route_cols(&mut slab, t, &agg);
+        for &(room_id, col, ref item_st) in &next_items {
+            let nt = slab.new_tok(const { schema::sec("ROUTE_NEXT") }, 0);
+            slab.c(nt, const { xc("X_ROOM") }, room_id);
+            slab.c(nt, const { xc("X_POS") }, pos(col));
+            write_route_cols(&mut slab, nt, item_st);
+        }
         RouteCtxCache {
-            ctx_room,
-            n_next: i64::try_from(next_items.len()).unwrap_or(0),
-            agg,
-            next_items,
+            n_toks,
+            cat: slab.cat,
+            cont: slab.cont,
+            sec: slab.sec,
+            flags: slab.flags,
         }
     });
-    let t = buf.new_tok(const { schema::sec("ROUTE_CTX") }, 0);
-    buf.c(t, const { xc("X_ROOM") }, cached.ctx_room);
-    buf.c(t, const { xc("X_POS") }, pos(cached.n_next));
-    write_route_cols(buf, t, &cached.agg);
-    if d.dtype != dt::MAP {
-        for &(room_id, col, ref item_st) in &cached.next_items {
-            let nt = buf.new_tok(const { schema::sec("ROUTE_NEXT") }, 0);
-            buf.c(nt, const { xc("X_ROOM") }, room_id);
-            buf.c(nt, const { xc("X_POS") }, pos(col));
-            write_route_cols(buf, nt, item_st);
-        }
-    }
+    let take = if d.dtype == dt::MAP { 1 } else { cached.n_toks };
+    buf.cat.extend_from_slice(&cached.cat[..take * N_CAT]);
+    buf.cont.extend_from_slice(&cached.cont[..take * N_CONT]);
+    buf.sec.extend_from_slice(&cached.sec[..take]);
+    buf.flags.extend_from_slice(&cached.flags[..take]);
 }
 
 fn run_history_tokens(buf: &mut Buf, h: &sts2_core::RunHistory) {
@@ -1069,12 +1084,32 @@ fn run_history_tokens(buf: &mut Buf, h: &sts2_core::RunHistory) {
         const { xc("X_ID_AUX") },
         vid_s(Reg::Encounter, h.act_normal_encounters.last().copied()),
     );
-    buf.f(t, const { xf("H_MONSTERS") }, f64::from(h.monster_combats_this_act) / 10.0);
-    buf.f(t, const { xf("H_ELITES") }, f64::from(h.elite_combats_this_act) / 5.0);
-    buf.f(t, const { xf("H_EVENTS") }, f64::from(h.events_visited_this_act) / 10.0);
-    buf.f(t, const { xf("H_UNK_MONSTER") }, f64::from(h.unk_monster_prob));
+    buf.f(
+        t,
+        const { xf("H_MONSTERS") },
+        f64::from(h.monster_combats_this_act) / 10.0,
+    );
+    buf.f(
+        t,
+        const { xf("H_ELITES") },
+        f64::from(h.elite_combats_this_act) / 5.0,
+    );
+    buf.f(
+        t,
+        const { xf("H_EVENTS") },
+        f64::from(h.events_visited_this_act) / 10.0,
+    );
+    buf.f(
+        t,
+        const { xf("H_UNK_MONSTER") },
+        f64::from(h.unk_monster_prob),
+    );
     buf.f(t, const { xf("H_UNK_SHOP") }, f64::from(h.unk_shop_prob));
-    buf.f(t, const { xf("H_UNK_TREASURE") }, f64::from(h.unk_treasure_prob));
+    buf.f(
+        t,
+        const { xf("H_UNK_TREASURE") },
+        f64::from(h.unk_treasure_prob),
+    );
 
     let mut enc = Members::default();
     for &e in &h.act_normal_encounters {
@@ -1239,12 +1274,6 @@ fn star_cost(c: &Value, stars: f64) -> f64 {
     }
 }
 
-/// `_dmg_live(v)`: `dmg x hits` of one `dmg_live` entry.
-fn dmg_live(v: &Value) -> f64 {
-    let a = v.as_array().map_or(&[][..], Vec::as_slice);
-    ff(a.first()) * ff(a.get(1))
-}
-
 /// `_class_reps(d)`: per member, the member its class applies. A live value
 /// on an action token is its representative's, so the members of a class
 /// stay token-identical: the honest merge key does not see a per-instance
@@ -1259,7 +1288,7 @@ fn class_reps(d: &Decision) -> Vec<usize> {
 /// SCHEMA.md 13.2): star cost on HAND / ACT_PLAY (the class
 /// representative's, [`class_reps`]), the turn counters and Doom on STATE,
 /// armed relics.
-#[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
 fn chars_trailing(
     xcont: &mut [f32],
     sec: &[u8],
@@ -1268,15 +1297,15 @@ fn chars_trailing(
     acts: &[Value],
     player: &Value,
     reps: &[usize],
+    star_hand: &[Value],
 ) {
     let fo = SCTX_N_CONT;
     let fw = N_CONT - SCTX_N_CONT;
     let mut put = |ti: usize, col: usize, v: f64| xcont[ti * fw + col - fo] = v as f32;
-    let hand = list_or_empty(snap, "hand");
     let stars = ff(get(snap, "player").and_then(|p| get(p, "stars")));
     let hand_tok = (0..a0).filter(|&i| sec[i] == const { schema::sec("HAND") });
     for (i, ti) in hand_tok.enumerate() {
-        if let Some(c) = hand.get(i) {
+        if let Some(c) = star_hand.get(i) {
             put(ti, const { xf("C_STAR_COST") }, star_cost(c, stars));
         }
     }
@@ -1286,7 +1315,7 @@ fn chars_trailing(
             && sec[a0 + k] == const { schema::sec("ACT_PLAY") }
         {
             let i = get(a, "card_index").and_then(py_int).unwrap_or(-1);
-            if let Some(c) = usize::try_from(i).ok().and_then(|i| hand.get(i)) {
+            if let Some(c) = usize::try_from(i).ok().and_then(|i| star_hand.get(i)) {
                 put(a0 + k, const { xf("C_STAR_COST") }, star_cost(c, stars));
             }
         }
@@ -1333,7 +1362,7 @@ fn is_sly(card: Option<&Value>) -> bool {
 /// `T_DMG` from `dmg_live` (`dmg x hits`, the block's own scaling),
 /// `BLK_PREV` from `blk_live`, on HAND and ACT_PLAY; `SLY` on ACT_CHOOSE.
 /// An action token takes its class representative's values ([`class_reps`]).
-/// `snap` is the live snapshot.
+/// Reads native [`sts2_wire::emit::CombatLive`] directly (no JSON clone).
 #[allow(clippy::cast_possible_truncation)]
 fn chars_sctx(
     tk: &mut sctx::SctxTokens,
@@ -1342,6 +1371,7 @@ fn chars_sctx(
     reps: &[usize],
     bv: &CombatState,
     d_bv: &Value,
+    live: &sts2_wire::emit::CombatLive,
 ) {
     const DMG_PREV: usize = const { sc("DMG_PREV") };
     const BLK_PREV: usize = const { sc("BLK_PREV") };
@@ -1349,26 +1379,28 @@ fn chars_sctx(
     const SLY: usize = const { sc("SLY") };
     const W: usize = SCTX_N_CONT;
     let a0 = tk.len() - tk.n_act;
-    let hand = list_or_empty(snap, "hand");
-    let card_cols = |cont: &mut [f32], ti: usize, c: &Value| {
+    let hand_len = list_or_empty(snap, "hand").len();
+    let card_cols = |cont: &mut [f32], ti: usize, idx: usize| {
         let mut mx: Option<f64> = None;
-        if let Some(m) = get(c, "dmg_live").and_then(Value::as_object) {
-            for v in m.values() {
-                let x = dmg_live(v);
-                if mx.is_none_or(|m| x > m) {
+        if let Some(m) = live.dmg.get(idx) {
+            for &(d, h) in m.values() {
+                let x = f64::from(d) * f64::from(h);
+                if mx.is_none_or(|cur| x > cur) {
                     mx = Some(x);
                 }
             }
         }
         cont[ti * W + DMG_PREV] = (mx.unwrap_or(0.0) / 30.0) as f32;
-        cont[ti * W + BLK_PREV] = (ff(get(c, "blk_live")) / 20.0) as f32;
+        let blk = live.blk.get(idx).copied().flatten().map_or(0.0, f64::from);
+        cont[ti * W + BLK_PREV] = (blk / 20.0) as f32;
     };
-    let hand_tok: Vec<usize> = (0..a0)
-        .filter(|&i| tk.sec[i] == const { schema::sec("HAND") })
-        .collect();
-    for (i, &ti) in hand_tok.iter().enumerate() {
-        if let Some(c) = hand.get(i) {
-            card_cols(&mut tk.cont, ti, c);
+    let mut hi = 0usize;
+    for ti in 0..a0 {
+        if tk.sec[ti] == const { schema::sec("HAND") } {
+            if hi < hand_len {
+                card_cols(&mut tk.cont, ti, hi);
+            }
+            hi += 1;
         }
     }
     let ch = get(snap, "choice").filter(|c| !c.is_null());
@@ -1379,16 +1411,23 @@ fn chars_sctx(
         let act = &acts[reps[k]];
         if tk.sec[ti] == const { schema::sec("ACT_PLAY") } {
             let i = get(act, "card_index").and_then(py_int).unwrap_or(-1);
-            let Some(c) = usize::try_from(i).ok().and_then(|i| hand.get(i)) else {
+            let Some(idx) = usize::try_from(i).ok().filter(|&idx| idx < hand_len) else {
                 continue;
             };
-            card_cols(&mut tk.cont, ti, c);
+            card_cols(&mut tk.cont, ti, idx);
             let tix = get(act, "target_index")
                 .filter(|v| !v.is_null())
                 .and_then(py_int);
-            if let Some(tix) = tix.filter(|t| usize::try_from(*t).is_ok_and(|t| t < n_enemies)) {
-                let v = get(c, "dmg_live").and_then(|m| get(m, &tix.to_string()));
-                tk.cont[ti * W + T_DMG] = (v.map_or(0.0, dmg_live) / 30.0) as f32;
+            if let Some(tix) = tix
+                .and_then(|t| usize::try_from(t).ok())
+                .filter(|&t| t < n_enemies)
+            {
+                let v = live
+                    .dmg
+                    .get(idx)
+                    .and_then(|m| m.get(&tix))
+                    .map_or(0.0, |&(d, h)| f64::from(d) * f64::from(h));
+                tk.cont[ti * W + T_DMG] = (v / 30.0) as f32;
             }
         } else if tk.sec[ti] == const { schema::sec("ACT_CHOOSE") } && ch.is_some() {
             let pcc = pc_cards.get_or_insert_with(|| {
@@ -1503,8 +1542,10 @@ fn encode_combat(
     let no_player = Value::Object(serde_json::Map::new());
     let player =
         (run.char_id(cache.chars) != 0).then(|| get(&cv.d_bv, "player").unwrap_or(&no_player));
-    let live = player.map(|_| snapshot::live_snapshot(&cv.snap, bv, &cv.d_bv));
-    let snap = live.as_ref().unwrap_or(&cv.snap);
+    let live_piles_snap = player.and_then(|_| snapshot::live_piles_if_any(&cv.snap, &cv.d_bv));
+    let snap = live_piles_snap.as_ref().unwrap_or(&cv.snap);
+    let live_data = player.map(|_| sts2_wire::emit::combat_live(bv));
+    let reps_opt = player.map(|_| class_reps(d));
     let picked = combat_picks(snap, acts);
     let (hb, _fm) = head(
         d,
@@ -1517,8 +1558,8 @@ fn encode_combat(
     );
     let rl2 = Rl2::of(bv);
     let mut tk = sctx::tokens(snap, acts, &rl2)?;
-    if player.is_some() {
-        chars_sctx(&mut tk, snap, acts, &class_reps(d), bv, &cv.d_bv);
+    if let (Some(live), Some(reps)) = (live_data.as_ref(), reps_opt.as_deref()) {
+        chars_sctx(&mut tk, snap, acts, reps, bv, &cv.d_bv, live);
     }
     let tele = sts2_wire::emit::combat::enemy_telegraphs(bv).map_err(|e| e.to_string())?;
     let fc = sts2_wire::emit::combat::enemy_intent_forecast(bv, 3).map_err(|e| e.to_string())?;
@@ -1535,8 +1576,8 @@ fn encode_combat(
     let a0 = t - n_mem;
 
     // cat: head rows, then S_ctx slots + trailing columns.
-    let mut cat = Vec::with_capacity(n * N_CAT);
-    cat.extend_from_slice(&hb.cat);
+    let mut cat = hb.cat;
+    cat.reserve(t * N_CAT);
     let mut xcat = vec![0i16; t * (N_CAT - SCTX_N_CAT)];
     let mut xcont = vec![0f32; t * (N_CONT - SCTX_N_CONT)];
     let xo = SCTX_N_CAT;
@@ -1559,6 +1600,7 @@ fn encode_combat(
     let piles = get(&cv.d_bv, "deck")
         .filter(|p| truthy(p))
         .unwrap_or(&Value::Null);
+    let d_hand = list_or_empty(piles, "hand");
     let enemies = list_or_empty(snap, "enemies");
     let mut pc_cards: Option<Vec<Value>> = None;
     for (k, &kind) in d.kinds.iter().enumerate() {
@@ -1652,15 +1694,15 @@ fn encode_combat(
         }
     }
     // Tactical and intent columns per enemy.
-    let (md, kill, loss) = match player {
-        None => tactical::tactical(snap, acts),
-        // A "chars" row: `snap` is the live snapshot (GH #1197, SCHEMA.md 13.5).
-        Some(p) => tactical::tactical_live(snap, acts, p),
+    let (md, kill, loss, first) = if let (Some(p), Some(live)) = (player, live_data.as_ref()) {
+        tactical::tactical_live_native(snap, acts, p, live, d_hand)
+    } else {
+        let (md, kill, loss) = tactical::tactical(snap, acts);
+        (md, kill, loss, Vec::new())
     };
     let doomed = player.map_or_else(Vec::new, |_| tactical::doomed(snap));
-    let first = player.map_or_else(Vec::new, |p| tactical::dies_before_acting(snap, p));
-    if let Some(p) = player {
-        chars_trailing(&mut xcont, &tk.sec, a0, snap, acts, p, &class_reps(d));
+    if let (Some(p), Some(reps)) = (player, reps_opt.as_deref()) {
+        chars_trailing(&mut xcont, &tk.sec, a0, snap, acts, p, reps, d_hand);
     }
     let em: Vec<usize> = (0..a0)
         .filter(|&i| tk.sec[i] == const { schema::sec("ENEMY") })
@@ -1702,16 +1744,18 @@ fn encode_combat(
         }
         cat.extend_from_slice(&xcat[ti * xw..(ti + 1) * xw]);
     }
-    let mut cont = Vec::with_capacity(n * N_CONT);
-    cont.extend(hb.cont.iter().map(|&x| to_f16(x)));
+    let mut cont = hb.cont;
+    cont.reserve(t * N_CONT);
     for ti in 0..t {
         let r = &tk.cont[ti * SCTX_N_CONT..(ti + 1) * SCTX_N_CONT];
         cont.extend(r.iter().map(|&x| to_f16(x)));
         cont.extend(xcont[ti * fw..(ti + 1) * fw].iter().map(|&x| to_f16(x)));
     }
-    let mut sec = hb.sec.clone();
+    let mut sec = hb.sec;
+    sec.reserve(t);
     sec.extend_from_slice(&tk.sec);
-    let mut flags = hb.flags.clone();
+    let mut flags = hb.flags;
+    flags.reserve(t);
     flags.extend(std::iter::repeat_n(TF_TEACHER, t));
     let a0n = n - n_mem;
     for f in &mut flags[a0n..] {
@@ -2499,7 +2543,7 @@ fn encode_ooc(d: &Decision, rm: &RunManager, cache: &mut TokCache) -> Result<Tok
     }
     let u16_of = |x: usize| u16::try_from(x).unwrap_or(u16::MAX);
     Ok(TokRow {
-        cont: buf.cont.iter().map(|&x| to_f16(x)).collect(),
+        cont: buf.cont,
         cat: buf.cat,
         sec: buf.sec,
         tok_flags: buf.flags,
@@ -3015,7 +3059,16 @@ mod tests {
         });
         let mut x = vec![0f32; sec.len() * (N_CONT - SCTX_N_CONT)];
         // One class: member 1 carries member 0's (the representative's) star cost.
-        chars_trailing(&mut x, &sec, 6, &snap, &acts, &player, &[0, 0]);
+        chars_trailing(
+            &mut x,
+            &sec,
+            6,
+            &snap,
+            &acts,
+            &player,
+            &[0, 0],
+            list_or_empty(&snap, "hand"),
+        );
         let sc = const { xf("C_STAR_COST") };
         assert_eq!(
             [col(&x, 1, sc), col(&x, 2, sc), col(&x, 3, sc)],
@@ -3055,7 +3108,7 @@ mod tests {
         let c = |t: usize, name: &str| buf.cat[t * N_CAT + xc(name)];
         assert_eq!(c(0, "X_ID_MAIN"), vid_s(Reg::Monster, Some("Osty")));
         assert_eq!(c(1, "X_ID_MAIN"), vid_s(Reg::Monster, Some("Wuppy")));
-        let hpf = buf.cont[N_CONT + schema::sc("E_HPF")];
+        let hpf = f16::from_bits(buf.cont[N_CONT + schema::sc("E_HPF")]).to_f32();
         assert!((hpf - 0.5).abs() < 1e-6);
         let arrows: Vec<[i16; 3]> = (2..6)
             .map(|t| [c(t, "X_POS"), c(t, "X_FOOL1"), c(t, "X_FOOL2")])

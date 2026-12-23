@@ -1026,6 +1026,8 @@ class LossRows:
         """从 numpy 列构建（关键字参数名与字段名一致）。"""
         dev = torch.device(device)
         if dev.type == "cuda":
+            from .net import pin_upload
+
             int_keys = ("n_classes", "action", "dtype", "pi", "v")
             flt_keys = ("lp_prox", "lp_behav", "adv", "target", "beta", "ks")
             opt_flt = [k for k in ("floor_p", "floor_w") if cols.get(k) is not None]
@@ -1036,8 +1038,8 @@ class LossRows:
             fblk = np.stack(
                 [np.asarray(cols[k], np.float32) for k in (*flt_keys, *opt_flt)], axis=0
             )
-            gi = torch.from_numpy(iblk).pin_memory().to(dev, non_blocking=True)
-            gf = torch.from_numpy(fblk).pin_memory().to(dev, non_blocking=True)
+            gi = pin_upload(iblk, dev, pinned=True, reuse_stage=True)
+            gf = pin_upload(fblk, dev, pinned=True, reuse_stage=True)
             out: dict[str, Any] = {
                 "n_classes": gi[0],
                 "action": gi[1],
@@ -1052,8 +1054,9 @@ class LossRows:
                 out[k] = gf[i]
             t = cols.get("teacher")
             if t is not None:
-                ht = torch.as_tensor(np.asarray(t), dtype=torch.float32)
-                out["teacher"] = ht.pin_memory().to(dev, non_blocking=True)
+                out["teacher"] = pin_upload(
+                    np.asarray(t, dtype=np.float32), dev, pinned=True, reuse_stage=True
+                )
             return cls(**out)
         dt = {
             "n_classes": torch.int64,

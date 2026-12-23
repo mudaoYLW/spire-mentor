@@ -598,21 +598,39 @@ pub fn live_snapshot(snap: &Value, bv: &CombatState, d_bv: &Value) -> Value {
     out
 }
 
+/// Whether any pile card in `d_bv` carries `pile_flags` (Sly / Sly this turn /
+/// Retain this turn).
+fn has_pile_flags(d_bv: &Value) -> bool {
+    const PILES: [&str; 4] = ["draw_pile", "discard_pile", "exhaust_pile", "play_pile"];
+    let deck = get_null(d_bv, "deck");
+    PILES.iter().any(|k| {
+        list_or_empty(&deck, k)
+            .iter()
+            .any(|c| get(c, "pile_flags").is_some_and(truthy))
+    })
+}
+
+/// If any pile card in `d_bv` carries `pile_flags`, return a copy of `snap`
+/// with its pile keys rebuilt to include `pile_flags`; otherwise `None`
+/// (zero-clone fast path for [`crate::tokens::encode_combat`]).
+pub(crate) fn live_piles_if_any(snap: &Value, d_bv: &Value) -> Option<Value> {
+    if !has_pile_flags(d_bv) {
+        return None;
+    }
+    let mut out = snap.clone();
+    live_piles(&mut out, d_bv);
+    Some(out)
+}
+
 /// The pile keys of `snap` rebuilt with each card's `pile_flags` (a pile
 /// card's Sly / Sly this turn / Retain this turn, GH #1197) in its `flags`,
 /// as a hand card carries them; a multiset entry splits where the flags
 /// differ. A no-op when no pile card has `pile_flags`.
 fn live_piles(snap: &mut Value, d_bv: &Value) {
-    const PILES: [&str; 4] = ["draw_pile", "discard_pile", "exhaust_pile", "play_pile"];
-    let deck = get_null(d_bv, "deck");
-    let has = PILES.iter().any(|k| {
-        list_or_empty(&deck, k)
-            .iter()
-            .any(|c| get(c, "pile_flags").is_some_and(truthy))
-    });
-    if !has {
+    if !has_pile_flags(d_bv) {
         return;
     }
+    let deck = get_null(d_bv, "deck");
     let card_of = |c: &Value| -> Value {
         if !get(c, "pile_flags").is_some_and(truthy) {
             return card(c);
@@ -647,9 +665,10 @@ fn live_piles(snap: &mut Value, d_bv: &Value) {
 /// [`choose_outcome_key`] (the merge key) and every other consumer of the
 /// honest snapshot stay as they were.
 pub fn add_live(snap: &mut Value, bv: &CombatState, d_bv: &Value) {
-    let dmg = sts2_wire::emit::card_damage_live(bv);
-    let gen = sts2_wire::emit::card_gen_live(bv);
-    let blk = sts2_wire::emit::card_block_live(bv);
+    let live = sts2_wire::emit::combat_live(bv);
+    let dmg = live.dmg;
+    let gen = live.gen;
+    let blk = live.blk;
     let d_hand = get(d_bv, "deck").map_or(&[][..], |d| list_or_empty(d, "hand"));
     let Some(Value::Array(hand)) = snap.get_mut("hand") else {
         return;
@@ -686,7 +705,7 @@ pub fn add_live(snap: &mut Value, bv: &CombatState, d_bv: &Value) {
         );
     }
     live_piles(snap, d_bv);
-    let end = sts2_wire::emit::end_turn_live(bv);
+    let end = live.end;
     if let Value::Object(m) = snap {
         m.insert(
             "end_live".to_owned(),

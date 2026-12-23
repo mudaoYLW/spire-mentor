@@ -1846,7 +1846,8 @@ class Learner:
         if self.cfg.packed_serve:
             if self.cfg.serve_policy_only:
                 logits = self._policy_packed(
-                    to_packed(ch.rb, self.dev_i, pin=True, policy_only=True)
+                    to_packed(ch.rb, self.dev_i, pin=True, policy_only=True),
+                    query_last=True,
                 )
                 lp = torch.log_softmax(logits.float(), dim=-1)
                 return lp, None
@@ -2183,7 +2184,11 @@ class Learner:
                 rb = C.compact_rows(rb)
             ch = Round(rb, metas, c, self.version, self.n_rounds)
             self.n_rounds += 1
-            r_prev_all = [float(x) for _i, m in msgs for x in m[3]]
+            r_prev_all = (
+                np.concatenate([np.asarray(m[3], np.float64) for _i, m in msgs])
+                if msgs
+                else np.zeros(0, np.float64)
+            )
             if len(metas) != len(r_prev_all):
                 raise RuntimeError(f"round: {len(r_prev_all)} rewards for {len(metas)} metas")
             # 当本轮无 teacher 打分时（`serve_overlap`），先将前向计算与采样入队，
@@ -2229,7 +2234,7 @@ class Learner:
                 n_live = int(live.sum())
                 st["boot_rows"] += rows - n_live
                 st["rows"] += n_live
-                if not cfg.mix and "chars" not in cfg.filled and cfg.character == C.CHARACTERS[0]:
+                if not cfg.mix:
                     st["rows_char"][cfg.character] += n_live
                 else:
                     for ci, k in enumerate(np.bincount(row_chars(ch.rb)[live]).tolist()):
@@ -2282,7 +2287,7 @@ class Learner:
         st["sampler_seed"] = seed
         return st
 
-    def _store(self, ch: Round, r_prev: list[float]) -> int:
+    def _store(self, ch: Round, r_prev: Sequence[float] | np.ndarray) -> int:
         """存储本轮各行并挂载到对应 segment：第 `t` 行携带第 `t - 1` 行的 reward
         （`r_prev`，保存在 round 对象中），而第 0 行会开启新的 segment。返回存储的行数。"""
         m = ch.meta
@@ -2296,6 +2301,7 @@ class Learner:
         segs = self.segs
         ref = self.next_ref
         it = ch.it
+        r_prev_l = r_prev.tolist() if isinstance(r_prev, np.ndarray) else r_prev
         cols = (
             uids.tolist(),
             ts.tolist(),
@@ -2312,14 +2318,18 @@ class Learner:
             else:
                 if seg is None or seg.next_t != t or not seg.refs:
                     raise RuntimeError(f"segment {uid}: row {t} out of order")
-                seg.r_sum += r_prev[i]
+                seg.r_sum += r_prev_l[i]
             seg.refs.append(ref + i)
             seg.next_t = t + 1
             seg.it = it
             seg.last_boot = bool(boot)
         n = len(cols[0])
         ch.ref0 = ref
-        ch.r_prev = np.asarray(r_prev, np.float64)
+        ch.r_prev = (
+            r_prev
+            if isinstance(r_prev, np.ndarray) and r_prev.dtype == np.float64
+            else np.asarray(r_prev, np.float64)
+        )
         self.rounds.append(ch)
         self.next_ref = ref + n
         return n

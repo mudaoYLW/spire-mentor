@@ -1668,6 +1668,17 @@ pub(crate) fn relic_channel_live(state: &CombatState, channel: PlannedChannel) -
     false
 }
 
+/// Whether any relic listener in `BeforeTurnEnd` or `BeforeTurnEndEarly` is
+/// live on `state` (O(1) bitmask check for `end_turn_live`'s 0-clone fast
+/// path).
+#[inline]
+#[must_use]
+pub fn has_turn_end_relic_hook(state: &CombatState) -> bool {
+    (!is_empty_before_turn_end() && relic_channel_live(state, PlannedChannel::BeforeTurnEnd))
+        || (!is_empty_before_turn_end_early()
+            && relic_channel_live(state, PlannedChannel::BeforeTurnEndEarly))
+}
+
 /// `true` once [`freeze_all_channels`] has frozen every [`PlannedChannel`] and
 /// [`GuardedChannel`] registry, until any registry is mutated after its freeze
 /// (tests only, [`ChannelRegistry::mark_mutated_if_frozen`] clears it for

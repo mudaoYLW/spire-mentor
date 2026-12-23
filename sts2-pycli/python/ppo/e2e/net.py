@@ -85,6 +85,7 @@ import dataclasses
 import hashlib
 import os
 import pathlib
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache, lru_cache
@@ -550,14 +551,15 @@ def _dense_on(
 
 
 class _PinnedStage:
-    """Ring of grow-only pinned host byte buffers guarded by per-slot CUDA events
-    to avoid per-round `pin_memory()` (`cudaHostAlloc` + global lock) during serving
-    without ever overwriting an in-flight H2D DMA."""
+    """Thread-safe ring of grow-only pinned host byte buffers guarded by per-slot
+    CUDA events to avoid per-round/per-chunk `pin_memory()` (`cudaHostAlloc` +
+    global lock) without ever overwriting an in-flight H2D DMA."""
 
-    def __init__(self, slots: int = 16) -> None:
+    def __init__(self, slots: int = 24) -> None:
         self._bufs: list[torch.Tensor | None] = [None] * slots
         self._events: list[torch.cuda.Event | None] = [None] * slots
         self._pos = 0
+        self._lock = threading.Lock()
 
     def upload(self, x: np.ndarray, dev: torch.device) -> torch.Tensor:
         arr = np.ascontiguousarray(x)
@@ -565,43 +567,51 @@ class _PinnedStage:
         nbytes = h.numel() * h.element_size()
         if nbytes == 0:
             return h.to(dev, non_blocking=True)
-        idx = self._pos
-        self._pos = (idx + 1) % len(self._bufs)
-        ev = self._events[idx]
-        if ev is not None:
-            ev.synchronize()
-        buf = self._bufs[idx]
-        if buf is None or buf.numel() < nbytes:
-            cap = max(nbytes, 65536)
-            cap = ((cap + 4095) // 4096) * 4096
-            buf = torch.empty(cap, dtype=torch.uint8, pin_memory=True)
-            self._bufs[idx] = buf
-        view = buf[:nbytes].view(h.dtype).view(h.shape)
-        view.copy_(h)
-        out = view.to(dev, non_blocking=True)
-        if ev is None:
-            ev = torch.cuda.Event()
-            self._events[idx] = ev
-        ev.record()
-        return out
+        with self._lock:
+            idx = self._pos
+            self._pos = (idx + 1) % len(self._bufs)
+            ev = self._events[idx]
+            if ev is not None:
+                ev.synchronize()
+            buf = self._bufs[idx]
+            if buf is None or buf.numel() < nbytes:
+                cap = max(nbytes, 65536)
+                cap = ((cap + 4095) // 4096) * 4096
+                buf = torch.empty(cap, dtype=torch.uint8, pin_memory=True)
+                self._bufs[idx] = buf
+            view = buf[:nbytes].view(h.dtype).view(h.shape)
+            view.copy_(h)
+            out = view.to(dev, non_blocking=True)
+            if ev is None:
+                ev = torch.cuda.Event()
+                self._events[idx] = ev
+            ev.record()
+            return out
 
 
-_PINNED_STAGES: dict[str, _PinnedStage] = {}
+_PINNED_STAGES: dict[tuple[str, bool], _PinnedStage] = {}
+_PINNED_STAGES_LOCK = threading.Lock()
 
 
-def _pin_upload(
-    x: np.ndarray, dev: torch.device, *, pinned: bool, reuse_stage: bool = False
+def pin_upload(
+    x: np.ndarray, dev: torch.device, *, pinned: bool = True, reuse_stage: bool = True
 ) -> torch.Tensor:
     if not pinned:
         return torch.from_numpy(np.ascontiguousarray(x)).to(dev, non_blocking=True)
     if not reuse_stage:
         return torch.from_numpy(np.ascontiguousarray(x)).pin_memory().to(dev, non_blocking=True)
-    key = str(dev)
+    key = (str(dev), threading.current_thread() is threading.main_thread())
     st = _PINNED_STAGES.get(key)
     if st is None:
-        st = _PinnedStage()
-        _PINNED_STAGES[key] = st
+        with _PINNED_STAGES_LOCK:
+            st = _PINNED_STAGES.get(key)
+            if st is None:
+                st = _PinnedStage()
+                _PINNED_STAGES[key] = st
     return st.upload(x, dev)
+
+
+_pin_upload = pin_upload
 
 
 def dense_tokens(
@@ -623,7 +633,7 @@ def dense_tokens(
     pinned = pin and dev.type == "cuda"
 
     def up(x: np.ndarray) -> torch.Tensor:
-        return _pin_upload(x, dev, pinned=pinned, reuse_stage=policy_only)
+        return pin_upload(x, dev, pinned=pinned, reuse_stage=True)
 
     w_cat, live_cat, w_cont, live_cont, absent = _compact_tables(str(dev))
     w_cat_np, w_cont_np = _compact_widths_np()
@@ -1040,6 +1050,12 @@ class PackedBatch:
     h_dst: torch.Tensor
     p_dst: torch.Tensor
     n_real: int
+    cu_q: torch.Tensor | None = None
+    max_q: int = 0
+    pool_u: torch.Tensor | None = None
+    pool_inv: torch.Tensor | None = None
+    ppool_u: torch.Tensor | None = None
+    ppool_inv: torch.Tensor | None = None
 
 
 def _pooled(
@@ -1096,19 +1112,30 @@ def to_packed(
         if isinstance(x, torch.Tensor):
             y = x.to(dev, non_blocking=True)
         else:
-            y = _pin_upload(x, dev, pinned=pinned, reuse_stage=policy_only)
+            y = pin_upload(x, dev, pinned=pinned, reuse_stage=True)
         return y if dtype is None else y.to(dtype)
 
     long = torch.int64
     n_vis, npv = ix.n_vis, ix.npv
     cu = _offsets(n_vis)
+    n_q = ix.nc + 1
+    cu_q_np = _offsets(n_q)
+    max_q = int(n_q.max()) if len(n_q) else 0
     pool_wn_np = _norm_pool_w(ix.g_pt, rb["pool_w"])
     pool_dst_np = cv[ix.g_pt] - 1 if len(ix.g_pt) else np.zeros(0, np.int64)
+    if len(pool_dst_np):
+        pool_u_np, pool_inv_np = np.unique(pool_dst_np, return_inverse=True)
+    else:
+        pool_u_np = np.zeros(0, np.int64)
+        pool_inv_np = np.zeros(0, np.int64)
     if policy_only:
         parts = {
             "pool_tok": pool_dst_np,
             "pool_vid": rb["pool_vid"],
+            "pool_u": pool_u_np,
+            "pool_inv": pool_inv_np,
             "cu": cu,
+            "cu_q": cu_q_np,
             "cls_tok": cv[ix.g_cls] - 1,
             "cls_kind": ix.ck,
             "cls_row": ix.row_of_cls,
@@ -1152,18 +1179,32 @@ def to_packed(
             h_dst=empty_i64,
             p_dst=empty_i64,
             n_real=b,
+            cu_q=got["cu_q"].to(torch.int32),
+            max_q=max_q,
+            pool_u=got["pool_u"],
+            pool_inv=got["pool_inv"],
         )
 
     vcu = _offsets(n_vis + npv)
     ppool_wn_np = _norm_pool_w(ix.g_ppt, rb["ppool_w"])
+    if len(ix.g_ppt):
+        ppool_u_np, ppool_inv_np = np.unique(ix.g_ppt, return_inverse=True)
+    else:
+        ppool_u_np = np.zeros(0, np.int64)
+        ppool_inv_np = np.zeros(0, np.int64)
     vis_row = ix.row_of_tok[vis]
     # 将所有小索引数组合并为一个 int64 块一次性上传（稀疏池化条目替代原稠密 [J, 4096] 矩阵）。
     parts = {
         "pool_tok": pool_dst_np,
         "pool_vid": rb["pool_vid"],
+        "pool_u": pool_u_np,
+        "pool_inv": pool_inv_np,
         "ppool_tok": ix.g_ppt,
         "ppool_vid": rb["ppool_vid"],
+        "ppool_u": ppool_u_np,
+        "ppool_inv": ppool_inv_np,
         "cu": cu,
+        "cu_q": cu_q_np,
         "vcu": vcu,
         "cls_tok": cv[ix.g_cls] - 1,
         "cls_kind": ix.ck,
@@ -1214,6 +1255,12 @@ def to_packed(
         h_dst=got["h_dst"],
         p_dst=got["p_dst"],
         n_real=b,
+        cu_q=got["cu_q"].to(torch.int32),
+        max_q=max_q,
+        pool_u=got["pool_u"],
+        pool_inv=got["pool_inv"],
+        ppool_u=got["ppool_u"],
+        ppool_inv=got["ppool_inv"],
     )
 
 
@@ -1694,9 +1741,9 @@ class Block(nn.Module):
         h1_at = h1[at]
         w = self.qkv.weight
         kv = F.linear(h1, w[d:]).view(n, 2, self.heads, hd).unbind(1)
-        q = F.linear(h1_at, w[:d]).view(len(at), self.heads, hd)
+        q = F.linear(h1_at, w[:d]).view(-1, self.heads, hd)
         q, k = self._apply_qk_norm(q, kv[0])
-        a = attn(q, k, kv[1]).reshape(len(at), d)
+        a = attn(q, k, kv[1]).reshape(-1, d)
         if self.gate is not None:
             a = a * torch.sigmoid(self.gate(h1_at))
         y = x[at] + self.out(a)
@@ -2023,6 +2070,9 @@ class E2ENet(nn.Module):
                 self.small.weight[[off[C.XC[name]] + k for k in dead]] = 0.0
             self.ids.weight[list(zero_id_rows(L.filled))] = 0.0
         self._serve_num_w_noprior: torch.Tensor | None = None
+        self._serve_num_w_cont: torch.Tensor | None = None
+        self._serve_num_w_prior: torch.Tensor | None = None
+        self._serve_prior_lut: torch.Tensor | None = None
         self._serve_core_s_w: torch.Tensor | None = None
         self._serve_core_x0_w: torch.Tensor | None = None
         self._serve_kind_combat_lut: torch.Tensor | None = None
@@ -2031,6 +2081,9 @@ class E2ENet(nn.Module):
     def train(self, mode: bool = True) -> E2ENet:
         if mode:
             self._serve_num_w_noprior = None
+            self._serve_num_w_cont = None
+            self._serve_num_w_prior = None
+            self._serve_prior_lut = None
             self._serve_core_s_w = None
             self._serve_core_x0_w = None
             self._serve_kind_combat_lut = None
@@ -2060,6 +2113,9 @@ class E2ENet(nn.Module):
         self.prior.copy_(t.to(self.prior.device))
         self.prior_sha256 = got
         self._serve_num_w_noprior = None
+        self._serve_num_w_cont = None
+        self._serve_num_w_prior = None
+        self._serve_prior_lut = None
 
     # ── 子组件 ──
 
@@ -2141,6 +2197,8 @@ class E2ENet(nn.Module):
         pool_wn: torch.Tensor,
         *,
         priv: bool = False,
+        pool_u: torch.Tensor | None = None,
+        pool_inv: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """紧排 token `[N, D]` 上的 `embed`：稀疏池化条目按归一化权重 `pool_wn` 累加到 `pool_tok`。"""
         bf16_ac = (
@@ -2152,19 +2210,55 @@ class E2ENet(nn.Module):
             and self._serve_num_w_noprior is not None
             and self._serve_num_w_noprior.device == cat.device
         )
+        use_prior_lut = (
+            not self.training
+            and not skip_prior
+            and self._serve_prior_lut is not None
+            and self._serve_num_w_cont is not None
+            and self._serve_num_w_prior is not None
+            and self._serve_prior_lut.device == cat.device
+            and (pool_tok.numel() == 0 or (pool_u is not None and pool_inv is not None))
+        )
+        need_prior = not (skip_prior or use_prior_lut)
+        p_pool: torch.Tensor | None = None
+        u_main: torch.Tensor | None = None
+        main_ids: torch.Tensor | None = None
         with torch.autocast(cat.device.type, enabled=False):
-            x, prior = self._lookups(cat, sec, priv, bf16_bwd=bf16_ac, need_prior=not skip_prior)
+            x, prior = self._lookups(cat, sec, priv, bf16_bwd=bf16_ac, need_prior=need_prior)
+            if use_prior_lut:
+                main_ids = cat[:, self.layout.main_col]
             if pool_tok.numel() > 0:
                 wn = pool_wn.float()[:, None]
                 pe = self.ids.weight[pool_vid] * (wn * self.pool_gain)
                 x = x.index_add(0, pool_tok, pe)
-                if not skip_prior:
+                if need_prior:
                     assert prior is not None
                     pp = self.prior[pool_vid] * wn
                     prior = prior.index_add(0, pool_tok, pp)
+                elif use_prior_lut:
+                    assert main_ids is not None and pool_u is not None and pool_inv is not None
+                    u_main = main_ids[pool_u]
+                    p_pool = self.prior[u_main].float().clone()
+                    p_pool.index_add_(0, pool_inv, self.prior[pool_vid].float() * wn)
         if skip_prior:
             assert self._serve_num_w_noprior is not None
             num_h = F.linear(symlog(cont.float()), self._serve_num_w_noprior, self.num.inp.bias)
+            out = x + self.num.out(F.silu(num_h))
+        elif use_prior_lut:
+            assert (
+                self._serve_num_w_cont is not None
+                and self._serve_num_w_prior is not None
+                and self._serve_prior_lut is not None
+                and main_ids is not None
+            )
+            num_h = F.linear(symlog(cont.float()), self._serve_num_w_cont, self.num.inp.bias)
+            num_h = num_h + self._serve_prior_lut[main_ids].to(num_h.dtype)
+            if p_pool is not None:
+                assert pool_u is not None and u_main is not None
+                delta = F.linear(symlog(p_pool), self._serve_num_w_prior) - self._serve_prior_lut[
+                    u_main
+                ].to(num_h.dtype)
+                num_h = num_h.index_add(0, pool_u, delta.to(num_h.dtype))
             out = x + self.num.out(F.silu(num_h))
         else:
             assert prior is not None
@@ -2302,6 +2396,18 @@ class E2ENet(nn.Module):
 
     # ── 入口方法 ──
 
+    @staticmethod
+    def _copy_or_set(cur: torch.Tensor | None, val: torch.Tensor) -> torch.Tensor:
+        if (
+            cur is not None
+            and cur.shape == val.shape
+            and cur.device == val.device
+            and cur.dtype == val.dtype
+        ):
+            cur.copy_(val)
+            return cur
+        return val
+
     @torch.no_grad()
     def refresh_serve_cache(self) -> None:
         """Refresh pre-concatenated per-block and eval serving weights in-place."""
@@ -2309,19 +2415,43 @@ class E2ENet(nn.Module):
             if isinstance(m, Block):
                 m.refresh_serve_cache()
         if self.prior_sha256 is None and not bool(self.prior.any()):
-            self._serve_num_w_noprior = self.num.inp.weight[:, : C.N_CONT].detach().contiguous()
+            self._serve_num_w_noprior = self._copy_or_set(
+                self._serve_num_w_noprior,
+                self.num.inp.weight[:, : C.N_CONT].detach().contiguous(),
+            )
+            self._serve_num_w_cont = None
+            self._serve_num_w_prior = None
+            self._serve_prior_lut = None
         else:
             self._serve_num_w_noprior = None
+            w_cont = self.num.inp.weight[:, : C.N_CONT].detach().contiguous()
+            w_prior = self.num.inp.weight[:, C.N_CONT :].detach().contiguous()
+            lut = (
+                F.linear(symlog(self.prior.detach().float()), w_prior.float())
+                .to(w_prior.dtype)
+                .contiguous()
+            )
+            self._serve_num_w_cont = self._copy_or_set(self._serve_num_w_cont, w_cont)
+            self._serve_num_w_prior = self._copy_or_set(self._serve_num_w_prior, w_prior)
+            self._serve_prior_lut = self._copy_or_set(self._serve_prior_lut, lut)
         if self.core_adapter is not None:
             d = self.cfg.dim
-            self._serve_core_s_w = self.core_adapter.weight[:, :d].detach().contiguous()
-            self._serve_core_x0_w = self.core_adapter.weight[:, d:].detach().contiguous()
+            self._serve_core_s_w = self._copy_or_set(
+                self._serve_core_s_w, self.core_adapter.weight[:, :d].detach().contiguous()
+            )
+            self._serve_core_x0_w = self._copy_or_set(
+                self._serve_core_x0_w, self.core_adapter.weight[:, d:].detach().contiguous()
+            )
         else:
             self._serve_core_s_w = None
             self._serve_core_x0_w = None
         kw = self.kind.weight.detach()
-        self._serve_kind_combat_lut = F.linear(kw, self.head_combat.kind.weight.detach())
-        self._serve_kind_ooc_lut = F.linear(kw, self.head_ooc.kind.weight.detach())
+        self._serve_kind_combat_lut = self._copy_or_set(
+            self._serve_kind_combat_lut, F.linear(kw, self.head_combat.kind.weight.detach())
+        )
+        self._serve_kind_ooc_lut = self._copy_or_set(
+            self._serve_kind_ooc_lut, F.linear(kw, self.head_ooc.kind.weight.detach())
+        )
 
     def policy(self, b: TokenBatch, *, bf16: bool | None = None) -> torch.Tensor:
         """计算 policy logits `[B, A]`（fp32，`opt_mask` 之外为 -inf）。不读取任何 PRIV 字段。
@@ -2371,7 +2501,16 @@ class E2ENet(nn.Module):
         outputs，仅基于 honest token 字段计算（不读取任何 PRIV 字段）。
         当 `policy_query_last=True` 且存在可裁剪的末层 block 时，仅对 `{RUNCTX} ∪ cls_tok`
         执行末层 query 与 `self.norm`，返回 `(h_opt, h_state)` 供 `_logits_packed_hs` 直接打分。"""
-        x = self.embed_packed(pb.cat, pb.cont, pb.sec, pb.pool_tok, pb.pool_vid, pb.pool_wn)
+        x = self.embed_packed(
+            pb.cat,
+            pb.cont,
+            pb.sec,
+            pb.pool_tok,
+            pb.pool_vid,
+            pb.pool_wn,
+            pool_u=pb.pool_u,
+            pool_inv=pb.pool_inv,
+        )
         n = x.shape[0]
         b = pb.n_real
         orig_dst: torch.Tensor | None = None
@@ -2498,16 +2637,21 @@ class E2ENet(nn.Module):
                     for blk in self.coda_blocks:
                         x = blk.forward_packed(x, attn)
         if last_blk is not None:
-            n_cls_row = torch.bincount(pb.cls_row, minlength=b)
-            n_q_row = n_cls_row + 1
-            cu_q = torch.zeros(b + 1, dtype=torch.int32, device=x.device)
-            cu_q[1:] = torch.cumsum(n_q_row, dim=0).to(torch.int32)
+            if pb.cu_q is not None and pb.max_q > 0:
+                cu_q = pb.cu_q
+                max_q = pb.max_q
+            else:
+                n_cls_row = torch.bincount(pb.cls_row, minlength=b)
+                n_q_row = n_cls_row + 1
+                cu_q = torch.zeros(b + 1, dtype=torch.int32, device=x.device)
+                cu_q[1:] = torch.cumsum(n_q_row, dim=0).to(torch.int32)
+                max_q = int(n_q_row.max())
             state_out_idx = cu_q[:-1].long()
             opt_out_idx = torch.arange(n_cls, device=x.device) + 1 + pb.cls_row
             at = torch.empty(b + n_cls, dtype=torch.long, device=x.device)
             at[state_out_idx] = cu_use[:-1].long()
             at[opt_out_idx] = orig_dst[pb.cls_tok] if orig_dst is not None else pb.cls_tok
-            attn_q = Varlen(cu_q, cu_use, int(n_q_row.max()), max_len_use, b + n_cls, n_use, mode)
+            attn_q = Varlen(cu_q, cu_use, max_q, max_len_use, b + n_cls, n_use, mode)
             h_q = self.norm(last_blk.forward_query(x, at, attn_q))
             return h_q[opt_out_idx], h_q[state_out_idx]
         if orig_dst is not None:
@@ -2616,8 +2760,10 @@ class E2ENet(nn.Module):
             if (
                 query_last
                 and not self.training
-                and not pb.cat.is_cuda
-                and not torch.compiler.is_compiling()
+                and (
+                    (not pb.cat.is_cuda and not torch.compiler.is_compiling())
+                    or (pb.cu_q is not None and pb.max_q > 0)
+                )
             ):
                 h_opt, h_state = self._trunk_packed(pb, attn, policy_query_last=True)
                 return self._logits_packed_hs(h_opt, h_state, pb)
@@ -2646,6 +2792,8 @@ class E2ENet(nn.Module):
                 pb.ppool_vid,
                 pb.ppool_wn,
                 priv=True,
+                pool_u=pb.ppool_u,
+                pool_inv=pb.ppool_inv,
             )
             if self.cfg.valve:
                 x, e_priv = x.detach(), e_priv.detach()
@@ -2678,6 +2826,8 @@ class E2ENet(nn.Module):
                 pb.ppool_vid,
                 pb.ppool_wn,
                 priv=True,
+                pool_u=pb.ppool_u,
+                pool_inv=pb.ppool_inv,
             )
             if self.cfg.valve:
                 x, e_priv = x.detach(), e_priv.detach()
