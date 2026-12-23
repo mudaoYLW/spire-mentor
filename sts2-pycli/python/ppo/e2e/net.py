@@ -2243,7 +2243,7 @@ class E2ENet(nn.Module):
                 main_ids = cat[:, self.layout.main_col]
             if pool_tok.numel() > 0:
                 wn = pool_wn.float()[:, None]
-                pe = self.ids.weight[pool_vid] * (wn * self.pool_gain)
+                pe = self.ids(pool_vid) * (wn * self.pool_gain)
                 x = x.index_add(0, pool_tok, pe)
                 if need_prior:
                     assert prior is not None

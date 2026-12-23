@@ -3144,19 +3144,18 @@ impl RunState {
     pub fn run_history(&self) -> RunHistory {
         let act_idx0 = usize::from(self.act_index.saturating_sub(1));
         let events_visited_this_act = self.acts.get(act_idx0).map_or(0, |a| a.events_visited);
-        let (act_normal_encounters, act_elite_encounters) =
-            if let Some(gen) = self.generated_rooms.get(act_idx0) {
-                let n_norm = (self.monster_combats_this_act as usize)
-                    .min(gen.normal_encounters.len());
-                let n_elite = (self.elite_combats_this_act as usize)
-                    .min(gen.elite_encounters.len());
-                (
-                    gen.normal_encounters[..n_norm].to_vec(),
-                    gen.elite_encounters[..n_elite].to_vec(),
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
+        let (act_normal_encounters, act_elite_encounters) = if let Some(gen) =
+            self.generated_rooms.get(act_idx0)
+        {
+            let n_norm = (self.monster_combats_this_act as usize).min(gen.normal_encounters.len());
+            let n_elite = (self.elite_combats_this_act as usize).min(gen.elite_encounters.len());
+            (
+                gen.normal_encounters[..n_norm].to_vec(),
+                gen.elite_encounters[..n_elite].to_vec(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let visited_events = self
             .visited_event_ids
             .iter()

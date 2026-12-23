@@ -463,7 +463,11 @@ pub(crate) fn tokrow_dict<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     #[cfg(target_endian = "little")]
-    fn py_le16<'py, T: Copy>(py: Python<'py>, v: &[T], _f: fn(T) -> [u8; 2]) -> Bound<'py, PyBytes> {
+    fn py_le16<'py, T: Copy>(
+        py: Python<'py>,
+        v: &[T],
+        _f: fn(T) -> [u8; 2],
+    ) -> Bound<'py, PyBytes> {
         const { assert!(std::mem::size_of::<T>() == 2) };
         // SAFETY: T is a 2-byte plain-old-data integer (i16/u16) on a little-endian target;
         // the slice lifetime is strictly bounded by the call to PyBytes::new which copies into Python.
