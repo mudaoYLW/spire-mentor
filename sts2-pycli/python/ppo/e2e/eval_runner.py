@@ -68,13 +68,32 @@ class RunnerError(RuntimeError):
 
 
 def fill_set_env(environ: Mapping[str, str]) -> list[str]:
-    """``--set-env`` args for the fill-event flags set in ``environ``."""
-    from .factory import CHARS_ENV, DECK_SELECT_ENV, OOC_POTION_ENV, REWARD_SCREEN_ENV
+    """``--set-env`` args for the fill-event and runtime flags set in ``environ``."""
+    from .factory import (
+        ASCENSION_ENV,
+        CHARS_ENV,
+        DECK_SELECT_ENV,
+        OOC_POTION_ENV,
+        REWARD_SCREEN_ENV,
+        ROUTE_RELIC_ENV,
+        RUN_HISTORY_ENV,
+    )
 
     out: list[str] = []
-    for k in (CHARS_ENV, OOC_POTION_ENV, REWARD_SCREEN_ENV, DECK_SELECT_ENV):
+    for k in (
+        CHARS_ENV,
+        OOC_POTION_ENV,
+        REWARD_SCREEN_ENV,
+        DECK_SELECT_ENV,
+        RUN_HISTORY_ENV,
+        ROUTE_RELIC_ENV,
+    ):
         if environ.get(k, "") == "1":
             out += ["--set-env", f"{k}=1"]
+    for k in (ASCENSION_ENV, "STS2_E2E_EVAL_LOOPS"):
+        val = environ.get(k, "")
+        if val != "":
+            out += ["--set-env", f"{k}={val}"]
     return out
 
 
@@ -98,11 +117,17 @@ def arm_name(req: Mapping[str, Any], state_sha256: str, stack: str = "") -> str:
 
 def stack_id(pin: str | None, device: str, policy: str) -> str:
     """8 hex characters over what `evaluate` writes into an arm's config besides
-    the checkpoint: the checkout's HEAD and dirty flag, the pin, device, policy."""
+    the checkpoint: the checkout's HEAD and dirty flag, the pin, device, policy,
+    and active ascension / eval-loops env overrides."""
     from .evaluate import git_head
 
     sha, dirty = git_head()
-    text = f"{sha}|{int(dirty)}|{pin or '-'}|{device}|{policy}"
+    parts = [sha, str(int(dirty)), pin or "-", device, policy]
+    for k in ("STS2_E2E_ASCENSION", "STS2_E2E_EVAL_LOOPS"):
+        v = os.environ.get(k, "")
+        if v != "":
+            parts.append(f"{k}={v}")
+    text = "|".join(parts)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
 

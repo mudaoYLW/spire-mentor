@@ -1,104 +1,88 @@
-"""The e2e campaign learner (plan §6-§8): serve the workers, cut iterations, run the update.
+"""端到端（e2e）完整战役 Learner（plan §6-§8）：为 worker 提供推理服务、切分迭代并执行更新。
 
     PYTHONPATH=python python -u -m ppo.e2e.learner train --save-dir DIR \\
         --sampler-seed-offset N [--resume PATH] [lane args]
 
-The command line, the save-dir files, the cadences, the exit codes and the log
-rows are `ppo.e2e.ops_contract`'s (WP7); every state goes through
-`ppo.e2e.ckpt`.
+命令行参数、save-dir 目录下的文件、触发周期、退出码和日志行均遵循
+`ppo.e2e.ops_contract`（WP7）；所有状态读写均通过 `ppo.e2e.ckpt` 进行。
 
-**Serving (S0).** The learner process owns the inference device. Each round it
-takes one stored decision per env slot from every ready worker (`actors.py`):
-a `contracts` row batch per worker, joined into one `rowstore.Chunk`. It runs
-the student (`E2ENet.forward` on `net.to_batch`: logits and the value at
-acting time) and, while they are used, the teachers (`teachers.py`: the
-combat teacher reads its S_ctx tokens from the rows, X-C) in one batch,
-samples a merged class per row and sends the classes back. The actor of a row is drawn
-once per teacher-acting unit (a fight for combat rows, an act for OOC rows)
-with probability β_act (plan §7), by a hash of the segment and the unit, so a
-replay draws the same. Every row keeps its behaviour log-prob, actor, value,
-the teacher's class probabilities and the acting net's version (updates
-loaded). A row's reward arrives with the segment's next row (or its end).
+**推理服务（S0）。** Learner 进程独占推理设备。每一轮（round）它从所有就绪的
+worker（`actors.py`）收集每个环境槽位的一条已存储决策：每个 worker 提供一个
+`contracts` 行批次，合并为一个 `rowstore.Chunk`。它在单个批次中运行 student
+（在 `net.to_batch` 上调用 `E2ENet.forward`：计算动作时的 logits 和 value），
+并在 teacher 启用期间一并运行 teacher（`teachers.py`：combat teacher 从行中读取
+其 S_ctx tokens，X-C），为每行采样一个合并动作类别并将类别发回 worker。每行的
+actor 按 teacher 决策单元（战斗行以一场战斗为单位，OOC 行以一个 Act 为单位）
+以概率 β_act（plan §7）抽取一次，依据 segment 与单元的哈希值确定，因此重放时
+抽取结果一致。每行均保留其行为策略 log-prob、actor、value、teacher 类别概率以及
+执行动作时的网络版本（已加载的更新次数）。每行的 reward 随该 segment 的下一行
+（或 segment 结束事件）到达。
 
-**Iterations** (plan §6, WP4a's `ppo.e2e.algo` protocol). After
-`iter_decisions` new decisions the learner cuts the *fresh* table: every row
-of a segment that ended (its last row `done`; a practice segment's value-only
-end row is a `bootstrap` row with `done` set), and for every open segment
-that stored a row this iteration its rows with a known reward plus its newest
-row as the bootstrap row (it is stored again, as an ordinary row, next
-iteration). A segment that stored no row this iteration is left out, so its
-held rows stay dormant. Errored segments are dropped (their held rows via
-`HoldBack.drop`), and so are the segments a resume lost (States, below). The
-learner's copy of the `AlgoState` (rank 0's after every update) joins the
-held run rows in front; every row of that joined table goes to the ranks as
-one row batch in one `SharedMemory` block (`rowstore`), which run the update
-(`update.py`). The cut decides all of that inline; copying the rows' inputs
-into the block (`pack_rows`, `rowstore.gather_to_shm`: ~5 GB a table
-mid-run) runs in a thread while serving goes on (`async_pack`, S1-cut), and
-the update is submitted once the copy is done, so the rows each update gets
-do not depend on the thread. The shipped rows then point into that block
-(`rowstore.ShmChunk`; an open segment's newest row stays in its round, which
-it ships with again), so their serving rounds and the last held block go. Rank 0 ends
-the update by copying the rows its hold-back keeps out of the block into a
-block of their own (`update.py` step 6); when the update returns, the
-learner maps that block and points its held rows there (`_land_held`,
-checked against the new hold-back), so they keep only their own rows alive
-and the serving loop copies no row. The update's block goes with the cut's
-other rows. The learner keeps collecting
-with the policy it has and swaps in the new weights between two inference
-batches; at most one update is in flight (`sync_updates` waits for each, for
-determinism tests).
+**迭代切分（Iterations）**（plan §6，WP4a 的 `ppo.e2e.algo` 协议）。每收集
+`iter_decisions` 条新决策后，Learner 切分出 *fresh* 表：包含所有已结束 segment
+的全部行（最后一行标记 `done`；practice segment 仅含 value 的结束行是一条同时
+置位 `done` 的 `bootstrap` 行），以及每个本迭代有新行入库的未结束 segment 中
+已知 reward 的所有行加上最新一行作为 bootstrap 行（该最新行会在下一迭代再次作为
+普通行入库）。本迭代未产生新行的 segment 不参与本次切分，因此其 held 行保持休眠。
+发生错误的 segment 会被丢弃（其 held 行通过 `HoldBack.drop` 清除），resume 丢失
+的 segment 亦然（见下文“状态”）。Learner 本地的 `AlgoState` 副本（每次更新后来自
+rank 0）会将 held run 行拼接在前面；拼接后的整张表作为一个行批次存入单个
+`SharedMemory` 块（`rowstore`）并发送给各个 rank 执行更新（`update.py`）。切分
+逻辑全部内联决定；而将各行输入拷贝进共享内存块（`pack_rows`、`rowstore.gather_to_shm`：
+运行中段每张表约 5 GB）则在后台线程中与推理服务并发执行（`async_pack`，S1-cut），
+拷贝完成后再提交更新，因此每次更新收到的行不依赖线程调度。已发出的行随后指向该
+共享内存块（`rowstore.ShmChunk`；未结束 segment 的最新行仍留在其所属 round 中，
+以便下次随其再次发出），从而释放其原推理 round 和上一个 held 块。rank 0 在更新
+结束时会把 hold-back 保留的行从该块拷贝到独立块中（`update.py` 第 6 步）；更新
+返回后，Learner 映射该独立块并将 held 行指向其中（`_land_held`，并与新的 hold-back
+核对），从而仅维持这些 held 行本身存活，且推理服务循环无需拷贝任何行。本次更新的
+大块则随切分的其余行一同释放。Learner 在更新期间继续用当前策略采集数据，并在两次
+推理批次之间切换为新权重；同一时刻最多有一个更新在途（`sync_updates` 会等待每次
+更新完成，用于确定性测试）。
 
-**Warm start** (plan §7) is WP4a's `schedules`: V-warm, U0 (teachers act with
-probability β_act; KS on every trained row), U1 (λ_KS ramps to 0 by 500M),
-U2. A teacherless decision type (the potion swap) gets λ_KS = 0. The learning
-check (`--mode learning_check`) has no teacher; its verdict file, passed to
-the campaign with `--lc-verdict`, starts the λ_KS ramp (pass) or holds λ_KS at
-1 (fail). A failing re-check after a pass (K2, a restart) leaves the ramp
-alone (`Clocks.hold_ks`) and raises the OPERATOR alarm `LC_RECHECK_FAIL`.
+**热启动（Warm start）**（plan §7）由 WP4a 的 `schedules` 控制：V-warm、U0
+（teacher 以概率 β_act 执行动作；对所有参与训练的行施加 KS）、U1（λ_KS 在 500M
+前线性退火至 0）、U2。没有 teacher 的决策类型（药水交换）其 λ_KS = 0。学习检查
+（`--mode learning_check`）不使用 teacher；其判定结果文件通过 `--lc-verdict`
+传入战役训练，用于启动 λ_KS 退火（pass）或将 λ_KS 锁定为 1（fail）。若通过后的
+复检失败（K2，重启），则不改变退火进度（`Clocks.hold_ks`）并触发 OPERATOR 级别的
+`LC_RECHECK_FAIL` 告警。
 
-**States** (plan §8, ops contract item 3). Rank 0 writes them after the
-update they follow, on a save job: `state.pt` every `state_every` decisions,
-a rolling full state every `full_every` (the newest `full_keep` stay), a
-pinned state at every `pin_every` milestone, at each K-gate, on a
-`PIN_REQUEST` and at the end, and a slim state (raw weights and every EMA)
-every `slim_every`. A full state holds the net, the optimizer, the EMAs, the
-`AlgoState` (clocks, KL factor, entropy gates, advantage moments and the
-hold-back queue) and the learner's counters. The open segments are lost with
-the workers, and a lost run never stores another row, so its held rows would
-stay dormant (never aged, never trained) in every later table: a resume
-drops them (`HoldBack.resume`) before the ranks get the state, counted in the
-first iteration's `assembly.held_lost`. So states leave out the held rows'
-inputs (`held` is None; a resume still checks the inputs of a state that has
-them). (`lost_uids` drops given runs at the next update on the learner and
-every rank, via the job's `drop_uids`.) The action sampler's generator is
-reseeded from (seed, sampler seed offset, iteration) at the start of every
-collection, so a resume never replays iteration 0's draws (#1081's
-learner.py:172-180 bug).
+**状态保存（States）**（plan §8，ops contract 第 3 条）。rank 0 在更新完成后通过
+save 任务写出各类状态：每 `state_every` 条决策写一次 `state.pt`，每 `full_every`
+写一次滚动完整状态（保留最新的 `full_keep` 份），在每个 `pin_every` 里程碑、每个
+K-gate、收到 `PIN_REQUEST` 以及结束时写一份 pinned 状态，每 `slim_every` 写一次
+精简状态（原始权重及所有 EMA）。完整状态包含网络、优化器、EMA、`AlgoState`
+（时钟、KL 系数、熵门控、advantage 统计矩及 hold-back 队列）和 Learner 计数器。
+由于未结束的 segment 会随旧 worker 一起丢失，丢失的 run 不会再产生新行，其 held
+行会在后续每张表中一直休眠（既不老化也不训练）：因此 resume 会在各 rank 加载状态前
+将其丢弃（`HoldBack.resume`），并计入首次迭代的 `assembly.held_lost`。故状态文件
+不包含 held 行的输入数据（`held` 为 None；但若加载旧格式包含该字段的状态，resume
+仍会校验其输入）。（`lost_uids` 通过任务的 `drop_uids` 在下次更新时同时在 Learner
+和各 rank 上丢弃指定 run。）动作采样器的随机数生成器在每次采集开始时都会按
+`(seed, sampler seed offset, iteration)` 重新设种，从而保证 resume 绝不会重放第 0
+轮迭代的采样结果（#1081 中 learner.py:172-180 的 bug）。
 
-**Stops** (items 5-7). `DONE` or SIGTERM/SIGINT: finish the update in flight,
-write `state.pt`, exit 0. The budget: `state.pt`, a final pin, `DONE` with
-reason `budget`, exit 0. A non-finite update: save nothing, write `NAN.json`,
-exit 86. A wheel or source mismatch (a worker message's stamps or a segment
-end's; caught before the batch trains), an lr off its closed form or an F9
-invariant hit: `ALARM_<name>`, exit 87.
+**停止条件（Stops）**（第 5-7 条）。收到 `DONE` 或 SIGTERM/SIGINT：等待在途更新
+完成，写出 `state.pt`，以退出码 0 退出。耗尽预算（budget）：写出 `state.pt`、
+最终 pin 及原因为 `budget` 的 `DONE`，以退出码 0 退出。出现非有限（non-finite）
+更新：不保存任何状态，写出 `NAN.json`，以退出码 86 退出。出现 wheel 或源码不匹配
+（来自 worker 消息或 segment 结束记录的 stamps；在批次训练前捕获）、lr 偏离闭式解
+或触发 F9 不变量告警：写出 `ALARM_<name>`，以退出码 87 退出。
 
-Rows follow `ppo.e2e.contracts` (SCHEMA.md section 9). The shipped row batch
-carries the algorithm's flags (`algo.join`, SCHEMA.md 9.1 since revision 2):
-`bootstrap` on a cut's row and, with `done`, on a practice segment's end row;
-`done` alone on a terminal. The stamps (section 10) carry
-`contracts.schema_sha256()`, the content-ID table's `vocab_sha256`, the combat
-teacher's `teacher_stamp` when one is loaded, and `--filled`, the fill events
-the rows include; a resume also runs `contracts.check_stamps` with
-`restart=True`. `cfg.json` adds the teachers' own `stamps()`.
+行结构遵循 `ppo.e2e.contracts`（SCHEMA.md section 9）。发出的行批次携带算法标志
+（`algo.join`，自 SCHEMA.md 9.1 revision 2 起）：切分边界行标记 `bootstrap`，
+practice segment 的结束行同时标记 `bootstrap` 与 `done`；普通终止行仅标记 `done`。
+stamps（section 10）包含 `contracts.schema_sha256()`、内容 ID 表的 `vocab_sha256`、
+加载 combat teacher 时的 `teacher_stamp` 以及行中包含的填充事件 `--filled`；resume
+时还会以 `restart=True` 运行 `contracts.check_stamps`。`cfg.json` 另附加各 teacher
+自身的 `stamps()`。
 
-Evals (item 8): the learner claims each queued request and runs
-`ppo.e2e.eval_runner` on it (`eval_cmd`), which exports the request's variant
-of the pinned state, plays it with WP6's `ppo.e2e.evaluate` and WP4b's
-`make_student`, and leaves `wins` and `runs` for `evals/done/<id>.json`.
+评测（Evals，第 8 条）：Learner 认领队列中的每个评测请求，并运行 `ppo.e2e.eval_runner`
+（`eval_cmd`），由其导出所请求 pinned 状态的对应变体，结合 WP6 的 `ppo.e2e.evaluate`
+与 WP4b 的 `make_student` 进行对局，并将 `wins` 和 `runs` 写入 `evals/done/<id>.json`。
 
-STAND-IN (until its package lands): the serving path (S0 here; WP5b's S1b
-replaces it at a hot-swap).
+临时替代（直至对应包落地）：推理服务路径（此处为 S0；WP5b 的 S1b 将通过热切换替换之）。
 """
 
 from __future__ import annotations
@@ -169,27 +153,26 @@ from .rowstore import dense as dense_batch
 from .rowstore import sweep as rowstore_sweep
 from .update import Rank, check_distill_cfg, load_distill_rare, rank_main
 
-#: The row layout's stamp (`contracts.schema_sha256()`).
+#: 行布局的校验摘要（`contracts.schema_sha256()`）。
 SCHEMA_SHA256 = C.schema_sha256()
 STATE_FORMAT = "ppo.e2e.learner/3"
-#: The alarm for a learning check that fails after one passed (`Clocks.hold_ks`
-#: returned False; WP4a review fix). Its row in `ops_contract.ALARMS` gives the
-#: alarm file its severity (OPERATOR) and who acts.
+#: 已通过学习检查后复检失败时的告警名（`Clocks.hold_ks` 返回 False；WP4a 评审修复）。
+#: `ops_contract.ALARMS` 中对应条目决定了告警文件的严重级别（OPERATOR）及责任人。
 LC_RECHECK_FAIL = "LC_RECHECK_FAIL"
-#: Decision types the run teacher does not cover (λ_KS = 0, plan §7): the run nets
-#: resolved full-belt potion swaps rule-side, so they never scored one.
+#: run teacher 未覆盖的决策类型（λ_KS = 0，plan §7）：run 网络在规则侧解决满药水栏的
+#: 药水交换，从未对其打分。
 RUN_TEACHERLESS = frozenset({C.DT["POTION_SWAP"]})
-#: Decision type names by `contracts.DT` id.
+#: 按 `contracts.DT` id 索引的决策类型名称。
 DTYPE_NAMES = tuple(d.name for d in C.DECISION_TYPES)
 FIGHT_CAPS = frozenset({"turns", "fight_decisions"})
 RUN_CAPS = frozenset({"run_decisions", "steps"})
 
 
 def _f9_hung(e: Mapping[str, Any]) -> bool:
-    """An ended segment whose F9 hits do not stop the lane (PREREG Amendment 9): it spun
-    to the env's step cap (`OC.F9_HANG_CAP`), so it ended `capped` and scored no win.
-    A hang is an engine bug to replay from `ops/f9_hits.jsonl`, not an exploit the policy
-    can be paid for; a hit in a segment that ends any other way still stops the lane."""
+    """判断一个已结束的 segment 是否属于不触发停机的 F9 命中（PREREG Amendment 9）：
+    它死循环触及环境的步数上限（`OC.F9_HANG_CAP`），因此以 `capped` 结束且未计入胜场。
+    卡死属于需从 `ops/f9_hits.jsonl` 复现的引擎 bug，而非策略可获利的漏洞利用；
+    以其他任何方式结束的 segment 若触发 F9 命中，仍会停止当前 lane。"""
     return (
         int(e.get("f9_violations", 0)) > 0
         and e.get("outcome") == "capped"
@@ -198,12 +181,11 @@ def _f9_hung(e: Mapping[str, Any]) -> bool:
 
 
 def lc_combat_ev(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """The learning check's combat value EV over the stats rows (GH #1153).
+    """统计学习检查中各 stats 行的战斗 value EV（GH #1153）。
 
-    The median over the last half of the rows that carry one (at least the last 5).
-    Explained variance is unbounded below, so one blown-up batch dragged the old
-    last-5 mean under the gate on a run that learned normally; the median needs half
-    the window to go bad. `last5_mean` (the old statistic) is reported, not gated."""
+    取携带有效 combat EV 的后半段行（至少最后 5 行）的中位数。由于解释方差下界无界，
+    单个炸掉的 batch 曾把旧的 last-5 均值拉低到门槛以下，误判正常学习的运行；使用中位数
+    则需半数窗口都异常才会触发。`last5_mean`（旧统计量）仅作上报，不作为门控条件。"""
     evs = [(r.get("value_ev") or {}).get("combat") for r in rows]
     evs = [float(x) for x in evs if isinstance(x, (int, float)) and math.isfinite(x)]
     tail = evs[-max(5, len(evs) // 2) :]
@@ -215,15 +197,15 @@ def lc_combat_ev(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
 
 class UsageError(RuntimeError):
-    """The learner refuses to start (ops contract exit 2)."""
+    """Learner 拒绝启动（ops contract 退出码 2）。"""
 
 
 class NanStop(RuntimeError):
-    """A non-finite update (exit 86): nothing is saved after it."""
+    """检测到非有限（non-finite）更新（退出码 86）：此后不保存任何状态。"""
 
 
 class GuardStop(RuntimeError):
-    """A guard refused to continue (exit 87); `name` is the alarm."""
+    """安全守卫（guard）拒绝继续运行（退出码 87）；`name` 为告警名称。"""
 
     def __init__(self, name: str, reason: str) -> None:
         super().__init__(f"ALARM_{name}: {reason[:2000]}")
@@ -231,7 +213,7 @@ class GuardStop(RuntimeError):
 
 
 def vocab_sha256() -> str:
-    """The content-ID table's sha256 (`ppo.e2e.vocab`), the rows' id space."""
+    """内容 ID 表的 sha256（`ppo.e2e.vocab`），即各行使用的 ID 空间。"""
     return current_vocab_sha256()
 
 
@@ -241,202 +223,204 @@ class Cfg:
     mode: str = "train"  # "train" | "learning_check"
     seed: int = 0
     sampler_seed_offset: int = 0
-    resume: str = ""  # a full state to resume from ("" = a fresh run)
-    # Trainer runs (plan §3.1 "Other seeds", PREREG P1): a campaign lane (mode train, no
-    # max_iters) draws from panels.STUDENT_TRAINER_SEEDS (1e9), every other lane (smokes,
-    # learning checks, B-T0) from THROWAWAY_TRAINER_SEEDS (1.3e9). 0 = its block's start;
-    # a base whose run seeds leave the lane's block is refused.
+    resume: str = ""  # 要恢复的完整状态路径（"" = 从头开始）
+    # Trainer run 种子（plan §3.1 "Other seeds"，PREREG P1）：完整战役 lane（mode 为 train 且无
+    # max_iters）从 panels.STUDENT_TRAINER_SEEDS（1e9）抽取，其余所有 lane（烟测、
+    # learning_check、B-T0）从 THROWAWAY_TRAINER_SEEDS（1.3e9）抽取。0 表示该号段起点；
+    # 若任一 run 种子超出所属 lane 号段，则拒绝启动。
     run_seed_base: int = 0
     practice: bool = True
-    # Overrides of practice's schedule (`practice.check_practice_mix`): {"share": slots
-    # share, "boss": boss share of practice starts, "boss_mix" / "elite_mix": cell
-    # weights, "characters": whose runs feed the queues}; {} = the schedule. Any restart
-    # may change it (it only picks segments).
+    # 覆盖 practice 调度配置（`practice.check_practice_mix`）：{"share": 槽位占比,
+    # "boss": practice 起始局中 boss 占比, "boss_mix" / "elite_mix": 各 cell 权重,
+    # "characters": 由哪些角色的 run 供给队列}；{} 表示使用默认调度。任意重启均可修改
+    # 该项（它仅影响 segment 选取）。
     practice_mix: dict[str, Any] = field(default_factory=dict)
-    # F9 (FIDELITY.md): `invariants.KNOWN_ISSUES` keys the env checker tolerates
-    # (["crossbow_hand_cap"] if G1 launches with engine fault E1); [] = strict.
+    # F9（FIDELITY.md）：环境检查器容忍的 `invariants.KNOWN_ISSUES` 键列表
+    # （例如 G1 在存在引擎故障 E1 时传入 ["crossbow_hand_cap"]）；[] 表示严格模式。
     f9_tolerate: list[str] = field(default_factory=list)
-    # The fill events (`contracts.FILL_EVENTS`) the rows include: the stamps' `filled`
-    # (SCHEMA.md 10). A fresh net inits their reserved inputs live; a resume may add
-    # events (the identity rule: the checkpoint's zero weights stay), never drop one.
+    # 行中包含的填充事件（`contracts.FILL_EVENTS`）：对应 stamps 中的 `filled`
+    # （SCHEMA.md 10）。新初始化的网络会启用这些预留输入位；resume 允许追加新事件
+    # （恒等规则：checkpoint 中的零权重保持不变），但绝不允许删减。
     filled: list[str] = field(default_factory=list)
-    # The campaign's character: the one this process plays (`factory.CHARACTER`, from
-    # `STS2_E2E_CHARACTER`, which the workers inherit). Recorded here so a run's cfg
-    # says what it trained; a mismatch with the process is refused. Any character but
-    # Ironclad needs "chars" in `filled` (GH #1373). Ironclad may declare it: its rows
-    # then show orbs and Doom too (the learner sets `STS2_E2E_CHARS` for its workers).
+    # 当前战役的角色：即本进程游玩的角色（`factory.CHARACTER`，来自 `STS2_E2E_CHARACTER`，
+    # 会由 worker 继承）。记录于此以标明该次运行训练的角色；与进程环境不符时拒绝启动。
+    # 除 Ironclad 外的任意角色均需在 `filled` 中声明 "chars"（GH #1373）。Ironclad 也可
+    # 声明该项：其行数据随之包含 orbs 与 Doom（Learner 会为 worker 设置 `STS2_E2E_CHARS`）。
     character: str = "Ironclad"
-    # An all-character lane (GH #1197, `mix.MixCfg` as JSON: characters, settle_end,
-    # ramp_end, target_new): each new run's character is drawn from its seed and the
-    # decision clock (`mix.draw_character`). Needs "chars" in `filled`; `character` and
-    # the process-character check are then skipped. {} = one character, as before. The
-    # state keeps it: on a resume an empty dict keeps the saved mix, a non-empty one
-    # replaces it (the `sched` rule).
+    # 全角色混训 lane（GH #1197，JSON 格式的 `mix.MixCfg`：characters, settle_end,
+    # ramp_end, target_new）：每局新 run 的角色由其 seed 与决策时钟决定
+    # （`mix.draw_character`）。需在 `filled` 中声明 "chars"；此时跳过 `character` 及
+    # 进程角色一致性检查。{} 表示单角色模式（同原先行为）。状态文件会保存该配置：
+    # resume 时传入空字典保留已保存的 mix，传入非空字典则替换之（与 `sched` 规则一致）。
     mix: dict[str, Any] = field(default_factory=dict)
-    # Forced deck inclusion (GH #1541, `forced.ForcedCfg` as JSON: p, cards): a share p
-    # of full runs start with one of their character's never-picked cards (the lists in
-    # `forced_cards.toml` unless `cards` overrides them). {} = off. Kept in the state
-    # like `mix`: on a resume an empty dict keeps the saved one, a non-empty one replaces it.
+    # 强制卡组包含（GH #1541，JSON 格式的 `forced.ForcedCfg`：p, cards）：按比例 p
+    # 让完整 run 开局携带一张该角色从未抓取过的卡牌（默认取 `forced_cards.toml` 中的列表，
+    # 除非由 `cards` 覆盖）。{} 表示关闭。保存规则同 `mix`：resume 时空字典保留原配置，
+    # 非空字典替换之。
     forced: dict[str, Any] = field(default_factory=dict)
-    # Human starts (`human.HumanCfg` as JSON: p, bank): a share p of full runs start
-    # from a real player's mid-run state (deck, relics, potions, HP, gold) out of the
-    # run-corpus bank (`python -m ppo.e2e.human build`). {} = off. Kept like `forced`.
+    # 人类玩家开局（JSON 格式的 `human.HumanCfg`：p, bank）：按比例 p 让完整 run 从
+    # 真实玩家语料库（`python -m ppo.e2e.human build`）中的中局状态（牌组、遗物、药水、
+    # 血量、金币）开始。{} 表示关闭。保存规则同 `forced`。
     human: dict[str, Any] = field(default_factory=dict)
-    # Action logs (plan §3.2): the workers keep boss-2, capped and error segments and 2%
-    # of runs under <save_dir>/actions (`actionlog.LogSink`, 10 GB in total).
+    # 动作日志（plan §3.2）：worker 会将 boss-2、capped、error segment 以及 2% 的 run
+    # 保存在 <save_dir>/actions 下（`actionlog.LogSink`，总量上限 10 GB）。
     action_logs: bool = True
-    # The workers run the Rust training env (`rsenv.RsE2EEnv`: env loop, bookkeeping and
-    # tokenizer in Rust, lockstep-equal to `env.E2EEnv`). Needs the run teacher off: its
-    # features read the Python env's `run_obs`.
+    # worker 使用 Rust 训练环境（`rsenv.RsE2EEnv`：环境主循环、状态记账与 tokenizer
+    # 均在 Rust 中实现，与 `env.E2EEnv` 逐步等价）。需关闭 run teacher：后者的特征
+    # 依赖 Python 环境的 `run_obs`。
     rust_env: bool = False
-    # Check each start's first table against `filled` (`fillcheck.check`, repeated
-    # while inconclusive); a mismatch is FILL_MISMATCH, exit 87, before it trains.
-    # Off only for scripted rollout sources (tests), whose rows are not real.
+    # 根据 `filled` 校验每次启动后的首张表（`fillcheck.check`，若结论未定则重复检查）；
+    # 若不匹配则在训练前触发 FILL_MISMATCH 并以退出码 87 退出。仅对测试用的脚本化
+    # rollout 源关闭（其行数据非真实环境产出）。
     fill_check: bool = True
-    # Processes and devices (L1: GPU0 serves, GPU1-3 update).
+    # 进程与设备分配（L1：GPU0 负责推理服务，GPU1-3 负责更新）。
     workers: int = 32
     n_envs: int = 32
     infer_device: str = "cuda:0"
     update_devices: str = "cuda:1,cuda:2,cuda:3"
     bf16: bool = True
-    # Per-side precision: "fp32", "bf16" or "fp16" ("" = follow `bf16`, as before).
-    # fp16 is for pre-Ampere GPUs (fp16 tensor cores, no native bf16); an fp16
-    # update scales its loss (`update.Rank`, dynamic scale). Checkpoints are fp32
-    # either way, so a state moves between hosts of any precision.
+    # 推理侧与更新侧各自精度："fp32"、"bf16" 或 "fp16"（"" 表示沿用 `bf16` 设置）。
+    # fp16 面向 Ampere 之前的 GPU（有 fp16 tensor core 但无原生 bf16）；fp16 更新
+    # 会启用动态 loss scaling（`update.Rank`）。无论哪种精度，checkpoint 均以 fp32
+    # 保存，因此状态可在任意精度的主机间迁移。
     serve_amp: str = ""
     update_amp: str = ""
     rank_threads: int = 2
-    sync_rounds: bool = False  # wait for every worker each round, in worker order
-    sync_updates: bool = False  # wait for each update before collecting the next batch
-    # Receive the workers' messages in a thread (`ProcessSource` `reader`), so the pipe
-    # reads overlap the serving loop's work. Which rows a round serves is timing either way.
+    learner_threads: int = (
+        0  # >0: cap Learner main process torch.set_num_threads (avoids worker CPU contention)
+    )
+    sync_rounds: bool = False  # 每轮按 worker 顺序等待所有 worker 就绪
+    sync_updates: bool = False  # 每次更新完成后再采集下一批次
+    # 在后台线程中接收 worker 消息（`ProcessSource` 的 `reader`），使管道读取与推理
+    # 服务循环的工作重叠。本轮具体服务哪些行本身就取决于时序。
     pipe_reader: bool = True
-    # Serving: the student and the combat teacher score a round as this many forwards,
-    # rows sorted by token count, each padded to its own length. 1 = one padded batch,
-    # S0's numbers bit for bit. More saves device time but costs host time per forward
-    # and changes logits by float rounding: it pays on a device-bound host (laptop: 1.65x
-    # at 4 groups over 1), not on the a4000, whose serving is host-bound (S1-lean, #1097).
+    # 推理服务分组：student 与 combat teacher 将每轮拆成该数量的前向计算，各行按
+    # token 数量排序，每组各自 pad 到自身长度。1 表示单个 padded batch，数值与 S0
+    # 按位一致。增多分组可省设备算力，但会增加每组前向的宿主开销并因浮点舍入改变
+    # logits：在设备瓶颈主机上划算（笔记本上 4 组比 1 组快 1.65x），但在宿主瓶颈的
+    # a4000 上反而得不偿失（S1-lean，#1097）。
     serve_groups: int = 1
-    # Serve pad-free (#1097 S1-pad): the student through `net.to_packed` and
-    # `E2ENet.forward_packed`, the combat teacher through `CombatTeacher.packed`. Rows
-    # sit back to back (flash varlen attention under bf16), so no padded token, PRIV
-    # slot or option is computed; one forward per model, so `serve_groups` is moot.
-    # Off: the padded path, S1's numbers bit for bit. On: equal up to float rounding.
+    # 无 padding 推理服务（#1097 S1-pad）：student 走 `net.to_packed` 与
+    # `E2ENet.forward_packed`，combat teacher 走 `CombatTeacher.packed`。各行首尾相接
+    # （bf16 下使用 flash varlen attention），不计算任何填充 token、PRIV 槽位或选项；
+    # 每个模型仅需一次前向，因此 `serve_groups` 不再起作用。关闭时走 padded 路径，
+    # 数值与 S1 按位一致；开启时在浮点舍入误差内等价。
     packed_serve: bool = False
-    # Compile that packed student forward (`torch.compile(dynamic=True)`, #1550; CUDA
-    # with `packed_serve` only). Serving is host-bound on the a4000 lane: fewer kernel
-    # launches took its forward from ~47 s to ~40 s an iteration. Its bf16 rounding
-    # strays further from the update's eager path than eager serving's: at lr 0 the
-    # importance ratio's p01/p99 widen from 0.986/1.014 to 0.975/1.025, against
-    # 0.87/1.10 of real policy change at a third of the base lr.
+    # 编译 packed student 前向（`torch.compile(dynamic=True)`，#1550；仅 CUDA 且开启
+    # `packed_serve` 时生效）。a4000 lane 的推理服务受限于宿主端：减少 kernel 启动次数
+    # 使单迭代前向耗时从 ~47 s 降至 ~40 s。其 bf16 舍入与更新侧 eager 路径的偏差略大于
+    # eager 推理：lr 为 0 时，重要性采样比值的 p01/p99 从 0.986/1.014 放宽至 0.975/1.025
+    # （相比之下，三分之一基础 lr 下的真实策略变化范围为 0.87/1.10）。
     compile_serve: bool = True
-    # The workers send each round's rows through a shared-memory block they reuse
-    # instead of the pipe (#1550, `roundshm`): the learner's reader thread no longer
-    # assembles and unpickles ~0.6 MB a message under the GIL.
+    # 推理服务仅计算策略 logits（跳过 PRIV token embedding 与 ValueModule，v_behav 写 0）：
+    # 当 `prepass_reuse=False` 且 `adv_diag=False` 时 `v_behav` 不参与任何更新计算，
+    # 开启后可省去推理服务与更新争抢单卡 GPU 时的 Value 前向开销。
+    serve_policy_only: bool = False
+    # 覆盖循环深度网络（n_core > 0）的训练/评估思考轮数；<= 0 表示沿用 checkpoint 默认值。
+    train_loops_min: int = 0
+    train_loops_max: int = 0
+    eval_loops: int = 0
+    # worker 通过复用的共享内存块而非管道发送每轮行数据（#1550，`roundshm`）：
+    # Learner 的 reader 线程不再需要在 GIL 下拼接和反序列化每条 ~0.6 MB 的消息。
     shm_rounds: bool = True
-    # A round no teacher scores queues its forward and draw before the learner
-    # does the round's bookkeeping, answers its workers as soon as the device is
-    # done, and writes the round's acting-time fields after that (`collect`).
+    # 当本轮无 teacher 打分时，先将前向计算与动作采样入队，再执行本轮记账，
+    # 设备计算完成后立即回复 worker，随后再回填本轮的动作时字段（`collect`）。
     serve_overlap: bool = True
-    # The workers send their rows in the compact row layout (#1550,
-    # `contracts.compact_rows`: each token's live columns only), and the learner
-    # stores them, ships them to the ranks and holds them back that way: about a
-    # tenth of the dense rows' memory (a 1,048,576-decision table 40 -> ~4 GB, and it
-    # exists twice: the one being collected and the one being trained on). The
-    # serving and update forwards upload the compact arrays and build the dense
-    # token matrices on the device (`net.dense_tokens`): the same values.
+    # 推理微批合包（Plan A.2）：异步采集时至少等待 `serve_min_workers` 个 worker 就绪
+    # （最长等待 `serve_coalesce_ms` 毫秒，防止慢 worker 拖尾），将碎小推理批合并成
+    # 大批送 GPU，显著降低 kernel 启动与 D2H 同步次数；默认 (1, 0.0) 保持原行为。
+    serve_min_workers: int = 1
+    serve_coalesce_ms: float = 0.0
+    # worker 以紧凑行布局发送行数据（#1550，`contracts.compact_rows`：仅保留每个 token
+    # 的有效列），Learner 也以紧凑格式存储、发往各 rank 及 hold-back：内存占用约为
+    # 稠密行格式的十分之一（1,048,576 条决策的表从 40 GB 降至 ~4 GB，且同时存在采集表
+    # 与训练表两份）。推理服务与更新前向直接上传紧凑数组，并在设备上构建稠密 token 矩阵
+    # （`net.dense_tokens`），计算结果完全一致。
     compact_rows: bool = True
-    # The row block of the update that landed takes the next cut's rows instead of
-    # being unmapped (#1550, `rowstore._Pool`): its pages are already there, so the
-    # copy neither allocates nor zeroes them. One block stays in /dev/shm between
-    # updates, named after the learner (`rowstore.sweep` removes a dead learner's).
+    # 更新落地后的行共享内存块不解除映射，而是复用给下一次切分（#1550，`rowstore._Pool`）：
+    # 其物理页已分配就绪，拷贝时无需重新分配或清零。两次更新之间会在 /dev/shm 中保留
+    # 一个以当前 Learner 命名的块（`rowstore.sweep` 会清理已死亡 Learner 遗留的块）。
     recycle_blocks: bool = True
-    # Collect cyclic garbage once an iteration, after the cut's hand-off, instead of
-    # automatically (#1550). The serving loop keeps ~1M+ rows alive, and the automatic
-    # collector ran 5-6 full passes over them an iteration (~1.6 s each, 8-12 s in all)
-    # on the serving thread. One pass an iteration frees the same garbage, one
-    # iteration later at most.
+    # 关闭自动循环垃圾回收，改为在每次迭代切分移交后手动执行一次（#1550）。推理服务
+    # 循环同时持有 ~1M+ 行对象，自动 GC 每迭代会在推理主线程触发 5-6 次全量扫描
+    # （每次 ~1.6 s，总计 8-12 s）。每迭代手动回收一次能释放相同的垃圾，最多延迟一轮。
     manual_gc: bool = True
-    # `manual_gc` collects every this many iterations. A full collection walks the
-    # iteration's million stored rows and, in the lane, finds nothing (`gc_found` 0
-    # in every stats row): 1.2 s an iteration with the serving loop stopped (#1550).
-    # Reference cycles made in between wait for it; the rows do not, they are freed
-    # by reference count when their chunk goes.
+    # `manual_gc` 每隔多少次迭代执行一次全量回收。全量回收会遍历当轮的百万条已存储行，
+    # 而在实际 lane 中通常一无所获（每条 stats 行的 `gc_found` 均为 0），却会阻塞推理
+    # 循环 1.2 s（#1550）。其间产生的引用循环会等待此次回收；行数据本身则在其 chunk
+    # 释放时通过引用计数即时回收。
     gc_every: int = 16
-    # The cut (S1-cut, #1097): copy the shipped rows' inputs into the update's row block
-    # in a thread while serving goes on, and submit the update when the copy is done.
-    # What the cut ships (rows, flags, the join, iteration tags) is decided inline at the
-    # same point either way, so the rows each update gets are the same; only the copy,
-    # and with it the update's start, moves. False: the copy runs inline (S0's timing).
+    # 切分优化（S1-cut，#1097）：在后台线程中将待发送行的输入拷贝进更新行块，同时主线程
+    # 继续推理服务，拷贝完成后提交更新。切分内容（行集合、标志位、join 结果、迭代标记）
+    # 仍在同一位置内联决定，因此每次更新拿到的数据完全相同，仅拷贝及更新启动时机延后。
+    # 设为 False 时内联拷贝（S0 时序）。
     async_pack: bool = True
-    # Threads of that copy (`rowstore.gather_to_shm`, by chunk; the same bytes at any
-    # count). a4000, a 4.6 GB table: 1 thread 4.6 s, 2 2.7 s, 4 2.0 s; serving slows by
-    # ~1% per thread while it runs (laptop).
+    # 上述拷贝的线程数（`rowstore.gather_to_shm`，按 chunk 切分；任意线程数产出字节完全一致）。
+    # 在 a4000 上拷贝 4.6 GB 表：1 线程 4.6 s，2 线程 2.7 s，4 线程 2.0 s；运行期间
+    # 每增加一个线程使推理服务变慢约 ~1%（笔记本实测）。
     pack_threads: int = 2
-    # The update's row block holds the cut's chunks (serving rounds) one after
-    # another, as they are, with a map from the table's rows to the block's
-    # (`rowstore.place_to_shm`), instead of the rows in the table's order
-    # (`gather_to_shm`). The table is ordered by segment, so a round's rows scatter
-    # over it, and the ordered copy is tens of thousands of small index gathers
-    # that keep retaking the GIL from the serving loop: with compact rows 8.5 s on
-    # 8 threads for a lane table, and a collect 3 s longer (#1550). Placing is one
-    # concatenate per field. The ranks read the same rows through the map.
+    # 更新行块按原样依次放置本次切分涉及的 chunk（各推理 round），并附带一张表行号到
+    # 块内行号的映射表（`rowstore.place_to_shm`），而不再按表顺序重排拷贝
+    # （`gather_to_shm`）。由于表按 segment 排序，单个 round 的行在表中高度分散，按表顺序
+    # 拷贝需要数万次细粒度索引 gather，会反复与推理循环争抢 GIL：紧凑行下 8 线程拷贝
+    # 一张 lane 表需 8.5 s，并使采集多花 3 s（#1550）。直接放置则对每个字段仅做一次
+    # concatenate，各 rank 通过映射表读取完全相同的行。
     place_rows: bool = True
-    # The net (`NetConfig` overrides; {} = plan §5's 6 x 256) and its init.
+    # 网络结构覆盖项（`NetConfig`；{} 表示 plan §5 的 6 x 256）及其初始化权重。
     net: dict[str, Any] = field(default_factory=dict)
-    init: str = ""  # a WP4b checkpoint ("" = random init from `seed`)
-    # Teachers (plan §7): a named pair ("R2", "R3m") or explicit checkpoints.
+    init: str = ""  # WP4b checkpoint 路径（"" = 按 `seed` 随机初始化）
+    # Teachers（plan §7）：预设组合名（"R2"、"R3m"）或显式指定 checkpoint 路径。
     teacher_pair: str = ""
     combat_teacher: str = ""
     run_teacher: str = ""
-    # SCHEMA.md open question 15's fallback: the run teacher (and the workers' features
-    # for it) read `contracts.honest_obs` instead of the raw obs. Off: the input R2 and
-    # R3 were measured on; re-measure the teacher before turning it on.
+    # SCHEMA.md open question 15 的回退开关：让 run teacher（及 worker 为其提取的特征）
+    # 读取 `contracts.honest_obs` 而非原始 obs。关闭时对应 R2/R3 评测时的输入；开启前
+    # 须先重新评估 teacher。
     run_teacher_honest: bool = False
-    # Batches (plan §6).
+    # 批次与超参设置（plan §6）。
     iter_decisions: int = 131_072
     epochs: int = 2
     minibatch: int = 8192
     strata_per_mb: int = 24
     probe_strata: int = 24
     fwd_chunk: int = 2048
-    # The update's pre-pass on the packed (pad-free) forward, in chunks of `fwd_chunk`
-    # rows, compiled on CUDA (#1550): 20 s -> 11 s of the lane's update. Its values and
-    # log pi_prox differ from the padded forward's by float rounding, as the packed
-    # serving's do.
+    # 更新 pre-pass 使用 packed（无 padding）前向，按 `fwd_chunk` 行分块，并在 CUDA 上
+    # 编译（#1550）：使 lane 的更新阶段耗时从 20 s 降至 11 s。其 value 与 log pi_prox
+    # 与 padded 前向仅存在浮点舍入差异，与 packed 推理同理。
     packed_prepass: bool = True
-    # A step's strata of one rank go through one packed forward instead of one
-    # padded forward each (#1550, `update.Rank._update`): 17 ms instead of 25 ms
-    # for 340 rows on an idle GPU. The gradient is the same up to float rounding.
+    # 单个 rank 在一步更新中的多个 strata 合并为一次 packed 前向，而非每个 stratum 单独
+    # 跑一次 padded 前向（#1550，`update.Rank._update`）：空闲 GPU 上处理 340 行从 25 ms
+    # 降至 17 ms。梯度在浮点舍入误差内一致。
     packed_update: bool = True
-    # The most rows of one packed update forward: a rank's part of a step is split
-    # into near-equal pieces of at most this many. The lane's 3 ranks get ~2,730 rows
-    # a step each; one rank gets all 8,192, which does not fit a 24 GB device at once.
+    # 编译 packed 更新前向/反向（`torch.compile(dynamic=True)`，仅 CUDA 且开启 `packed_update`
+    # 时生效）：融合 RMSNorm、QK-Norm、G1 门控与 SwiGLU 等逐元素算子，缓解显存带宽瓶颈。
+    compile_update: bool = False
+    # 单次 packed 更新前向的最大行数：每个 rank 单步负责的行会近似均分为不超过该上限的
+    # 若干块。3 rank 的 lane 每步每卡约 ~2,730 行；单 rank 时整步 8,192 行无法一次塞进
+    # 24 GB 显存。
     update_chunk: int = 3072
-    # Gigaflow's advantage filter (GH #1538, `algo.adv_filter_keep`): rows whose raw
-    # |advantage| is below `adv_filter_frac` times a running maximum leave the update.
-    # "pi": they keep their value loss and lose the policy terms (PPO, entropy bonus).
-    # "pi+v": they leave the minibatches, so the gradient pass shrinks with them
-    # (the minibatch size holds: fewer steps an iteration). The pre-pass, the
-    # advantage moments, the KL probe and the hold-back see every row either way.
+    # Gigaflow 的 advantage 过滤（GH #1538，`algo.adv_filter_keep`）：原始 |advantage|
+    # 低于运行最大值 `adv_filter_frac` 倍的行退出更新。
+    # "pi"：保留其 value loss，仅去掉策略相关项（PPO、熵奖励）。
+    # "pi+v"：直接移出 minibatch，从而缩小梯度回传计算量（minibatch 大小不变，每迭代
+    # 步数减少）。无论哪种模式，pre-pass、advantage 统计矩、KL probe 和 hold-back
+    # 仍会看到全部行。
     adv_filter: str = "off"
     adv_filter_frac: float = 0.01
-    # Give the kept rows the dropped rows' entropy coefficient, per decision type
-    # (times policy rows / kept policy rows, capped at `adv_filter_beta_cap`).
+    # 按决策类型将丢弃行的熵系数补偿给保留行（乘以 策略总行数 / 保留策略行数，
+    # 上限为 `adv_filter_beta_cap`）。
     adv_filter_beta_rescale: bool = False
-    # The rescale's largest factor (GH #1538: about 2.0 on combat lifted allchar-main's
-    # combat entropy 15%; 1.0 is no rescale).
+    # 上述重缩放的最大倍率（GH #1538：战斗行约 2.0 倍曾将 allchar-main 的战斗熵提升
+    # 15%；1.0 表示不缩放）。
     adv_filter_beta_cap: float = 4.0
-    # The pre-pass takes this iteration's rows' value and log pi_prox from what the
-    # serving net wrote (`v_behav`, `logp_behav`) instead of a forward (GH #1550's
-    # last lead). Carried run rows and teacher-acted rows keep the forward, and the
-    # KL probe's strata too: under this flag they are also the entropy sample. The
-    # serving net is one update behind (`staleness_fresh_mean`), so the advantages
-    # come from a slightly older critic and the PPO ratio is against the acting
-    # policy (the IS weight is 1 on those rows).
+    # pre-pass 直接复用推理网络写入的本迭代行 value 与 log pi_prox（`v_behav`、
+    # `logp_behav`），跳过前向重算（GH #1550 的最后一条优化线索）。跨轮保留的 run 行、
+    # teacher 执行动作的行以及 KL probe 的 strata 仍执行前向；开启该标志时，KL probe
+    # strata 也兼作熵估计样本。由于推理网络滞后一次更新（`staleness_fresh_mean`），
+    # advantage 来自略旧一版的 critic，PPO 比值相对行为策略计算（这些行上 IS 权重为 1）。
     prepass_reuse: bool = False
-    # Stats only: the share of trained rows under candidate filter thresholds and
-    # how far the reused pre-pass would move values and advantages (`adv_diag`).
+    # 仅用于统计诊断：记录各候选过滤阈值下的训练行占比，以及复用 pre-pass 对 value
+    # 和 advantage 的偏移幅度（`adv_diag`）。
     adv_diag: bool = False
     hold_iters: int = A.HOLD_ITERS
     lam_c: float = A.LAM_C
@@ -445,19 +429,41 @@ class Cfg:
     is_cap: float = 2.0
     dual_clip: float = 3.0
     vf_coef: float = 0.5
-    # The value-loss coefficient of run (out-of-combat) rows; negative: `vf_coef`
-    # (`algo.LossCfg.vf_coef_run`).
+    # run（非战斗）行的 value loss 系数；负值表示沿用 `vf_coef`
+    # （`algo.LossCfg.vf_coef_run`）。
     vf_coef_run: float = -1.0
+    # run（非战斗）行的 PPO policy loss 权重；1.0 表示与战斗行等权
+    # （`algo.LossCfg.ooc_pi_weight`）。
+    ooc_pi_weight: float = 1.0
+    # 同种子分组（RLOO/GRPO 控制变量，默认 1 = 关闭）：每 worker 将同一 run seed
+    # 连续分发给 `seed_group` 个槽位，HoldBack 等待兄弟对局收齐后，从局外策略 advantage
+    # 扣除留一法种子运气残差；`seed_group_alpha < 0` 时按批次最优 Cov/Var 自适应估计。
+    seed_group: int = 1
+    seed_group_alpha: float = -1.0
+    # 局外稠密辅助头权重（0 = 关闭）：训练期外挂在 `ValueModule` 归一化隐藏态上的零初始化
+    # 线性头（预测 final_floor/48、reach_a2、reach_a3），不改动 E2ENet 权重结构。
+    run_aux_coef: float = 0.0
+    # 辅助头目标模式："legacy"（floor/48, act>=2, act>=3）或 "a3"（bosses/4, reached_boss2, won）。
+    run_aux_mode: str = "legacy"
+    # 轻量 OOC PPG 阶段（0 = 关闭）：每隔 `ppg_every` 轮在局外行上额外执行 `ppg_epochs`
+    # 轮 Critic + Aux + KL 锚定更新（`ppg_beta_clone`），提升 `ev_run` 且开销 < 2%。
+    ppg_every: int = 0
+    ppg_epochs: int = 2
+    ppg_beta_clone: float = 1.0
+    ppg_lr_scale: float = 0.5
+    ppg_minibatch: int = 8192
+    # PPG 阶段混入的战斗锚定行数（仅施加 KL 锚定，防止共享 trunk 更新导致战斗策略漂移；0 = 关闭）。
+    ppg_combat_anchor: int = 12288
     grad_clip: float = 1.0
     weight_decay: float = 1e-4
     adv_decay: float = 5e-4
     ema_decays: list[float] = field(default_factory=lambda: [0.996, 0.999])
-    # `ScheduleCfg` overrides (lr, warm-start, KL and entropy constants, the budget).
-    # On a resume an empty dict keeps the saved schedule; a non-empty one replaces it.
+    # `ScheduleCfg` 覆盖项（lr、热启动、KL 与熵常数、总预算）。
+    # resume 时空字典保留已保存的调度配置，非空字典则替换之。
     sched: dict[str, Any] = field(default_factory=dict)
-    max_iters: int = 0  # stop once this many iterations exist in total (0 = the budget)
-    max_wall_s: float = 0.0  # 0 = no wall-clock limit (the learning check uses one)
-    # Cadences in decisions (ops contract item 3).
+    max_iters: int = 0  # 累计达到该迭代次数后停止（0 = 按 budget 运行）
+    max_wall_s: float = 0.0  # 0 = 无墙钟时间限制（learning_check 会启用）
+    # 以决策数计的持久化周期（ops contract 第 3 条）。
     state_every: int = OC.STATE_EVERY
     full_every: int = OC.FULL_EVERY
     full_keep: int = OC.FULL_KEEP
@@ -466,21 +472,20 @@ class Cfg:
     k_gates: list[list[Any]] = field(
         default_factory=lambda: [[g.name.lower(), g.at_decisions] for g in OC.K_GATES]
     )
-    # The eval runner, run at nice 10 on each claimed request: "builtin" is
-    # `ppo.e2e.eval_runner` (WP6's evaluate on WP4b's student of the request's
-    # state and variant) with `eval_args` appended; "" leaves the requests queued;
-    # anything else is a command template with {request} {state} {variant} {panel}
-    # {n} {seed_start} {max_procs} {out}. A command that writes {out}/result.json
-    # has that file's fields (`wins`, `runs`, ...) added to evals/done/<id>.json.
+    # 认领评测请求后以 nice 10 启动的评测命令："builtin" 表示调用 `ppo.e2e.eval_runner`
+    # （用 WP6 的 evaluate 评测请求所指状态与变体的 WP4b student）并附加 `eval_args`；
+    # "" 表示不执行而保留请求在队列中；其他字符串则作为命令模板，支持占位符
+    # {request} {state} {variant} {panel} {n} {seed_start} {max_procs} {out}。
+    # 若命令写出 {out}/result.json，其字段（`wins`、`runs` 等）会合并写入 evals/done/<id>.json。
     eval_cmd: str = "builtin"
     eval_args: str = ""
     heartbeat_s: float = 30.0
     throughput_s: float = OC.THROUGHPUT_EVERY_S
-    # The learning check (plan §7): the windows scale with `lc_window`.
+    # 学习检查参数（plan §7）：窗口大小按 `lc_window` 缩放。
     lc_window: int = 10_000
     lc_margin: float = 1.0
     lc_ev: float = 0.1
-    lc_verdict: str = ""  # a learning_check.json to apply: pass -> ramp, fail -> hold λ_KS
+    lc_verdict: str = ""  # 要应用的 learning_check.json 路径：pass -> 启动退火，fail -> 锁定 λ_KS
 
     def __post_init__(self) -> None:
         for k in ("serve_amp", "update_amp"):
@@ -500,16 +505,15 @@ class Cfg:
 
 
 class Round(Chunk):
-    """One serving round's chunk with what its rows share: the workers' `meta`
-    block (`actors.META_COLS`, one line per row), the collection `it` and the policy
-    `version` that served it. `k` numbers the rounds.
+    """单轮推理服务的 chunk 及其各行共享的元信息：worker 发来的 `meta` 块
+    （`actors.META_COLS`，每行一条）、采集批次 `it` 以及服务本轮的策略版本号
+    `version`。`k` 为 round 编号。
 
-    A stored row is its `ref`, and the learner keeps no object per row (#1550: a
-    lane iteration stores a million). `_store` numbers a round's rows `ref0`,
-    `ref0 + 1`, ... and keeps `r_prev`, the reward each row brought for its
-    segment's row before it; the round's `meta` lines and row batch hold the rest
-    (`_serve` writes the acting-time fields into the batch). `Learner.rounds` finds
-    a ref's round (`_locate`), and the cut reads whole columns of them."""
+    每条已存储行仅由其 `ref` 标识，Learner 不为单行创建 Python 对象（#1550：
+    单次 lane 迭代会存储约一百万行）。`_store` 将一轮的行依次编号为 `ref0`、
+    `ref0 + 1`、... 并记录 `r_prev`（每行为其所属 segment 前一行带来的 reward）；
+    其余信息存于该轮的 `meta` 块与行批次中（`_serve` 将动作时字段写回批次）。
+    `Learner.rounds` 用于按 ref 定位所属 round（`_locate`），切分阶段则整列读取。"""
 
     __slots__ = ("it", "k", "meta", "r_prev", "ref0", "version")
 
@@ -523,8 +527,8 @@ class Round(Chunk):
 
 
 class Held:
-    """The held rows' inputs: ref `refs[j]` is row `at[j]` of `chunk` (rank 0's block
-    of an update's held rows, or a state's)."""
+    """held 行的输入索引：编号 `refs[j]` 对应 `chunk` 中的第 `at[j]` 行
+    （来自 rank 0 对某次更新 held 行的拷贝块，或来自已保存状态）。"""
 
     __slots__ = ("at", "chunk", "refs")
 
@@ -539,13 +543,13 @@ class Held:
         return len(self.refs)
 
 
-#: `ProcessUpdater.stop`'s end-of-messages mark for its reader thread.
+#: `ProcessUpdater.stop` 发送给 reader 线程的消息结束哨兵。
 _END = "_end"
 
 
 def _drop_held(res: Any) -> None:
-    """Remove the held rows' block an update result names (`update.Rank._pack_held`)
-    that no learner will map: the result of an update in flight at a stop."""
+    """unlink 某次更新结果所指的 held 行共享内存块（`update.Rank._pack_held`），
+    用于不会再有 Learner 去映射它的场景（例如停机时刚返回的在途更新）。"""
     held = res.get("held") if isinstance(res, dict) else None
     if held is not None:
         with contextlib.suppress(FileNotFoundError):
@@ -553,8 +557,8 @@ def _drop_held(res: Any) -> None:
 
 
 def _map_held(held: Mapping[str, Any] | None) -> ShmChunk | None:
-    """Rank 0's block of the update's held rows (`update.Rank._pack_held`), mapped
-    here. Its name goes at once: the block goes with the last row in it."""
+    """将 rank 0 产出的本次更新 held 行块（`update.Rank._pack_held`）映射到本进程。
+    映射后立即 unlink 其名称：该块将在其中最后一行释放时自动销毁。"""
     if held is None:
         return None
     shm = shared_memory.SharedMemory(name=held["shm"], track=False)
@@ -567,7 +571,7 @@ def _map_held(held: Mapping[str, Any] | None) -> ShmChunk | None:
 
 
 class Seg:
-    """A segment (a run or a practice segment) with rows not yet shipped as ordinary rows."""
+    """一个 segment（完整 run 或 practice segment），保存尚未作为普通行发出的行。"""
 
     __slots__ = (
         "actor",
@@ -589,22 +593,22 @@ class Seg:
         self.uid = uid
         self.kind = kind
         self.cell = cell
-        #: Its rows not yet shipped as ordinary rows (`Round` refs), oldest first;
-        #: the newest one's iteration and bootstrap flag, and its reward once the
-        #: segment has ended (the others' come with their next row, `Round.r_prev`).
+        #: 尚未作为普通行发出的行（`Round` 中的 ref），按从旧到新排列；
+        #: 同时记录最新一行的迭代号、bootstrap 标志，以及 segment 结束后的末行 reward
+        #: （其余各行的 reward 随其下一行到达，存于 `Round.r_prev`）。
         self.refs: list[int] = []
         self.it = -1
         self.last_boot = False
         self.r_last: float | None = None
         self.next_t = 0
-        self.r_sum = 0.0  # every reward given to the segment's rows (T4: the env's total)
+        self.r_sum = 0.0  # 分配给该 segment 各行的 reward 总和（T4：须等于环境总 reward）
         self.ended = False
         self.error = False
         self.boot_end = False
         self.actor: dict[tuple[int, int], int] = {}
 
 
-#: `Learner.cut`'s columns, in the table's order.
+#: `Learner.cut` 输出的各列，按表顺序排列。
 CUT_COLS = (
     "run_uid",
     "t",
@@ -628,12 +632,11 @@ CUT_COLS = (
 
 
 def _round_cols(rounds: Sequence[Round], k: np.ndarray, i: np.ndarray) -> dict[str, np.ndarray]:
-    """The cut's columns that live in the rows' rounds, for rows `i` of rounds
-    `rounds[k]`: the workers' meta (`run_uid`, `t`, `is_combat`, `dtype`,
-    `n_classes`, `cell`), what `_serve` wrote (`actor`, `logp_behav`, `action`,
-    `v_behav`, the teacher mark), the round's own `iter` and `version`, and
-    `r_prev` (`Round.r_prev`). Each column is one gather out of the rounds' joined
-    arrays."""
+    """提取切分表中存放在各 round 里的列，对应 `rounds[k]` 的第 `i` 行：
+    worker 元数据（`run_uid`、`t`、`is_combat`、`dtype`、`n_classes`、`cell`）、
+    `_serve` 写入的字段（`actor`、`logp_behav`、`action`、`v_behav`、teacher 标记）、
+    round 自身的 `iter` 与 `version`，以及 `r_prev`（`Round.r_prev`）。每列通过对
+    合并后的 round 数组执行一次 gather 完成。"""
     n = len(k)
     kinds = {
         "run_uid": np.int64,
@@ -677,13 +680,13 @@ def _round_cols(rounds: Sequence[Round], k: np.ndarray, i: np.ndarray) -> dict[s
 
 
 def _round_meta(parts: Sequence[Any]) -> np.ndarray:
-    """A round's `meta` blocks (one per worker message) as one int64 block."""
+    """将一轮中各条 worker 消息的 `meta` 块拼接为单个 int64 二维数组。"""
     blocks = [np.asarray(p, np.int64).reshape(-1, len(MC)) for p in parts]
     return np.concatenate(blocks) if blocks else np.zeros((0, len(MC)), np.int64)
 
 
 def mix64(*parts: int) -> int:
-    """A splitmix64 hash of `parts` (the actor draws)."""
+    """对 `parts` 计算 splitmix64 哈希（用于 actor 抽取）。"""
     x = 0x9E3779B97F4A7C15
     for p in parts:
         x = (x ^ (int(p) & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF
@@ -695,7 +698,7 @@ def mix64(*parts: int) -> int:
 
 
 def sampler_seed(seed: int, offset: int, it: int) -> int:
-    """The action sampler's seed for collection `it` (plan §8: from (seed + offset, iteration))."""
+    """第 `it` 次采集的动作采样器随机种子（plan §8：由 (seed + offset, iteration) 派生）。"""
     ss = np.random.SeedSequence([seed & 0xFFFFFFFF, offset & 0xFFFFFFFF, int(it)])
     return int(ss.generate_state(1, np.uint64)[0] >> 1)
 
@@ -704,8 +707,8 @@ WINDOWS = sys.platform == "win32"
 
 
 def lock_file(f: Any) -> None:
-    """An exclusive, non-blocking lock on the open file `f` (released when it closes):
-    `fcntl.flock`, or `msvcrt.locking` on Windows. OSError when another process holds it."""
+    """对已打开的文件 `f` 加排他非阻塞锁（关闭时释放）：类 Unix 用 `fcntl.flock`，
+    Windows 用 `msvcrt.locking`。已被其他进程持有时抛出 OSError。"""
     if WINDOWS:
         import msvcrt
 
@@ -718,8 +721,8 @@ def lock_file(f: Any) -> None:
 
 
 def stop_group(p: subprocess.Popen, *, kill: bool) -> None:
-    """SIGTERM (`kill`: SIGKILL) to the process group of `p`, started with
-    `start_new_session=True`; on Windows, which has no process groups, `p` alone."""
+    """向以 `start_new_session=True` 启动的 `p` 所在进程组发送 SIGTERM（`kill` 为 True 时
+    发 SIGKILL）；Windows 无进程组概念，仅作用于 `p` 本身。"""
     with contextlib.suppress(OSError):
         if hasattr(os, "killpg"):
             os.killpg(p.pid, signal.SIGKILL if kill else signal.SIGTERM)
@@ -730,11 +733,9 @@ def stop_group(p: subprocess.Popen, *, kill: bool) -> None:
 
 
 def eval_argv(cmd: list[str] | str, nice: int, extra: str = "") -> list[str] | str:
-    """An eval's command for `Popen`: `cmd` (an argv, or a command line) plus the
-    command line `extra`, split POSIX-style and run under `nice -n` where `nice`
-    exists. On Windows the command stays one string, which CreateProcess parses
-    (POSIX splitting would eat a path's backslashes), and nothing lowers the
-    priority."""
+    """构造传给 `Popen` 的评测命令：将 `cmd`（argv 列表或命令行字符串）与附加参数
+    `extra` 按 POSIX 规则拆分，若系统存在 `nice` 则以 `nice -n` 降权运行。在 Windows
+    下保持单字符串交由 CreateProcess 解析（POSIX 拆分会吞掉路径反斜杠），且不做降权。"""
     if WINDOWS:
         line = cmd if isinstance(cmd, str) else subprocess.list2cmdline(cmd)
         return f"{line} {extra}".strip()
@@ -746,13 +747,13 @@ def eval_argv(cmd: list[str] | str, nice: int, extra: str = "") -> list[str] | s
 def make_stamps(
     *, teacher: Mapping[str, str] | None = None, filled: Sequence[str] = ()
 ) -> dict[str, Any]:
-    """WP1's `stamps.stamps` (game version, py_src, py_client, wheel, vocab, schema) plus
-    the remaining `contracts.STAMP_KEYS`: `teacher`, the combat teacher's
-    `contracts.teacher_stamp` when one is loaded (the rows' S_ctx content slots use its
-    RareMap), `filled`, and `prior_sha256`, the committed content prior's
-    (`content_prior.sha256()`) when `filled` names "content-prior" (the learner fills
-    the net's prior from it, review finding NT-1). Raises unless the process selects
-    v0.111.0, and `contracts.SchemaError` on an unknown fill event."""
+    """组合 WP1 的 `stamps.stamps`（游戏版本、py_src、py_client、wheel、vocab、schema）
+    以及其余 `contracts.STAMP_KEYS`：`teacher`（加载 combat teacher 时的
+    `contracts.teacher_stamp`，行中 S_ctx 内容槽位使用其 RareMap）、`filled`，以及
+    当 `filled` 包含 "content-prior" 时的已提交内容先验哈希 `prior_sha256`
+    （`content_prior.sha256()`，Learner 会据此填充网络先验，评审意见 NT-1）。
+    若进程选中的游戏版本非 v0.111.0 则抛异常；若遇到未知填充事件则抛
+    `contracts.SchemaError`。"""
     from . import stamps as ST
 
     base = ST.stamps(vocab_sha256=vocab_sha256(), schema_sha256=SCHEMA_SHA256)
@@ -776,7 +777,7 @@ def make_stamps(
 
 
 def teacher_types(combat: bool, run: bool) -> np.ndarray:
-    """Per decision type id: whether a teacher scores it (λ_KS > 0 possible)."""
+    """按决策类型 id 标记是否有 teacher 为其打分（即是否可能存在 λ_KS > 0）。"""
     t = np.zeros(A.N_TYPES, bool)
     for d in C.DECISION_TYPES:
         if d.status != "live" or not d.id:
@@ -789,38 +790,46 @@ def teacher_types(combat: bool, run: bool) -> np.ndarray:
 
 
 def closed_form_lr(row: dict[str, Any], cfg: S.ScheduleCfg) -> dict[str, float]:
-    """The lr of each group from the schedule's closed form (ops contract `lr_closed_form`)."""
+    """根据调度的闭式公式计算各参数组的 lr（ops contract `lr_closed_form`）。"""
     frac = float(row["kl_m"]) * S.anneal(float(row["t_wall"]), cfg) * S.warmup(int(row["it"]), cfg)
-    if S.lr_hold(int(row["decisions"]), cfg):  # the lr hold phase applies lr 0
+    if S.lr_hold(int(row["decisions"]), cfg):  # lr hold 阶段实际学习率为 0
         frac = 0.0
     return {g: base * frac for g, base in cfg.base_lrs().items()}
 
 
-# ── rollout sources ──────────────────────────────────────────────────────
+# ── Rollout 采集源 ──────────────────────────────────────────────────────
 
 
 class ProcessSource:
-    """`workers` spawned `actors.worker_main` processes over duplex pipes, each started
-    under `ops_contract.WORKER_THREAD_ENV`.
+    """基于双工管道派生的 `workers` 个 `actors.worker_main` 进程，每个进程都在
+    `ops_contract.WORKER_THREAD_ENV` 环境下启动。
 
-    With `reader` (not with `sync`), one daemon thread (`_read`) receives every
-    worker's message as soon as it is sent, so the pipe reads (which release the GIL)
-    overlap the serving loop's own work instead of running inside it. A worker sends
-    again only after its reply, so each pipe has at most one message in flight, and
-    `ready` takes whatever has arrived, as `wait` would have shown it ready. The thread
-    hands a failure to the main thread instead of dying with it: a pipe that ends or
-    breaks, or a message that cannot be unpickled, arrives as an error item that
-    `ready` raises (naming the worker), and anything else that stops the thread does
-    too; `ready` never waits on a thread that is gone. It keeps reading through `stop`,
-    so a worker blocked sending a large message can finish it, read the stop and exit,
-    instead of being killed at the deadline (#1151 is the same for the update ranks)."""
+    启用 `reader`（且未启用 `sync`）时，单个守护线程（`_read`）会在消息到达时立即
+    接收，使管道读取（期间会释放 GIL）与推理服务循环自身的工作重叠，而不是阻塞在主循环内。
+    worker 仅在收到回复后才发送下一条消息，因此每条管道最多有一条在途消息，`ready`
+    取出已到达的全部消息，语义与 `wait` 一致。该线程会将错误转交主线程而非静默崩溃：
+    管道结束或断开、或者消息无法反序列化时，会作为错误条目入队并由 `ready` 抛出（注明
+    对应 worker），任何导致线程终止的异常同理；`ready` 绝不会无限等待已退出的线程。
+    它在 `stop` 期间仍持续读取，使阻塞在发送大消息上的 worker 能够发完消息、读到停止
+    指令并优雅退出，而不至于拖到超时被强杀（#1151 对更新 rank 的处理同理）。"""
 
-    def __init__(self, n: int, wcfg: dict[str, Any], sync: bool, reader: bool = False) -> None:
+    def __init__(
+        self,
+        n: int,
+        wcfg: dict[str, Any],
+        sync: bool,
+        reader: bool = False,
+        *,
+        min_workers: int = 1,
+        coalesce_ms: float = 0.0,
+    ) -> None:
         ctx = get_context("spawn")
         self.sync = sync
+        self.min_workers = max(1, min(int(min_workers), max(1, n)))
+        self.coalesce_s = max(0.0, float(coalesce_ms)) * 1e-3
         self.conns: list[Any] = []
         self.procs: list[Any] = []
-        with OC.worker_thread_env():  # in each worker's environment from exec
+        with OC.worker_thread_env():  # 使每个 worker 从 exec 起就继承该线程环境变量
             for wid in range(n):
                 a, b = ctx.Pipe(duplex=True)
                 p = ctx.Process(target=actors.worker_main, args=(wid, b, wcfg), daemon=True)
@@ -828,10 +837,10 @@ class ProcessSource:
                 b.close()
                 self.conns.append(a)
                 self.procs.append(p)
-        #: The reader's summed seconds in `Connection.recv` (the pipe read and the
-        #: unpickle), which then sit outside the serving loop's `wait_s`; 0 without it.
+        #: reader 线程在 `Connection.recv`（管道读取加反序列化）中累计耗费的秒数，
+        #: 该耗时不计入推理循环的 `wait_s`；未启用 reader 时为 0。
         self.recv_s = 0.0
-        #: The workers' round blocks, and whether `recv` has returned views of one.
+        #: 各 worker 的 round 共享内存块映射表，以及 `recv` 是否返回了其中的视图。
         self.maps = RoundMaps()
         self.borrowed = False
         self._got: dict[int, Any] = {}
@@ -846,9 +855,9 @@ class ProcessSource:
             self._reader.start()
 
     def _read(self, conns: list[Any]) -> None:
-        """Every worker's messages into `_inbox` as (wid, msg, None), and its failure as
-        (wid, None, exc); once halted, received messages are dropped. Ends when every
-        pipe has ended, or a failure of its own ends it, as (-1, None, exc)."""
+        """将各 worker 的消息以 (wid, msg, None) 放入 `_inbox`，异常则放入
+        (wid, None, exc)；置位 halt 后收到的消息会被直接丢弃。在所有管道都结束时
+        退出，若线程自身出错则以 (-1, None, exc) 上报并退出。"""
         inbox = self._inbox
         assert inbox is not None
         sel = selectors.DefaultSelector()
@@ -861,15 +870,15 @@ class ProcessSource:
                     t = time.perf_counter()
                     try:
                         msg = c.recv()
-                    except BaseException as e:  # EOF, a torn or unpicklable message
-                        sel.unregister(c)  # its stream can no longer be trusted
+                    except BaseException as e:  # EOF、截断或无法反序列化的消息
+                        sel.unregister(c)  # 该通道的数据流已不可信
                         if not self._halt.is_set():
                             inbox.put((i, None, e))
                         continue
                     self.recv_s += time.perf_counter() - t
                     if not self._halt.is_set():
                         inbox.put((i, msg, None))
-        except BaseException as e:  # handed over: `ready` raises it
+        except BaseException as e:  # 转交主线程：由 `ready` 抛出
             inbox.put((-1, None, e))
         finally:
             sel.close()
@@ -882,8 +891,25 @@ class ProcessSource:
             except queue.Empty:
                 if not block:
                     return None
-                if not self._reader.is_alive():  # all pipes ended without an error item
+                if not self._reader.is_alive():  # 所有管道均已结束且无错误条目
                     raise RuntimeError("the pipe reader ended") from None
+
+    def _take_until(self, timeout: float) -> tuple[int, Any, BaseException | None] | None:
+        assert self._inbox is not None
+        if timeout <= 0.0:
+            return None
+        try:
+            return self._inbox.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def _accept(self, item: tuple[int, Any, BaseException | None]) -> None:
+        i, msg, err = item
+        if err is not None:
+            raise self._dead(i, err)
+        if i in self._got:
+            raise RuntimeError(f"rollout worker {i}: a second message before its reply")
+        self._got[i] = msg
 
     def ready(self) -> list[int]:
         if self.sync:
@@ -893,18 +919,23 @@ class ProcessSource:
             return sorted(self.conns.index(c) for c in got)
         item = self._take(block=True)
         while item is not None:
-            i, msg, err = item
-            if err is not None:
-                raise self._dead(i, err)
-            if i in self._got:
-                raise RuntimeError(f"rollout worker {i}: a second message before its reply")
-            self._got[i] = msg
+            self._accept(item)
             item = self._take(block=False)
+        if len(self._got) < self.min_workers and self.coalesce_s > 0.0:
+            deadline = time.perf_counter() + self.coalesce_s
+            while len(self._got) < self.min_workers:
+                rem = deadline - time.perf_counter()
+                item = self._take_until(rem)
+                if item is None:
+                    break
+                while item is not None:
+                    self._accept(item)
+                    item = self._take(block=False)
         return sorted(self._got)
 
     def _dead(self, wid: int, err: BaseException | None) -> RuntimeError:
-        """The error for worker `wid`'s pipe failing with `err`; a worker that is dead
-        has its exit code by then, normally (it may lag the EOF a moment)."""
+        """构造 worker `wid` 管道因 `err` 失败时的异常；已死亡的 worker 通常此时已有
+        退出码（可能略滞后于 EOF）。"""
         deadline = time.time() + 0.5
         while wid >= 0 and self.procs[wid].exitcode is None and time.time() < deadline:
             time.sleep(0.02)
@@ -923,8 +954,8 @@ class ProcessSource:
             raise self._dead(i, e) from e
 
     def _rows(self, i: int, msg: Any) -> Any:
-        """`msg` with a row batch sent by reference (`roundshm`, `Cfg.shm_rounds`)
-        replaced by views of worker `i`'s block: valid until `i` is answered."""
+        """将按引用发送的行批次（`roundshm`，`Cfg.shm_rounds`）替换为 worker `i` 共享
+        内存块的数组视图：在回复 worker `i` 之前有效。"""
         if isinstance(msg, tuple) and len(msg) > 4 and is_ref(msg[4]):
             self.borrowed = True
             return (*msg[:4], self.maps.rows(i, msg[4]), *msg[5:])
@@ -933,7 +964,7 @@ class ProcessSource:
     def send(self, i: int, msg: Any) -> None:
         try:
             self.conns[i].send(msg)
-        except OSError as e:  # BrokenPipe: it died after its message
+        except OSError as e:  # BrokenPipe：发完消息后已退出
             raise self._dead(i, e) from e
 
     def stop(self) -> None:
@@ -941,13 +972,13 @@ class ProcessSource:
         for c in self.conns:
             with contextlib.suppress(OSError):
                 c.send(("stop",))
-        deadline = time.time() + 30  # the reader drains meanwhile, so the workers can exit
+        deadline = time.time() + 30  # 期间 reader 持续排空管道，以便 worker 正常退出
         for p in self.procs:
             p.join(timeout=max(0.1, deadline - time.time()))
             if p.is_alive():
-                p.kill()  # workers ignore SIGTERM
+                p.kill()  # worker 忽略 SIGTERM
                 p.join(timeout=10)
-        if self._reader is not None:  # every pipe has ended: it reads their EOFs and ends
+        if self._reader is not None:  # 所有管道均已关闭：reader 读完 EOF 后退出
             self._reader.join(timeout=10)
         for c in self.conns:
             c.close()
@@ -956,21 +987,19 @@ class ProcessSource:
         self._got.clear()
 
 
-# ── updaters ─────────────────────────────────────────────────────────────
+# ── 更新执行器（Updaters） ───────────────────────────────────────────────
 
 
 class ProcessUpdater:
-    """One spawned `update.rank_main` per update device (torch.distributed over a file store).
+    """每个更新设备派生一个 `update.rank_main` 进程（基于文件 store 的 torch.distributed）。
 
-    One daemon thread (`_read`) moves the ranks' messages from their queue into a local
-    one, and everything else reads only that (#1151). Two reasons. A rank exits only
-    once its queue's feeder has written all it sent, so with nobody reading, a rank with
-    a large unread result cannot exit on a stop, and gets killed mid-write. And a
-    killed rank's half-written message blocks `Queue.get` forever: its timeout covers
-    the wait for a message to start, not for its bytes (the parent holds the pipe's
-    write end too, so no EOF comes). With the thread, the ranks can always flush, and a
-    torn message strands only the thread: `_get` still sees the dead rank and raises,
-    and `stop` returns."""
+    单个守护线程（`_read`）将各 rank 的消息从跨进程队列搬运到本地队列，其余代码仅
+    读取本地队列（#1151）。原因有二：其一，rank 只有在其队列的 feeder 线程写完所有待发
+    数据后才会退出，若无人读取，持有未读大结果的 rank 在停机时无法退出，最终会在写入
+    中途被强杀；其二，被强杀的 rank 遗留的半截消息会让 `Queue.get` 永久阻塞——它的
+    timeout 仅覆盖等待消息开始的阶段，而不覆盖读取消息字节的过程（父进程同样持有管道
+    写端，因此不会产生 EOF）。借助该线程，rank 总能刷出缓冲区，而截断消息最多只卡住
+    守护线程：`_get` 依然能检测到死亡的 rank 并抛异常，`stop` 也能正常返回。"""
 
     def __init__(self, devices: list[str], rcfg: SimpleNamespace, init_path: str) -> None:
         ctx = get_context("spawn")
@@ -979,16 +1008,29 @@ class ProcessUpdater:
         self.outq = ctx.Queue()
         self.inqs: list[Any] = []
         self.procs: list[Any] = []
-        for r, d in enumerate(devices):
-            q = ctx.Queue()
-            p = ctx.Process(
-                target=rank_main,
-                args=(r, len(devices), d, store, rcfg, init_path, q, self.outq),
-                daemon=True,
-            )
-            p.start()
-            self.inqs.append(q)
-            self.procs.append(p)
+        rank_mps = os.environ.get("STS2_RANK_MPS_THREADS", "").strip()
+        old_mps = os.environ.get("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE")
+        with OC.worker_thread_env():
+            if rank_mps:
+                os.environ["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = rank_mps
+                print(f"[e2e] rank mps_threads: {rank_mps}%", flush=True)
+            try:
+                for r, d in enumerate(devices):
+                    q = ctx.Queue()
+                    p = ctx.Process(
+                        target=rank_main,
+                        args=(r, len(devices), d, store, rcfg, init_path, q, self.outq),
+                        daemon=True,
+                    )
+                    p.start()
+                    self.inqs.append(q)
+                    self.procs.append(p)
+            finally:
+                if rank_mps:
+                    if old_mps is None:
+                        os.environ.pop("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", None)
+                    else:
+                        os.environ["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = old_mps
         self._inbox: queue.Queue[tuple[str, int, Any]] = queue.Queue()
         self._reader = threading.Thread(target=self._read, name="e2e-rank-reader", daemon=True)
         self._reader.start()
@@ -998,11 +1040,11 @@ class ProcessUpdater:
                 raise RuntimeError(f"update rank {r}: {kind!r} at start-up")
 
     def _read(self) -> None:
-        """The ranks' messages into `_inbox`, until `_END` (`stop`) or a broken queue."""
+        """持续将各 rank 的消息转入 `_inbox`，直至收到 `_END`（`stop`）或队列损坏。"""
         while True:
             try:
                 msg = self.outq.get()
-            except (EOFError, OSError, ValueError):  # closed under it
+            except (EOFError, OSError, ValueError):  # 底层队列已被关闭
                 return
             if msg[0] == _END:
                 return
@@ -1011,11 +1053,19 @@ class ProcessUpdater:
     def _get(self, block: bool) -> tuple[str, int, Any]:
         while True:
             try:
-                kind, r, payload = self._inbox.get(timeout=10.0 if block else 0.001)
+                if block:
+                    kind, r, payload = self._inbox.get(timeout=10.0)
+                else:
+                    kind, r, payload = self._inbox.get_nowait()
             except queue.Empty:
-                dead = [(i, p.exitcode) for i, p in enumerate(self.procs) if not p.is_alive()]
-                if dead:
-                    raise RuntimeError(f"an update rank died: (rank, exitcode) {dead}") from None
+                now = time.monotonic()
+                if block or now - getattr(self, "_t_alive", 0.0) >= 1.0:
+                    self._t_alive = now
+                    dead = [(i, p.exitcode) for i, p in enumerate(self.procs) if not p.is_alive()]
+                    if dead:
+                        raise RuntimeError(
+                            f"an update rank died: (rank, exitcode) {dead}"
+                        ) from None
                 if not block:
                     return ("none", -1, None)
                 continue
@@ -1045,20 +1095,19 @@ class ProcessUpdater:
     def stop(self) -> None:
         for q in self.inqs:
             q.put(("stop",))
-        deadline = time.time() + 60  # the reader drains meanwhile, so the ranks can flush
+        deadline = time.time() + 60  # 期间 reader 持续排空队列，以便各 rank 刷出缓冲区
         killed = False
         for p in self.procs:
             p.join(timeout=max(0.1, deadline - time.time()))
             if p.is_alive():
-                p.kill()  # ranks ignore SIGTERM
+                p.kill()  # rank 忽略 SIGTERM
                 p.join(timeout=10)
                 killed = True
-        if not killed:  # all exited, so all they sent is in the pipe: read it all
+        if not killed:  # 全部正常退出，说明已发消息均已进入管道：全部读完
             self.outq.put((_END, -1, None))
-            self._reader.join(timeout=10)  # longer only behind a torn message
-        # else a killed rank may have left a torn message, which strands the reader
-        # (a daemon): take what it got
-        while True:  # an update in flight still answered: its held rows' block goes
+            self._reader.join(timeout=10)  # 仅当遇上截断消息才会超过该时长
+        # 否则被强杀的 rank 可能留下了截断消息，卡住守护线程 reader：仅取走已收到的消息
+        while True:  # 若有在途更新仍返回了结果：清理其 held 行共享内存块
             try:
                 kind, _r, res = self._inbox.get_nowait()
             except queue.Empty:
@@ -1071,7 +1120,7 @@ class ProcessUpdater:
 
 
 class LocalUpdater:
-    """One in-process `update.Rank` (world 1): tests and laptop smokes."""
+    """进程内单 rank 的 `update.Rank`（world size 为 1）：用于测试与笔记本烟测。"""
 
     def __init__(self, device: str, rcfg: SimpleNamespace, init_path: str) -> None:
         if torch.device(device).type == "cpu":
@@ -1092,20 +1141,20 @@ class LocalUpdater:
 
     def stop(self) -> None:
         res, self.res = self.res, None
-        _drop_held(res)  # an update no one polled
+        _drop_held(res)  # 清理尚未被 poll 的更新结果
 
 
-# ── the learner ──────────────────────────────────────────────────────────
+# ── Learner 主体 ─────────────────────────────────────────────────────────
 
 
 def _ready(x: Any) -> Callable[[], Any]:
-    """A finished result in the shape of a `teachers` `..._start` call's."""
+    """将已就绪的结果包装为与 `teachers` 的 `..._start` 返回值相同的可调用对象。"""
     return lambda: x
 
 
-#: `Learner.cut()`: the fresh table, its rows, the dropped segments, the cut's stats.
-#: `Learner.cut`'s result: the fresh table's columns, where its rows' inputs are (the
-#: rounds, and each row's round and row of it), the dropped segments, the counters.
+#: `Learner.cut()`：返回 fresh 表、其行输入位置、被丢弃的 segment 以及切分统计。
+#: `Learner.cut` 结果结构：fresh 表各列、行输入位置（各 round 以及每行所属 round 和行号）、
+#: 被丢弃的 segment 列表、统计计数器。
 CutLoc = tuple[list[Round], np.ndarray, np.ndarray]
 CutResult = tuple[dict[str, np.ndarray], CutLoc, list[int], dict[str, Any]]
 
@@ -1134,7 +1183,7 @@ class Learner:
             self._unlock()
             raise
 
-    # ── start-up ─────────────────────────────────────────────────────────
+    # ── 启动初始化 ────────────────────────────────────────────────────────
 
     def _lock(self) -> None:
         f = open(self.sd.p(OC.LEARNER_LOCK), "a", encoding="utf-8")
@@ -1174,15 +1223,19 @@ class Learner:
                 f'character but {C.BASE_CHARACTER} declares "chars"'
             )
         if cfg.mix:
-            self._refuse_mix_with_teacher()  # before any teacher loads
-        # The workers (and this process) tokenize Ironclad rows with the event iff declared.
+            self._refuse_mix_with_teacher()  # 在加载任何 teacher 之前先做检查
+        # 仅当声明了对应事件时，worker（及本进程）才在 Ironclad 行中启用该填充特征。
         factory.set_fill_chars(C.FILL_CHARS in cfg.filled)
-        # The workers' runs offer the potion popup iff declared (GH #1606).
+        # 仅当声明该事件时，worker 的 run 才提供药水弹窗（GH #1606）。
         factory.set_fill_ooc_potion(C.FILL_OOC_POTION in cfg.filled)
-        # ... and the reward screen iff declared (GH #1620).
+        # ……以及奖励界面（GH #1620）。
         factory.set_fill_reward_screen(C.FILL_REWARD_SCREEN in cfg.filled)
-        # ... and the deck select screens iff declared (GH #1790).
+        # ……以及选牌界面（GH #1790）。
         factory.set_fill_deck_select(C.FILL_DECK_SELECT in cfg.filled)
+        # ……以及诚实局内历史（已遇怪/精英/事件与问号概率）。
+        factory.set_fill_run_history(C.FILL_RUN_HISTORY in cfg.filled)
+        # ……以及全界面前方路线摘要与局外遗物计数器。
+        factory.set_fill_route_relic(C.FILL_ROUTE_RELIC in cfg.filled)
         try:
             from .practice import check_practice_mix
 
@@ -1195,7 +1248,20 @@ class Learner:
             raise UsageError(str(e)) from None
         except C.SchemaError as e:
             raise UsageError(f"--filled: {e}") from None
+        if int(cfg.learner_threads) > 0:
+            torch.set_num_threads(int(cfg.learner_threads))
+        cuda_sync = OC.configure_cuda_sync(cfg.infer_device)
+        if cuda_sync:
+            print(f"[e2e] learner cuda_sync: {cuda_sync}", flush=True)
         self.dev_i = torch.device(cfg.infer_device)
+        self._serve_stream: torch.cuda.Stream | None = None
+        if self.dev_i.type == "cuda":
+            if os.environ.get("STS2_TF32") == "1":
+                torch.set_float32_matmul_precision("high")
+            if os.environ.get("STS2_SERVE_HI_PRIO") == "1":
+                self._serve_stream = torch.cuda.Stream(device=self.dev_i, priority=-1)
+                torch.cuda.set_stream(self._serve_stream)
+                print(f"[e2e] learner cuda_stream: priority=-1 on {self.dev_i}", flush=True)
         self.teachers = self._load_teachers()
         combat = getattr(self.teachers, "combat", None)
         if getattr(combat, "teacher_stamp", None) is not None:
@@ -1204,7 +1270,7 @@ class Learner:
         self.decisions = 0
         self.runs_done = 0
         self.next_ref = 0
-        self.n_rounds = 0  # `Round.k` of the next round
+        self.n_rounds = 0  # 下一个 round 的 `Round.k`
         if cfg.recycle_blocks:
             pool_open()
         self.elapsed0 = 0.0
@@ -1213,13 +1279,14 @@ class Learner:
         self.totals: Counter = Counter()
         self.resumed_from = ""
         self.held = Held()
-        #: The rounds some stored row is still in, in `ref0` order (`_store`, `cut`).
+        #: 仍有已存储行指向的 round 列表，按 `ref0` 递增排列（`_store`、`cut`）。
         self.rounds: list[Round] = []
-        # Runs whose held rows the next update drops on the learner and every rank.
+        # 下次更新时需在 Learner 及所有 rank 上丢弃其 held 行的 run 列表。
         self.lost_uids: list[int] = []
-        # Held rows a resume dropped (`HoldBack.resume`), counted in the next stats row.
+        # resume 时丢弃的 held 行数（`HoldBack.resume`），计入下一条 stats 行。
         self.held_lost = 0
-        opt_state = ema_state = loss_scale = None
+        opt_state = ema_state = loss_scale = aux_head = aux_opt = None
+        saved_aux_mode = "legacy"
         saved_mix = None
         saved_forced = None
         saved_human = None
@@ -1229,8 +1296,20 @@ class Learner:
                 raise UsageError(f"{cfg.resume}: not an e2e learner state ({st.get('format')!r})")
             self._check_resume_stamps(st.get("stamps") or {})
             algo = A.AlgoState.from_dict(st["algo"], cfg=cfg.schedule() if cfg.sched else None)
+            if any(
+                a == "--lam-r" or a.startswith("--lam-r=") for a in (argv or ())
+            ) or not math.isclose(float(cfg.lam_r), float(A.LAM_R)):
+                if not math.isclose(float(algo.lam_r), float(cfg.lam_r)):
+                    print(
+                        f"[e2e] resume override lam_r: {algo.lam_r} -> {float(cfg.lam_r)}",
+                        flush=True,
+                    )
+                algo.lam_r = float(cfg.lam_r)
             net_ck, opt_state, ema_state = st["net"], st["opt"], st["ema"]
-            loss_scale = st.get("loss_scale")  # None: not an fp16 update, or older
+            loss_scale = st.get("loss_scale")  # None：非 fp16 更新或更早版本的 state
+            aux_head = st.get("aux_head")
+            aux_opt = st.get("aux_opt")
+            saved_aux_mode = str(st.get("run_aux_mode", "legacy"))
             ls = st["learner"]
             self.decisions, self.runs_done = int(ls["decisions"]), int(ls["runs_done"])
             self.version, self.next_ref = int(ls["version"]), int(ls["next_ref"])
@@ -1238,21 +1317,23 @@ class Learner:
             self.lc_first = [float(x) for x in ls["lc_first"]]
             self.lc_last.extend(float(x) for x in ls["lc_last"])
             self.totals.update(ls.get("totals", {}))
-            saved_mix = ls.get("mix")  # None: a one-character lane, or an older state
-            saved_forced = ls.get("forced")  # None: no forced runs, or an older state
-            saved_human = ls.get("human")  # None: no human starts, or an older state
+            if int(cfg.sampler_seed_offset) == 0 and int(ls.get("sampler_seed_offset", 0)) != 0:
+                cfg = dataclasses.replace(cfg, sampler_seed_offset=int(ls["sampler_seed_offset"]))
+                self.cfg = cfg
+            saved_mix = ls.get("mix")  # None：单角色 lane 或更早版本的 state
+            saved_forced = ls.get("forced")  # None：未开启强制卡组或更早版本的 state
+            saved_human = ls.get("human")  # None：未开启人类开局或更早版本的 state
             if algo.clocks.it != self.version or algo.clocks.decisions != self.decisions:
                 raise UsageError(f"{cfg.resume}: learner counters disagree with the AlgoState")
-            if st.get("held") is not None:  # a state from before the learner left them out
+            if st.get("held") is not None:  # 兼容 Learner 省去 held 输入之前保存的旧 state
                 held = held_from_state(st["held"], compact=bool(cfg.compact_rows))
                 refs = set(algo.hold.cols["ref"].tolist()) if len(algo.hold) else set()
                 if refs != set(held.refs.tolist()):
                     raise UsageError(f"{cfg.resume}: held-row inputs do not match the hold-back")
-            # Every held row belongs to a run the restart lost (WP4a): drop them
-            # before the first join and before the ranks get the state.
+            # 所有 held 行均属于重启丢失的 run（WP4a）：在首次 join 及各 rank 获取状态前丢弃。
             self.held_lost = algo.hold.resume()
             self.resumed_from = cfg.resume
-            # The iterations after this state are replayed: park their rows.
+            # 该状态之后的迭代将被重放：将其对应 stats 行移出归档。
             parked = park_orphan_stats(
                 self.sd.p(OC.STATS), self.sd.p(OC.STATS_ORPHAN), int(algo.clocks.it)
             )
@@ -1263,7 +1344,7 @@ class Learner:
                     flush=True,
                 )
             if self.stamps["prior_sha256"] != net_ck["cfg"].get("prior_sha256"):
-                # A restart that adds the content prior (check_stamps' restart rule).
+                # 重启时新增了内容先验（符合 check_stamps 的重启规则）。
                 net = net_from_state(
                     net_ck, schema_sha256=SCHEMA_SHA256, vocab_sha256=self.stamps["vocab_sha256"]
                 )
@@ -1277,16 +1358,15 @@ class Learner:
         else:
             if cfg.init:
                 net, ck = load_checkpoint(cfg.init, schema_sha256=SCHEMA_SHA256)
-                # The lane restamps it below: first the restart rule (review LRN-2),
-                # so a net that read filled columns never trains with them at zero.
+                # 下文会为当前 lane 重新打上 stamps：先按重启规则校验（评审 LRN-2），
+                # 确保曾读取已填充列的网络绝不会在对应列归零的环境中训练。
                 try:
                     C.check_stamps(ck.get("stamps") or {}, self.stamps, restart=True)
                 except C.SchemaError as e:
                     raise UsageError(f"--init {cfg.init}: {e}") from None
             else:
-                # A fresh net inits the reserved inputs of the launch's fill events
-                # live (`E2ENet(filled=...)`); `--init` and `--resume` keep their
-                # checkpoint's weights (the identity rule).
+                # 新初始化网络会直接启用本次启动填充事件的预留输入位（`E2ENet(filled=...)`）；
+                # `--init` 与 `--resume` 则保留 checkpoint 里的原有权重（恒等规则）。
                 net = E2ENet(NetConfig.from_dict(cfg.net), seed=cfg.seed, filled=cfg.filled)
             self._fill_prior(net)
             net_ck = net_state(
@@ -1304,7 +1384,7 @@ class Learner:
                 lam_c=cfg.lam_c,
                 lam_r=cfg.lam_r,
             )
-        try:  # the distillation teacher's file, characters and inputs, before any worker
+        try:  # 在启动任何 worker 之前校验蒸馏 teacher 的文件、角色与输入配置
             check_distill_cfg(algo.cfg, lane_filled=cfg.filled)
             if algo.cfg.distill_acting and not cfg.rust_env:
                 raise ValueError(
@@ -1312,9 +1392,8 @@ class Learner:
                     "env is the Rust env's)"
                 )
             if algo.cfg.distill_acting and any(self._teacher_flags()):
-                # The serving-time scorer and a combat or run teacher would share the
-                # rows' `tprob`/`t_src`/`has_t`: the update could not tell a stale
-                # teacher row from a distill target.
+                # 推理时蒸馏打分器与 combat/run teacher 会共用行中的 `tprob`/`t_src`/`has_t`：
+                # 更新阶段将无法区分陈旧的 teacher 行与蒸馏目标行。
                 raise ValueError(
                     'distill_source "acting" takes no --teacher-pair, --combat-teacher or'
                     " --run-teacher (they write the same rows' teacher probs)"
@@ -1332,7 +1411,7 @@ class Learner:
             if verdict.get("pass"):
                 algo.clocks.pass_learning_check(algo.cfg)
             elif not algo.clocks.hold_ks():
-                # A re-check failed after a pass: the ramp stands, the operator looks.
+                # 已通过后的复检失败：退火进度保持不变，交由运维人员介入排查。
                 OC.write_alarm(
                     self.sd.root,
                     LC_RECHECK_FAIL,
@@ -1348,10 +1427,9 @@ class Learner:
         self.cfg = cfg = self._run_seeds(cfg, algo.cfg.budget_decisions)
         self.algo = algo
         if cfg.rust_env and self.teachers is not None and self.teachers.run is not None:
-            # The run teacher's features read `run_obs`, which rsenv rows do not carry,
-            # so the workers raise at the first round it is on. Refuse that at launch
-            # when it is on now. A loaded teacher whose schedule is already off (the
-            # Ironclad lane: --teacher-pair R3, beta and lambda_KS at 0) is fine.
+            # run teacher 的特征读取 `run_obs`，而 rsenv 行不携带该字段，
+            # 因此一旦启用它 worker 就会在首轮抛错。若当前阶段已开启则在启动时拒绝；
+            # 若已加载但调度已关闭（如 Ironclad lane：--teacher-pair R3 且 beta 与 lambda_KS 为 0）则允许。
             if self._teacher_on():
                 raise UsageError(
                     "--rust-env cannot serve the run teacher, which is on at "
@@ -1359,15 +1437,33 @@ class Learner:
                     "run with --rust-env false until its schedule ends"
                 )
         self.lr_watch = S.LrWatch(algo.cfg)
+        if cfg.train_loops_min > 0 or cfg.train_loops_max > 0 or cfg.eval_loops > 0:
+            ncfg = dict(net_ck["cfg"]["net"])
+            if int(ncfg.get("n_core", 0)) <= 0:
+                raise UsageError(
+                    "train_loops/eval_loops override requires a recurrent net (n_core > 0)"
+                )
+            if cfg.train_loops_min > 0:
+                ncfg["train_loops_min"] = int(cfg.train_loops_min)
+            if cfg.train_loops_max > 0:
+                ncfg["train_loops_max"] = int(cfg.train_loops_max)
+            if cfg.eval_loops > 0:
+                ncfg["eval_loops"] = int(cfg.eval_loops)
+            try:
+                NetConfig.from_dict(ncfg)
+            except ValueError as e:
+                raise UsageError(str(e)) from None
+            net_ck = {**net_ck, "cfg": {**net_ck["cfg"], "net": ncfg}}
         self.net_inf = net_from_state(
             net_ck, schema_sha256=SCHEMA_SHA256, vocab_sha256=self.stamps["vocab_sha256"]
         ).to(self.dev_i)
         self.net_inf.eval()
+        self.net_inf.refresh_serve_cache()
         amp = cfg.serve_amp or ("bf16" if cfg.bf16 else "fp32")
         self.net_inf.bf16 = amp != "fp32" and self.dev_i.type == "cuda"
         self.net_inf.amp_dtype = torch.float16 if amp == "fp16" else torch.bfloat16
-        # GH #1197 distill_source "acting": the teacher scores the workers' chars-off
-        # shadow rows here, at serving time (`distill.DistillScorer`).
+        # GH #1197 distill_source "acting"：在推理服务侧用 teacher 对 worker 的 chars-off
+        # shadow 行打分（`distill.DistillScorer`）。
         self.distill_scorer = None
         if algo.cfg.distill_acting:
             from .distill import DistillScorer
@@ -1389,11 +1485,17 @@ class Learner:
             self.distill_scorer = DistillScorer(
                 teacher, self.dev_i, int(algo.cfg.distill_flush_rows)
             )
-        # The serving forward; compiled once, it keeps reading `net_inf`'s parameters,
-        # which each update's `load_state_dict` overwrites in place.
+        if cfg.serve_policy_only and (cfg.prepass_reuse or cfg.adv_diag):
+            raise UsageError("serve_policy_only cannot be used with prepass_reuse or adv_diag")
+        # 推理前向函数：仅编译一次，后续每次更新的 `load_state_dict` 原地覆写 `net_inf` 参数，
+        # 编译产物会持续读取最新权重。
         self._fwd_packed = self.net_inf.forward_packed
+        self._policy_packed = self.net_inf.policy_packed
         if cfg.compile_serve and cfg.packed_serve and self.dev_i.type == "cuda":
-            self._fwd_packed = torch.compile(self.net_inf.forward_packed, dynamic=True)
+            if cfg.serve_policy_only:
+                self._policy_packed = torch.compile(self.net_inf.policy_packed, dynamic=True)
+            else:
+                self._fwd_packed = torch.compile(self.net_inf.forward_packed, dynamic=True)
         self.init_path = str(self.sd.p(f"{OC.CKPT_DIR}/rank_init.pt"))
         os.makedirs(os.path.dirname(self.init_path), exist_ok=True)
         ckpt.atomic_write(
@@ -1405,6 +1507,9 @@ class Learner:
                     "opt": opt_state,
                     "ema": ema_state,
                     "loss_scale": loss_scale,
+                    "aux_head": aux_head,
+                    "aux_opt": aux_opt,
+                    "run_aux_mode": saved_aux_mode,
                     "schema_sha256": SCHEMA_SHA256,
                     "vocab_sha256": self.stamps["vocab_sha256"],
                     "dtypes": list(DTYPE_NAMES),
@@ -1414,10 +1519,11 @@ class Learner:
         )
         self.gen = torch.Generator(device=self.dev_i)
         self.segs: dict[int, Seg] = {}
+        self._pending_run_meta: dict[int, tuple[int, int, int, int, int, int]] = {}
         self.n_new = 0
         self.n_dispatched = self.algo.clocks.it
         self.inflight: dict[str, Any] | None = None
-        # A cut whose row block is still being copied (`dispatch`, `_pack_done`).
+        # 正在后台拷贝行块的切分任务（`dispatch`、`_pack_done`）。
         self.packing: dict[str, Any] | None = None
         self._packer: ThreadPoolExecutor | None = None
         self.updater: Any = None
@@ -1431,33 +1537,33 @@ class Learner:
         self._t_evals = 0.0
         self._eval_note = False
         self.workers_stats: dict[str, Any] = {}
-        self.draw_log: list[tuple[int, int, list[float]]] = []  # (collection, seed, first draws)
-        self.stats_rows: list[dict[str, Any]] = []  # this session's rows (tests read them)
+        self.draw_log: list[tuple[int, int, list[float]]] = []  # (采集批次, seed, 前几次抽样)
+        self.stats_rows: list[dict[str, Any]] = []  # 本会话写出的 stats 行（供测试读取）
         self._gc_last: dict[str, float] = {"gc_s": 0.0, "gc_found": 0}  # `_collect_garbage`
         self._gc_n = 0
         self.k_gates = sorted((str(r), int(d)) for r, d in cfg.k_gates)
-        # The fill check runs on this start's tables until one is conclusive.
+        # 对本次启动的每张表执行填充校验，直至得到明确结论。
         self._fill_pending = bool(cfg.fill_check)
 
     @staticmethod
     def _run_seeds(cfg: Cfg, budget: int) -> Cfg:
-        """`cfg` with its trainer seed block resolved (review findings LRN-1, ENVR-6).
+        """解析 `cfg` 的 trainer 种子号段（评审意见 LRN-1、ENVR-6）。
 
-        PREREG P1: a campaign lane's runs come from `panels.STUDENT_TRAINER_SEEDS`,
-        every other lane's from `THROWAWAY_TRAINER_SEEDS`. Every seed the lane can draw
-        (`actors.run_seed`: base + 7 * iteration + (worker * n_envs + slot) * 100,000 + run
-        count, up to its last iteration) must lie in that block (UsageError)."""
+        PREREG P1：完整战役 lane 的 run 种子来自 `panels.STUDENT_TRAINER_SEEDS`，
+        其余所有 lane 来自 `THROWAWAY_TRAINER_SEEDS`。该 lane 在整个生命周期内可能抽取的
+        每个种子（`actors.run_seed`：base + 7 * iteration + (worker * n_envs + slot) * 100,000
+        + run 计数，直至最后一次迭代）都必须落在该号段内，否则抛出 UsageError。"""
         from . import panels
 
         campaign = cfg.mode == "train" and not cfg.max_iters
         name = "STUDENT_TRAINER_SEEDS" if campaign else "THROWAWAY_TRAINER_SEEDS"
         block = getattr(panels, name)
         base = cfg.run_seed_base or block.start
-        if cfg.n_envs > 64:
-            raise UsageError(f"--n-envs {cfg.n_envs} > 64: two slots would share run seeds")
+        if cfg.n_envs > 256:
+            raise UsageError(f"--n-envs {cfg.n_envs} > 256: exceeds per-worker slot limit")
         iters = cfg.max_iters or 2 * math.ceil(budget / max(1, cfg.iter_decisions))
-        # Each worker's slots take `n_envs` blocks of 100,000 (GH #1538: a stride of 64
-        # held the campaign block to 40 workers; 32-slot workers now fit about 80).
+        # 每个 worker 的槽位占用 `n_envs` 个长度为 100,000 的子块（GH #1538：此前步长 64
+        # 将战役号段限制在 40 个 worker，现在 32 槽位的 worker 可容纳约 80 个）。
         hi = base + 7 * iters + cfg.workers * cfg.n_envs * 100_000
         if not (block.start <= base and hi <= block.stop):
             lane = "a campaign lane" if campaign else f"a {cfg.mode} lane that is not the campaign"
@@ -1468,9 +1574,9 @@ class Learner:
         return dataclasses.replace(cfg, run_seed_base=base)
 
     def _fill_prior(self, net: E2ENet) -> None:
-        """The "content-prior" fill event (SCHEMA.md 2.9, review finding NT-1): a launch
-        or restart that declares it reads the committed prior into the net's `prior`
-        buffer, whose stem weights then train. Without the event the buffer stays zero."""
+        """处理 "content-prior" 填充事件（SCHEMA.md 2.9，评审意见 NT-1）：若本次启动或重启
+        声明了该事件，则将已提交的先验表载入网络的 `prior` 缓冲区，其 stem 权重随之参与训练；
+        未声明时该缓冲区保持全零。"""
         want = self.stamps["prior_sha256"]
         if want is None or net.prior_sha256 == want:
             return
@@ -1480,8 +1586,8 @@ class Learner:
         print(f"[e2e] content prior filled: prior_sha256 {want}", flush=True)
 
     def _resolve_forced(self, saved: dict[str, Any] | None) -> None:
-        """Settle `cfg.forced` like `cfg.mix` (`_resolve_mix`): normalized; a resume
-        without `--forced` keeps the state's, a `--forced` replaces it."""
+        """按与 `cfg.mix` 相同的规则（`_resolve_mix`）规范化 `cfg.forced`：resume 时未传
+        `--forced` 则保留状态中已保存的配置，传入 `--forced` 则替换之。"""
         from .forced import ForcedCfg
 
         cfg = self.cfg
@@ -1498,8 +1604,8 @@ class Learner:
             print(f"[e2e] resume: --forced {cfg.forced} replaces the saved {saved}", flush=True)
 
     def _resolve_human(self, saved: dict[str, Any] | None) -> None:
-        """Settle `cfg.human` like `cfg.forced`, and load its bank (a missing bank fails
-        here, not in the workers)."""
+        """按与 `cfg.forced` 相同的规则解析 `cfg.human`，并预加载其语料库（若语料库缺失，
+        在此尽早报错而非拖到 worker 内失败）。"""
         from .human import HumanCfg, load_bank
 
         cfg = self.cfg
@@ -1521,9 +1627,9 @@ class Learner:
             print(f"[e2e] resume: --human {cfg.human} replaces the saved {saved}", flush=True)
 
     def _resolve_mix(self, saved: dict[str, Any] | None) -> None:
-        """Settle `cfg.mix` (normalized, so cfg.json, the state and the workers carry the
-        same dict): a resume without `--mix` keeps the state's, so the lane draws the
-        same characters at the same decisions; a `--mix` replaces it."""
+        """解析并规范化 `cfg.mix`（确保 cfg.json、state 文件和 worker 持有完全相同的字典）：
+        resume 时若未传 `--mix` 则保留状态中的配置，以保证在同一决策点抽取相同角色；
+        传入 `--mix` 则替换之。"""
         from .mix import MixCfg
 
         cfg = self.cfg
@@ -1538,7 +1644,7 @@ class Learner:
             raise UsageError(f"--mix {cfg.mix}: {e}") from None
         if saved and cfg.mix != saved:
             print(f"[e2e] resume: --mix {cfg.mix} replaces the saved {saved}", flush=True)
-        self._refuse_mix_with_teacher()  # a resume that keeps the saved mix too
+        self._refuse_mix_with_teacher()  # 同样检查保留已保存 mix 的 resume
         if C.FILL_CHARS not in cfg.filled:
             raise UsageError(
                 f'--mix needs "chars" in --filled (every character\'s rows carry it), got '
@@ -1546,9 +1652,8 @@ class Learner:
             )
 
     def _refuse_mix_with_teacher(self) -> None:
-        """A mixed lane takes no teacher: the combat and run teachers are Ironclad
-        champions, and the KL toward them would pull every character's rows to
-        Ironclad play (GH #1197)."""
+        """混训 lane 禁止使用 teacher：combat 和 run teacher 均为 Ironclad 冠军模型，
+        对其施加 KL 约束会把所有角色的行都拉向 Ironclad 打法（GH #1197）。"""
         cfg = self.cfg
         named = [
             f"--{k.replace('_', '-')} {v}"
@@ -1566,10 +1671,9 @@ class Learner:
             )
 
     def _check_resume_stamps(self, have: dict[str, Any]) -> None:
-        """A resume may move the wheel or the source (a hot-swap deploys a new SHA), never
-        the schema, the vocab or the game version, and follows `contracts.check_stamps`'
-        restart rule: the same combat teacher where both name one, fill events and the
-        prior only added."""
+        """resume 允许变更 wheel 或源码版本（热切换会部署新 SHA），但绝不允许变更
+        schema、vocab 或游戏版本，且须遵循 `contracts.check_stamps` 的重启规则：
+        若两者均指定了 combat teacher 则必须一致，填充事件与先验只允许新增。"""
         from . import stamps as ST
 
         moved = ST.stamp_change(have, self.stamps)
@@ -1597,7 +1701,7 @@ class Learner:
         if cfg.teacher_pair:
             t = TT.load_pair(cfg.teacher_pair, self.dev_i)
         elif cfg.combat_teacher and cfg.run_teacher:
-            # The final R3 by its paths: `load_pair` checks each file's SHA256SUMS.
+            # 按路径加载最终版 R3：`load_pair` 会校验每个文件的 SHA256SUMS。
             t = TT.load_pair(None, self.dev_i, combat=cfg.combat_teacher, run=cfg.run_teacher)
         else:
             t = TT.Teachers(
@@ -1614,7 +1718,7 @@ class Learner:
         return t
 
     def teacher_provenance(self) -> dict[str, Any] | None:
-        """The loaded teachers' `stamps()` (paths, sha256s, settings) for cfg.json."""
+        """返回已加载 teacher 的 `stamps()`（路径、sha256、配置），用于写入 cfg.json。"""
         if self.teachers is None:
             return None
         out: dict[str, Any] = {}
@@ -1647,19 +1751,20 @@ class Learner:
             "shm_rounds": bool(cfg.shm_rounds),
             "compact_rows": bool(cfg.compact_rows),
             "mix": dict(cfg.mix) if cfg.mix else None,
-            # GH #1197: the characters whose segments run a chars-off distill shadow.
+            # GH #1197：需同步运行 chars-off 蒸馏 shadow 环境的角色列表。
             "distill_shadow": (
                 list(self.algo.cfg.distill_chars) if self.distill_scorer is not None else None
             ),
-            # Its S_ctx content slots' RareMap (the teacher's training rows'), or None.
+            # 其 S_ctx 内容槽位所用的 RareMap（来自 teacher 训练行），或为 None。
             "distill_rare": self.distill_rare if self.distill_scorer is not None else None,
             "forced": dict(cfg.forced) if cfg.forced else None,
             "human": dict(cfg.human) if cfg.human else None,
+            "seed_group": max(1, int(cfg.seed_group)),
         }
 
     def start(self) -> None:
         cfg = self.cfg
-        # Row blocks of a learner killed by SIGKILL (GH #1152): /dev/shm is RAM.
+        # 清理被 SIGKILL 强杀的旧 Learner 遗留的行共享内存块（GH #1152）：/dev/shm 占用内存。
         if gone := rowstore_sweep():
             print(f"[e2e] removed {len(gone)} row blocks of dead learners", flush=True)
         devs = [d for d in cfg.update_devices.split(",") if d]
@@ -1669,18 +1774,23 @@ class Learner:
             self.updater = LocalUpdater(devs[0], self.rank_cfg(), self.init_path)
         else:
             self.updater = ProcessUpdater(devs, self.rank_cfg(), self.init_path)
-        Path(self.init_path).unlink(missing_ok=True)  # the ranks hold it now
+        Path(self.init_path).unlink(missing_ok=True)  # 各 rank 已将其加载进内存
         if self.source is None:
             self.source = ProcessSource(
-                cfg.workers, self.worker_cfg(), cfg.sync_rounds, reader=cfg.pipe_reader
+                cfg.workers,
+                self.worker_cfg(),
+                cfg.sync_rounds,
+                reader=cfg.pipe_reader,
+                min_workers=cfg.serve_min_workers,
+                coalesce_ms=cfg.serve_coalesce_ms,
             )
-        elif not hasattr(self.source, "ready"):  # a factory: called with the worker cfg
+        elif not hasattr(self.source, "ready"):  # 传入工厂函数：以 worker 配置调用它
             self.source = self.source(self.worker_cfg())
 
     def stop(self) -> None:
-        if self.packing is not None:  # a cut no update will read: its block goes
+        if self.packing is not None:  # 不会再有更新读取这次切分：释放其行块
             pk, self.packing = self.packing, None
-            with contextlib.suppress(Exception):  # a failed copy left no block
+            with contextlib.suppress(Exception):  # 拷贝失败时没有产出共享内存块
                 shm, _layout, _s = pk["fut"].result()
                 shm.unlink()
                 shm.close()
@@ -1688,18 +1798,18 @@ class Learner:
             self._packer.shutdown(wait=True)
             self._packer = None
         if self.inflight is not None:
-            self.inflight["block"].unlink()  # it closes with the last row in it
+            self.inflight["block"].unlink()  # 待其中最后一行释放后关闭
             self.inflight = None
-        if self.source is not None and hasattr(self.source, "stop"):  # not a factory
+        if self.source is not None and hasattr(self.source, "stop"):  # 非工厂函数实例
             self.source.stop()
         if self.updater is not None:
             self.updater.stop()
         self._stop_evals(requeue=True)
         pool_close()
-        drain_closes(timeout=60)  # the row blocks whose rows went: unmapped before we exit
+        drain_closes(timeout=60)  # 在进程退出前完成已释放行块的解除映射
         self._unlock()
 
-    # ── teacher use ──────────────────────────────────────────────────────
+    # ── Teacher 调度与角色归属 ───────────────────────────────────────────
 
     def _beta_act(self) -> float:
         return S.beta_act(self.decisions, self.algo.cfg)
@@ -1712,7 +1822,7 @@ class Learner:
         return lam > 0 or self._beta_act() > 0
 
     def _actor(self, seg: Seg, kind: int, idx: int, beta: float, teacher: int) -> int:
-        """Who acts in a unit (a fight or an act): drawn once, at its first row (plan §7)."""
+        """决定一个决策单元（一场战斗或一个 Act）的 actor：在其首行抽取一次（plan §7）。"""
         key = (kind, idx)
         a = seg.actor.get(key)
         if a is None:
@@ -1721,29 +1831,39 @@ class Learner:
             seg.actor[key] = a
         return a
 
-    # ── serving ──────────────────────────────────────────────────────────
+    # ── 推理服务（Serving） ──────────────────────────────────────────────
 
     @torch.no_grad()
-    def _student(self, ch: Chunk) -> tuple[torch.Tensor, torch.Tensor]:
-        """The student's log-probs `[B, A]` and values `[B]` (fp32, on the device) of
-        every row of `ch`. With `serve_groups` > 1 the rows run as that many forwards,
-        sorted by visible token count (`teachers.length_groups`), each padded to its
-        own token bucket: a row's outputs differ from one padded batch's only by float
-        rounding, and `A` is the same (the widest group's option bucket). With
-        `packed_serve` the rows run as one pad-free forward (`E2ENet.forward_packed`):
-        again the same up to float rounding and the same `A`."""
+    def _student(self, ch: Chunk) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """计算 `ch` 中每行的 student log-probs `[B, A]` 与 value `[B]`（fp32，位于推理设备上；
+        启用 `serve_policy_only` 时 value 返回 None 以省去设备零张量分配与 D2H 拷贝）。
+        当 `serve_groups` > 1 时，按可见 token 数排序拆成对应数量的前向（`teachers.length_groups`），
+        每组各自 pad 到自身的 token 分桶：单行输出与整批 padded 仅差浮点舍入，且 `A` 相同
+        （取最宽组的选项分桶）。开启 `packed_serve` 时合并为单次无 padding 前向
+        （`E2ENet.forward_packed`）：同样在浮点舍入内等价且 `A` 相同。"""
         from .teachers import length_groups
 
         if self.cfg.packed_serve:
-            out = self._fwd_packed(to_packed(ch.rb, self.dev_i))
+            if self.cfg.serve_policy_only:
+                logits = self._policy_packed(
+                    to_packed(ch.rb, self.dev_i, pin=True, policy_only=True),
+                    query_last=True,
+                )
+                lp = torch.log_softmax(logits.float(), dim=-1)
+                return lp, None
+            out = self._fwd_packed(to_packed(ch.rb, self.dev_i, pin=True))
             return out.logp.float(), out.value.float()
         vis = np.concatenate([[0], np.cumsum(C.student_mask(ch.rb), dtype=np.int64)])
         off = ch.off["tok"]
         parts = length_groups(vis[off[1:]] - vis[off[:-1]], self.cfg.serve_groups)
         if len(parts) == 1:
-            out = self.net_inf(to_batch(ch.rb, self.dev_i))  # nothing queued: no need to pin
+            if self.cfg.serve_policy_only:
+                logits = self.net_inf.policy(to_batch(ch.rb, self.dev_i, pin=True))
+                lp = torch.log_softmax(logits[: ch.n].float(), dim=-1)
+                return lp, None
+            out = self.net_inf(to_batch(ch.rb, self.dev_i))  # 无其他入队任务：无需 pin memory
             return out.logp[: ch.n].float(), out.value[: ch.n].float()
-        # Pinned: group k + 1's upload must not wait for group k's queued forward.
+        # 使用 pinned memory：避免第 k + 1 组的上传等待第 k 组的在途前向。
         outs = [self.net_inf(to_batch(take(ch, p), self.dev_i, pin=True)) for p in parts]
         lp = torch.full(
             (ch.n, max(o.logp.shape[1] for o in outs)), float("-inf"), device=self.dev_i
@@ -1759,16 +1879,14 @@ class Learner:
     def _serve(
         self, ch: Round, metas: np.ndarray, feats: list[Any], st: dict[str, Any]
     ) -> np.ndarray:
-        """Score and sample one round's rows (all of `ch`, in order) and fill their
-        acting-time fields in the chunk (`rowstore.ACTING`, `tprob`).
+        """按顺序为一轮的全部行（`ch`）打分、采样，并回填 chunk 中的动作时字段
+        （`rowstore.ACTING`、`tprob`）。
 
-        The student's and the teachers' forwards are all queued (pinned uploads)
-        before anything waits on the device, and the actor draws run meanwhile, so
-        the host work overlaps the device's. The teacher-acted rows' behaviour
-        log-probs go to the device as one block. With `serve_groups` 1 the sampled
-        actions, log-probs, values and teacher fields are S0's serving path's
-        (bit-identical up to device float nondeterminism); with `serve_groups` > 1
-        equal up to the student's float rounding (see `_student`)."""
+        student 与 teacher 的前向均在等待设备同步之前全部入队（pinned 上传），
+        期间同时完成 actor 抽取，使宿主端计算与设备计算重叠。由 teacher 执行动作的行的
+        行为 log-probs 以整块上传到设备。`serve_groups` 为 1 时，采样动作、log-prob、
+        value 与 teacher 字段与 S0 推理路径一致（仅受设备浮点非确定性影响）；
+        `serve_groups` > 1 时则在 student 浮点舍入误差内等价（参见 `_student`）。"""
         b = len(metas)
         tf = time.time()
         lp_s, v_dev = self._student(ch)
@@ -1781,7 +1899,7 @@ class Learner:
         beta = self._beta_act()
         actors_ = np.zeros(b, np.int64)
         acted: list[int] = []
-        for i in scored:  # every teacher-scored row (no bootstrap row is scored)
+        for i in scored:  # 所有由 teacher 打分的行（bootstrap 行不打分）
             m = metas[i]
             seg = self.segs[int(m[MC["uid"]])]
             who = A.ACTOR_COMBAT_TEACHER if m[MC["is_combat"]] else A.ACTOR_RUN_TEACHER
@@ -1793,18 +1911,17 @@ class Learner:
             finish(teacher_lp)
         beh = lp_s
         if acted:
-            # Each acting row's behaviour is its teacher's class log-probs (fp32), -inf
-            # past its class count: S0 wrote the same values row by row.
+            # 每条由 teacher 决策的行的行为分布取其 teacher 的类别 log-probs（fp32），
+            # 超出类别数的位置填 -inf：与 S0 逐行写入的数值一致。
             tw = np.full((len(acted), width), -np.inf, np.float32)
             for k, i in enumerate(acted):
                 tw[k, : int(metas[i, MC["n_classes"]])] = teacher_lp[i]
             beh = lp_s.clone()
             idx = torch.from_numpy(np.asarray(acted, np.int64)).to(self.dev_i, non_blocking=True)
             beh[idx] = torch.from_numpy(tw).to(self.dev_i, non_blocking=True)
-        # A row with a NaN/+inf log-prob or nothing legal (all -inf) would trip
-        # multinomial's device assert, which names nothing. Such rows sample from a
-        # harmless stand-in, and after the sync below `_serve_bad` dumps the round
-        # and raises (the watchdog resumes).
+        # 若某行出现 NaN/+inf 的 log-prob 或无合法动作（全 -inf），会触发 multinomial 的
+        # 设备端断言且无任何定位信息。此类行先用无害占位分布采样，待下文同步后由
+        # `_serve_bad` 转储本轮现场并抛错（随后由 watchdog 恢复）。
         bad = self._bad_rows(beh)
         probs = beh.exp().masked_fill(bad[:, None], 1.0)
         act = torch.multinomial(probs, 1, generator=self.gen).squeeze(1)
@@ -1813,12 +1930,12 @@ class Learner:
         if bad_np.any():
             self._serve_bad(ch, metas, bad_np, lp_s, beh, actors_, acted)
         act_np = act.cpu().numpy()
-        values = v_dev.cpu().numpy()
+        values = np.zeros(b, np.float32) if v_dev is None else v_dev.cpu().numpy()
         st["fwd_s"] += time.time() - tf
         arg_s = lp_s.argmax(1).cpu().numpy()
         rb = ch.rb
-        # The rows' acting-time fields, in their round (`Row` and `cut` read them
-        # there). A bootstrap row acts nothing: it keeps the zeros of its fields.
+        # 将各行的动作时字段写入所属 round（`Row` 与 `cut` 均从此处读取）。
+        # bootstrap 行不执行动作：其对应字段保持全零。
         live = metas[:, MC["boot"]] == 0
         rb["v_behav"][:] = values
         rb["iter"][:] = ch.it
@@ -1847,7 +1964,7 @@ class Learner:
         actors_: np.ndarray,
         acted: list[int],
     ) -> None:
-        """Dump the serving round with non-finite or all-masked rows `bad`, then raise."""
+        """转储包含非有限或全掩码异常行 `bad` 的推理 round 现场，随后抛出异常。"""
         import pickle
 
         it = int(self.algo.clocks.it)
@@ -1879,7 +1996,7 @@ class Learner:
         try:
             with open(path, "wb") as f:
                 pickle.dump(dump, f)
-        except Exception as e:  # the dump must not hide the failure
+        except Exception as e:  # 转储失败不得掩盖原始推理异常
             print(f"[e2e] serve guard: dump to {path} failed: {e!r}", flush=True)
         print(f"[e2e] serve guard: {len(idx)} bad rows at it {it}: {rinfo}", flush=True)
         raise RuntimeError(
@@ -1888,33 +2005,37 @@ class Learner:
 
     @staticmethod
     def _bad_rows(lp: torch.Tensor) -> torch.Tensor:
-        """The rows with a NaN/+inf log-prob or nothing legal (all -inf): multinomial's
-        device assert on them names nothing, so they sample from a stand-in and the
-        serve guard (`_serve_bad`) reports them after the sync."""
-        return torch.isnan(lp).any(1) | torch.isposinf(lp).any(1) | (lp.amax(1) == -torch.inf)
+        """检出包含 NaN/+inf log-prob 或无合法动作（全 -inf）的行：直接送入 multinomial
+        会触发无定位信息的设备断言，因此先用占位分布采样，待同步后由推理守卫（`_serve_bad`）上报。"""
+        return ~torch.isfinite(lp.amax(1))
 
     @torch.no_grad()
-    def _serve_queue(
-        self, ch: Round
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """`_serve`'s device work for a round no teacher scores, queued and not waited
-        for: the sampled classes, their log-probs, the values, the serve guard's bad
-        rows and the log-probs (on the device). The same forward and the same draw as
-        `_serve`'s."""
+    def _serve_queue(self, ch: Round) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """无 teacher 打分轮次中 `_serve` 的设备端计算部分，仅入队而不等待同步：
+        返回打包的 `[3, B]`（`act`、异常行掩码 `bad` 与 fp32 `logp` 位模式）、可选 value
+        以及 log-probs（均在设备上）。打包三者可将每轮 D2H 同步往返减至 1 次。"""
         lp_s, v_dev = self._student(ch)
         bad = self._bad_rows(lp_s)
         probs = lp_s.exp().masked_fill(bad[:, None], 1.0)
         act = torch.multinomial(probs, 1, generator=self.gen).squeeze(1)
-        return act, lp_s.gather(1, act[:, None]).squeeze(1), v_dev, bad, lp_s
+        logp_bits = (
+            lp_s.gather(1, act[:, None]).squeeze(1).float().view(torch.int32).to(torch.int64)
+        )
+        act_bad_lp = torch.stack((act, bad.to(torch.int64), logp_bits), dim=0)
+        return act_bad_lp, v_dev, lp_s
 
     def _serve_fill(
-        self, ch: Round, metas: np.ndarray, act: np.ndarray, logp: np.ndarray, values: np.ndarray
+        self,
+        ch: Round,
+        metas: np.ndarray,
+        act: np.ndarray,
+        logp: np.ndarray,
+        values: np.ndarray | None,
     ) -> None:
-        """A `_serve_queue` round's acting-time fields, as `_serve` writes them (every
-        row the student's)."""
+        """按 `_serve` 的方式回填 `_serve_queue` 轮次的动作时字段（全部行均为 student 执行）。"""
         rb = ch.rb
         live = metas[:, MC["boot"]] == 0
-        rb["v_behav"][:] = values
+        rb["v_behav"][:] = 0.0 if values is None else values
         rb["iter"][:] = ch.it
         for k, x in (("action", act), ("logp_behav", logp)):
             rb[k][:] = np.where(live, x, 0)
@@ -1923,10 +2044,10 @@ class Learner:
     def _teacher_start(
         self, metas: np.ndarray, ch: Chunk, feats: list[Any]
     ) -> tuple[list[int], Callable[[list[np.ndarray | None]], None]]:
-        """Queue the teachers' class log-probs: the combat teacher from the rows' S_ctx
-        blocks (X-C), the run teacher from the workers' `featurize_row` inputs.
-        Returns the scored rows (in order) and a call that waits for the scores and
-        writes each scored row's into its slot of the list it is given."""
+        """将各 teacher 的类别 log-probs 计算入队：combat teacher 从行中的 S_ctx 块读取（X-C），
+        run teacher 读取 worker 传来的 `featurize_row` 输入。
+        返回参与打分的行下标列表（有序），以及一个完成回调，调用该回调会等待结果并将每行
+        的 log-probs 写入传入列表的对应槽位。"""
         t = self.teachers
         tt = self.algo.teacher_types
         rows = list(
@@ -1955,7 +2076,7 @@ class Learner:
             jobs.append((ri, start(*args) if start else _ready(t.run.logp(*args))))
         if ci:
             start = getattr(t.combat, "logp_rows_start", None)
-            rb = dense_batch(ch.rb)  # the teacher reads the S_ctx block's dense columns
+            rb = dense_batch(ch.rb)  # combat teacher 读取 S_ctx 块的稠密列
             jobs.append((ci, start(rb, ci) if start else _ready(t.combat.logp_rows(rb, ci))))
 
         def finish(out: list[np.ndarray | None]) -> None:
@@ -1965,16 +2086,16 @@ class Learner:
 
         return sorted(ci + ri), finish
 
-    # ── collection ───────────────────────────────────────────────────────
+    # ── 数据采集（Collection） ───────────────────────────────────────────
 
     def _new_stats(self) -> dict[str, Any]:
         return {
             "outcomes": Counter(),
             "ends": [],
-            "bad_stamps": [],  # worker messages whose wheel or py_src is not the learner's
+            "bad_stamps": [],  # wheel 或 py_src 与 Learner 不一致的 worker 消息
             "runs": 0,
-            "run_ends": [],  # the counted runs' end records (`by_char_row`)
-            "rows_char": Counter(),  # policy rows per character (X_CHAR, `row_chars`)
+            "run_ends": [],  # 计入统计的 run 的结束记录（供 `by_char_row` 使用）
+            "rows_char": Counter(),  # 按角色统计的策略行数（X_CHAR，`row_chars`）
             "practice": 0,
             "practice_cells": Counter(),
             "floor": [],
@@ -1988,14 +2109,14 @@ class Learner:
             "runs_capped": 0,
             "errors": 0,
             "errors_sample": [],
-            "error_types": Counter(),  # `error/<type>` counts of the error segments
-            # The ended segments' summed counters (the end records' `counts`, the env's
-            # `E2ETerminal.counts`): what the pre-flight reads beyond the fields above.
+            "error_types": Counter(),  # 错误 segment 的 `error/<type>` 计数
+            # 已结束 segment 的汇总计数器（来自结束记录的 `counts`，即环境的
+            # `E2ETerminal.counts`）：供 pre-flight 读取上述字段之外的细项。
             "segment_counts": Counter(),
             "reward_mismatch": 0,
             "reward_mismatch_sample": [],
             "f9_checks": 0,
-            # F9 hits that stop the lane: every one but a hung segment's (`_f9_hung`).
+            # 会触发停机的 F9 命中数：除卡死 segment（`_f9_hung`）以外的所有命中。
             "f9_violations": 0,
             "f9_hung_hits": 0,
             "f9_hung_segments": 0,
@@ -2005,7 +2126,7 @@ class Learner:
             "rows": 0,
             "boot_rows": 0,
             "rows_type": Counter(),
-            # GH #1604/#1606: the new option kinds, offered and chosen (`_kind_stats`).
+            # GH #1604/#1606：新增选项类型的出现次数与被选中次数（`_kind_stats`）。
             "opt_kind": Counter(),
             "teacher_rows": 0,
             "agree": Counter(),
@@ -2019,9 +2140,9 @@ class Learner:
         }
 
     def collect(self) -> dict[str, Any] | None:
-        """Serve the workers until `iter_decisions` new decisions are stored.
+        """持续为 worker 提供推理服务，直至累计存储 `iter_decisions` 条新决策。
 
-        Returns None when a stop was requested (`DONE`, SIGTERM) mid-collection.
+        若采集过程中收到停止请求（`DONE`、SIGTERM），返回 None。
         """
         cfg = self.cfg
         c = self.n_dispatched
@@ -2036,11 +2157,11 @@ class Learner:
         while self.n_new < cfg.iter_decisions:
             if self._stop_wanted():
                 if self.distill_scorer is not None:
-                    # The stop drops this collection's rows (no cut, no update), so
-                    # their shadow rows and counters go with them, unscored.
+                    # 停机会丢弃本次采集的行（不切分、不更新），因此其对应的 shadow 行与
+                    # 计数器也一并丢弃，不再打分。
                     self.distill_scorer.discard()
                 return None
-            if self.packing is not None:  # the last cut's block is copied: submit it
+            if self.packing is not None:  # 上一次切分的共享内存块已拷贝完成：提交更新
                 self._pack_done(block=False)
             if self.inflight is not None and not cfg.sync_updates:
                 if self._poll(block=False):
@@ -2052,25 +2173,27 @@ class Learner:
             feats: list[Any] = []
             per_src: list[tuple[int, int]] = []
             ends_all: list[dict[str, Any]] = []
-            shadow: list[tuple[int, int, Any]] = []  # (first row, rows, payload)
+            shadow: list[tuple[int, int, Any]] = []  # (起始行, 行数, 载荷)
             metas = _round_meta([m[2] for _i, m in msgs])
             rb = concat([m[4] for _i, m in msgs])
             if len(msgs) == 1 and getattr(self.source, "borrowed", False):
-                # One worker's rows are not copied by `concat`, and with `shm_rounds`
-                # they are views of the block the worker writes its next round into.
+                # 单个 worker 时 `concat` 不会拷贝数据，而启用 `shm_rounds` 时它们只是
+                # worker 下一轮即将覆写的共享内存块视图，因此必须显式拷贝。
                 rb = {k: np.array(v) for k, v in rb.items()}
-            if cfg.compact_rows and not C.is_compact(rb):  # a source that sends dense rows
+            if cfg.compact_rows and not C.is_compact(rb):  # 兼容发送稠密行的 rollout 源
                 rb = C.compact_rows(rb)
             ch = Round(rb, metas, c, self.version, self.n_rounds)
             self.n_rounds += 1
-            r_prev_all = [float(x) for _i, m in msgs for x in m[3]]
+            r_prev_all = (
+                np.concatenate([np.asarray(m[3], np.float64) for _i, m in msgs])
+                if msgs
+                else np.zeros(0, np.float64)
+            )
             if len(metas) != len(r_prev_all):
                 raise RuntimeError(f"round: {len(r_prev_all)} rewards for {len(metas)} metas")
-            # With no teacher to score the round (`serve_overlap`), its forward and
-            # draw are queued first, and the segment bookkeeping and the statistics
-            # below run while the device works: the same values, and ~3 ms of host
-            # work a round that the loop used to do before and after waiting for
-            # the device (#1550).
+            # 当本轮无 teacher 打分时（`serve_overlap`），先将前向计算与采样入队，
+            # 让设备在计算的同时执行下方的 segment 记账与统计：数值完全等价，并隐藏了
+            # 原先在等待设备前后执行的每轮 ~3 ms 宿主端开销（#1550）。
             tf = time.time()
             queued = None
             if cfg.serve_overlap and len(metas) and not self._teacher_on():
@@ -2111,43 +2234,51 @@ class Learner:
                 n_live = int(live.sum())
                 st["boot_rows"] += rows - n_live
                 st["rows"] += n_live
-                for ci, k in enumerate(np.bincount(row_chars(ch.rb)[live]).tolist()):
-                    if k:
-                        st["rows_char"][C.CHARACTERS[ci]] += k
+                if not cfg.mix:
+                    st["rows_char"][cfg.character] += n_live
+                else:
+                    for ci, k in enumerate(np.bincount(row_chars(ch.rb)[live]).tolist()):
+                        if k:
+                            st["rows_char"][C.CHARACTERS[ci]] += k
                 for dt, k in enumerate(np.bincount(metas[live, MC["dtype"]]).tolist()):
                     if k:
                         st["rows_type"][DTYPE_NAMES[dt]] += k
-                # The decision clock counts every collected policy row, also those
-                # of a segment the cut drops for an env error (review LRN-6).
+                # 决策时钟计入每一条采集到的策略行，包括后续切分因环境错误而丢弃的
+                # segment 中的行（评审意见 LRN-6）。
                 self.n_new += n_live
                 self.decisions += n_live
             want_feats = bool(
                 self.teachers is not None and self.teachers.run is not None and self._teacher_on()
             )
             info = {"decisions": self.decisions, "feats": want_feats}
-            if queued is not None:  # wait for the device now; the workers go first
-                acts = queued[0].cpu().numpy()
-                bad_np = queued[3].cpu().numpy()
+            logp_np: np.ndarray | None = None
+            if queued is not None:  # 此时等待设备完成；优先回复 worker
+                act_bad_lp = queued[0].cpu().numpy()
+                acts = act_bad_lp[0]
+                bad_np = act_bad_lp[1].astype(bool)
+                logp_np = act_bad_lp[2].astype(np.int32).view(np.float32)
                 if bad_np.any():
-                    lp_q = queued[4]
+                    lp_q = queued[2]
                     self._serve_bad(
                         ch, metas, bad_np, lp_q, lp_q, np.zeros(len(metas), np.int64), []
                     )
                 st["fwd_s"] += time.time() - tf
-            if rows and len(acts):
-                _kind_stats(ch.rb, metas, acts, st["opt_kind"])
             o = 0
             for i, k in per_src:
                 self.source.send(i, ("act", acts[o : o + k].tolist(), info))
                 o += k
+            if rows and len(acts):
+                _kind_stats(ch.rb, metas, acts, st["opt_kind"])
             if queued is not None:
-                self._serve_fill(ch, metas, acts, queued[1].cpu().numpy(), queued[2].cpu().numpy())
+                v_np = None if queued[1] is None else queued[1].cpu().numpy()
+                assert logp_np is not None
+                self._serve_fill(ch, metas, acts, logp_np, v_np)
             for e in ends_all:
                 self._ingest_end(e, st)
             self._ops_tick()
         if self.distill_scorer is not None:
-            # Before the cut: it copies the rows (`dispatch`, `pack_rows`) and moves the
-            # held ones to its block, so a later write would be lost.
+            # 必须在切分前 flush：切分阶段会拷贝行数据（`dispatch`、`pack_rows`）并将
+            # held 行移入独立块，此后再写入将丢失。
             self.distill_scorer.flush()
             st["distill"] = self.distill_scorer.take_stats()
         st["collect_s"] = time.time() - t0
@@ -2156,10 +2287,9 @@ class Learner:
         st["sampler_seed"] = seed
         return st
 
-    def _store(self, ch: Round, r_prev: list[float]) -> int:
-        """Store the round's rows, each joined to its segment: row `t` brings row
-        `t - 1` its reward (`r_prev`, kept in the round), and a row 0 opens its
-        segment. Returns their count."""
+    def _store(self, ch: Round, r_prev: Sequence[float] | np.ndarray) -> int:
+        """存储本轮各行并挂载到对应 segment：第 `t` 行携带第 `t - 1` 行的 reward
+        （`r_prev`，保存在 round 对象中），而第 0 行会开启新的 segment。返回存储的行数。"""
         m = ch.meta
         uids, ts = m[:, MC["uid"]], m[:, MC["t"]]
         bad = np.flatnonzero((ch.rb["run_uid"] != uids) | (ch.rb["t"] != ts))
@@ -2171,6 +2301,7 @@ class Learner:
         segs = self.segs
         ref = self.next_ref
         it = ch.it
+        r_prev_l = r_prev.tolist() if isinstance(r_prev, np.ndarray) else r_prev
         cols = (
             uids.tolist(),
             ts.tolist(),
@@ -2187,20 +2318,24 @@ class Learner:
             else:
                 if seg is None or seg.next_t != t or not seg.refs:
                     raise RuntimeError(f"segment {uid}: row {t} out of order")
-                seg.r_sum += r_prev[i]
+                seg.r_sum += r_prev_l[i]
             seg.refs.append(ref + i)
             seg.next_t = t + 1
             seg.it = it
             seg.last_boot = bool(boot)
         n = len(cols[0])
         ch.ref0 = ref
-        ch.r_prev = np.asarray(r_prev, np.float64)
+        ch.r_prev = (
+            r_prev
+            if isinstance(r_prev, np.ndarray) and r_prev.dtype == np.float64
+            else np.asarray(r_prev, np.float64)
+        )
         self.rounds.append(ch)
         self.next_ref = ref + n
         return n
 
     def _locate(self, refs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Each of `refs`' round, as an index into `self.rounds`, and its row there."""
+        """查找 `refs` 中每个 ref 所在的 round（`self.rounds` 的下标）及其在该 round 中的行号。"""
         rounds = self.rounds
         if not len(refs):
             return np.zeros(0, np.int64), np.zeros(0, np.int64)
@@ -2240,8 +2375,8 @@ class Learner:
             st["fights_capped"] += 1
         seg = self.segs.get(e["uid"])
         if hung:
-            # A fight that spun to the step cap with broken invariants: none of its rows
-            # train (the cut drops them like an error segment's) and it counts as no run.
+            # 触及步数上限且伴随不变量破坏的卡死战斗：其所有行均不参与训练
+            # （切分时按错误 segment 丢弃），也不计入已完成 run。
             if seg is not None:
                 seg.error = True
             return
@@ -2255,7 +2390,7 @@ class Learner:
             if seg is not None:
                 seg.error = True
             return
-        if seg is None:  # a segment that stored no row
+        if seg is None:  # 未存储过任何行的 segment
             return
         last_t = seg.next_t - 1 if seg.refs else None
         if last_t is None or last_t != int(e["t_last"]):
@@ -2269,7 +2404,7 @@ class Learner:
             seg.r_last = float(e["r_last"])
             seg.r_sum += seg.r_last
         seg.ended = True
-        # T4 at run time: the rows' rewards add up to the env's total for the segment.
+        # 运行时 T4 校验：该 segment 各行 reward 之和须等于环境回报的总 reward。
         if abs(seg.r_sum - float(e.get("total_reward", 0.0))) > 1e-9:
             st["reward_mismatch"] += 1
             if len(st["reward_mismatch_sample"]) < 3:
@@ -2280,6 +2415,14 @@ class Learner:
             st["practice"] += 1
             st["practice_cells"][str(e.get("cell"))] += 1
             return
+        self._pending_run_meta[int(seg.uid)] = (
+            0 if e.get("fallback") else int(e.get("seed", 0)),
+            int(e.get("floor", 0)),
+            int(e.get("act", 1)),
+            int(e.get("bosses", 0)),
+            int(bool(e.get("reached_boss2"))),
+            int(bool(e.get("won"))),
+        )
         self.runs_done += 1
         st["runs"] += 1
         st["run_ends"].append(e)
@@ -2297,16 +2440,16 @@ class Learner:
         else:
             self.lc_last.append(float(e["floor"]))
 
-    # ── the cut ──────────────────────────────────────────────────────────
+    # ── 迭代切分（The Cut） ──────────────────────────────────────────────
 
     def cut(self) -> CutResult:
-        """This collection's fresh table (WP4a `HoldBack.join`'s input), where its rows'
-        inputs are, the dropped segments."""
+        """切分出本次采集的 fresh 表（作为 WP4a `HoldBack.join` 的输入），并返回其行输入位置、
+        被丢弃的 segment 以及切分统计。"""
         c = self.n_dispatched
         refs_all: list[int] = []
-        ends: list[int] = []  # the rows (by place) that end a segment
-        boots: list[int] = []  # the value-only rows: a practice end's, an open segment's last
-        last_r: list[float] = []  # the ended segments' last rows' rewards, in `ends` order
+        ends: list[int] = []  # 结束 segment 的行（按在表中的位置索引）
+        boots: list[int] = []  # 仅含 value 的行：practice 结束行、未结束 segment 的末行
+        last_r: list[float] = []  # 已结束 segment 末行的 reward，按 `ends` 顺序排列
         drop: list[int] = []
         ast: Counter = Counter()
         for uid in list(self.segs):
@@ -2346,15 +2489,15 @@ class Learner:
         done[ends] = True
         boot = np.zeros(n, bool)
         boot[boots] = True
-        # A row's reward came with its segment's next row, the one after it here; an
-        # ended segment's last row has its own, and a bootstrap row none.
+        # 每行的 reward 随该 segment 的下一行（即此处紧随其后的那一行）到达；
+        # 已结束 segment 的末行使用其自身 reward，bootstrap 行 reward 为 0。
         reward = np.zeros(n, np.float64)
         reward[:-1] = got.pop("r_prev")[1:]
         reward[ends] = last_r
         reward[boot] = 0.0
         cols = {"reward": reward, "done": done, "bootstrap": boot, "ref": refs, **got}
         cols = {name: cols[name] for name in CUT_COLS}
-        # The rounds a stored row is still in: an open or dormant segment's.
+        # 仅保留仍有已存储行指向的 round：属于未结束或休眠的 segment。
         left = [x for seg in self.segs.values() for x in seg.refs]
         keep = np.unique(self._locate(np.fromiter(left, np.int64, len(left)))[0])
         self.rounds = [rounds[int(j)] for j in keep]
@@ -2363,10 +2506,10 @@ class Learner:
         ast["open_segments"] = len(self.segs)
         return cols, (rounds, k, i), drop, dict(ast)
 
-    # ── hand-off to the update ───────────────────────────────────────────
+    # ── 向更新阶段移交（Hand-off） ───────────────────────────────────────
 
     def _learner_state(self) -> dict[str, Any]:
-        """The learner's counters as of the AlgoState it is saved with."""
+        """返回与所保存 `AlgoState` 对应的 Learner 计数器快照。"""
         return {
             "it": int(self.algo.clocks.it),
             "decisions": int(self.algo.clocks.decisions),
@@ -2386,7 +2529,7 @@ class Learner:
         }
 
     def dispatch(self, cst: dict[str, Any], cut: CutResult | None = None) -> None:
-        """Hand this collection to the update. `cut`: its `cut()`, taken earlier."""
+        """将本次采集移交给更新阶段。`cut` 为提前调用 `cut()` 得到的切分结果。"""
         tc = time.time()
         fresh, (rounds, fk, fi), drop, ast = cut if cut is not None else self.cut()
         lost = self.algo.hold.drop(self.lost_uids) if self.lost_uids else 0
@@ -2397,9 +2540,8 @@ class Learner:
             self.algo.hold.drop(drop)
         table = self.algo.join(fresh)
         refs = np.asarray(table["ref"], np.int64)
-        # Where each table row's inputs are: a fresh row's in its round, any other's
-        # in the held rows' chunk. The copy reads these chunks, which nothing writes
-        # to again (serving fills only the round it serves).
+        # 定位表中每行的输入来源：fresh 行在对应 round 中，其余行在 held 行的 chunk 中。
+        # 拷贝线程仅读取这些 chunk，不会再有任何代码写入它们（推理仅写入当前正在服务的 round）。
         n = len(refs)
         chunks: list[Chunk] = list(rounds)
         ck = np.full(n, -1, np.int64)
@@ -2422,9 +2564,15 @@ class Learner:
             ck[miss], ci[miss] = len(chunks), h.at[o[at]]
             chunks.append(h.chunk)
             held = Held(h.chunk, refs[miss], h.at[o[at]])
-        self.held = held  # less the rows a drop left out
+        self.held = held  # 剔除被 drop 掉的那些行
         src = RowRefs(chunks, ck, ci)
         c = self.n_dispatched
+        table_uids = set(np.unique(table["run_uid"]).tolist()) if len(table["run_uid"]) else set()
+        run_meta = {
+            uid: self._pending_run_meta.pop(uid)
+            for uid in list(self._pending_run_meta)
+            if uid in table_uids
+        }
         job: dict[str, Any] = {
             "it": c,
             "n_collected": self.n_new,
@@ -2432,16 +2580,17 @@ class Learner:
             "fresh": fresh,
             "refs": refs,
             "drop_uids": np.asarray(drop, np.int64),
+            "run_meta": run_meta,
             "stamps": self.stamps,
-            "pack_held": True,  # rank 0 copies the rows it holds back (`_land_held`)
-            "owner": os.getpid(),  # names rank 0's held block (`rowstore.shm_name`)
+            "pack_held": True,  # 由 rank 0 拷贝其 hold-back 保留的行（`_land_held`）
+            "owner": os.getpid(),  # 用于命名 rank 0 产出的 held 共享内存块（`rowstore.shm_name`）
         }
         self.n_new = 0
         self.n_dispatched += 1
         ast["held_rows"] = len(refs) - len(fr)
         ast["table_rows"] = len(refs)
-        # The first table of a start goes through the fill check before it trains:
-        # its copy runs inline, as every copy does without `async_pack`.
+        # 每次启动的首张表须在训练前通过填充校验：因此其拷贝内联执行，
+        # 未开启 `async_pack` 时所有拷贝亦均内联执行。
         inline = self._fill_pending or not self.cfg.async_pack
         fut: Future = Future()
         if inline:
@@ -2453,15 +2602,15 @@ class Learner:
                 pack_rows, src, table, self.cfg.pack_threads, self.cfg.place_rows
             )
         self.packing = {"fut": fut, "job": job, "cst": cst, "ast": ast}
-        # The serving loop's time on the cut: the cut itself (`cut_early_s`, taken
-        # before the wait on the update) and the join and hand-off here.
+        # 推理循环在切分上的总耗时：提前切分耗时（`cut_early_s`，在等待更新前完成）
+        # 加上此处的 join 与移交耗时。
         ast["cut_s"] = ast.get("cut_early_s", 0.0) + (time.time() - tc)
         if inline:
             self._pack_done(block=True)
 
     def _collect_garbage(self) -> None:
-        """One full collection every `gc_every` iterations (`manual_gc`); the next
-        stats row carries its time (0 for an iteration without one)."""
+        """每隔 `gc_every` 次迭代执行一次全量垃圾回收（`manual_gc`）；下条 stats 行会记录
+        其耗时（未触发回收的迭代记为 0）。"""
         self._gc_n += 1
         if self._gc_n % max(1, int(self.cfg.gc_every)):
             self._gc_last = {"gc_s": 0.0, "gc_found": 0}
@@ -2471,9 +2620,8 @@ class Learner:
         self._gc_last = {"gc_s": time.time() - t, "gc_found": found}
 
     def _pack_done(self, *, block: bool) -> bool:
-        """Submit the update of the last cut once its row block is copied (`block`:
-        wait for the copy). The shipped rows then read the block, so their serving
-        rounds and the last held block go. Returns whether it submitted one."""
+        """在上次切分的行块拷贝完成后提交对应更新（`block` 为 True 时阻塞等待拷贝完成）。
+        已发出的行随后指向该块，从而释放其原推理 round 与上一个 held 块。返回是否提交了更新。"""
         pk = self.packing
         if pk is None or (not block and not pk["fut"].done()):
             return False
@@ -2503,10 +2651,9 @@ class Learner:
         return True
 
     def _fill_check(self, rb: dict[str, np.ndarray]) -> dict[str, Any]:
-        """The fill check of a table against `--filled` (A4): FILL_MISMATCH on a problem
-        that holds on any sample; an inconclusive table leaves it for the next one.
-        Before a resume's first table, every held row was dropped, so the table is this
-        start's own rows."""
+        """对照 `--filled` 校验表的填充事件（A4）：若检出在任意样本上均成立的确定性问题，
+        触发 FILL_MISMATCH；若当前表结论未定，则留待下一张表继续检查。
+        resume 的首张表之前已丢弃全部 held 行，因此该表完全由本次启动产生的新行构成。"""
         from . import fillcheck as FC
 
         try:
@@ -2534,29 +2681,29 @@ class Learner:
             return False
         inf, self.inflight = self.inflight, None
         assert inf is not None
-        # The serving loop's wait for this update (0 when it was already done), and
-        # its wall time from submission to here (ranks plus the hand-offs).
+        # 推理循环等待本次更新的耗时（已就绪时为 0），以及从提交到此处的墙钟总耗时
+        # （包含各 rank 计算与进程间移交）。
         inf["ast"]["poll_wait_s"] = time.time() - tw if block else 0.0
         inf["ast"]["update_wall_s"] = time.time() - inf["ast"].pop("submit_t", tw)
-        # The ranks are done with it, and it goes with `inf` (the rows the hold-back
-        # keeps are in rank 0's copy, `_land_held`). It is then recycled
-        # (`recycle_blocks`) or, its name gone here, unmapped.
+        # 各 rank 已使用完毕，该块随 `inf` 退出（hold-back 保留的行已在 rank 0 的副本中，
+        # 见 `_land_held`）。随后进入复用池（`recycle_blocks`）或立即 unlink 并解除映射。
         if self.cfg.recycle_blocks:
             inf["block"].retire()
         else:
             inf["block"].unlink()
         t0 = time.time()
-        held = _map_held(res.get("held"))  # rank 0's copy of the held rows; its name goes
+        held = _map_held(res.get("held"))  # 映射 rank 0 拷贝的 held 行块；其名称随即 unlink
         map_s = time.time() - t0
         if res.get("nonfinite"):
             self._nan(res, inf)
         before = int(self.algo.clocks.decisions)
         self.net_inf.load_state_dict({k: torch.from_numpy(v) for k, v in res["net"].items()})
+        self.net_inf.refresh_serve_cache()
         self.version += 1
         self.algo = A.AlgoState.from_dict(res["algo"])
         t1 = time.time()
         self._land_held(held, res.get("held"), inf)
-        inf["ast"]["held_land_s"] = map_s + (time.time() - t1)  # the learner's time on them
+        inf["ast"]["held_land_s"] = map_s + (time.time() - t1)  # Learner 落地 held 行的耗时
         self._log(inf, res)
         self._save_due(before, int(self.algo.clocks.decisions))
         return True
@@ -2564,8 +2711,8 @@ class Learner:
     def _land_held(
         self, ch: ShmChunk | None, held: Mapping[str, Any] | None, inf: Mapping[str, Any]
     ) -> None:
-        """Make the update's held rows the held rows, pointing at rank 0's copy of
-        them (`ch`: rows `held["pos"]` of the update's block, in that order)."""
+        """将本次更新保留的 held 行设为当前 held 行，指向 rank 0 的拷贝块
+        （`ch`：按顺序对应本次更新行块中的 `held["pos"]` 行）。"""
         self.held = Held()
         if ch is not None:
             assert held is not None
@@ -2578,7 +2725,7 @@ class Learner:
                 f"rank 0 copied {len(got)} held rows, the hold-back keeps {len(hold)}"
             )
 
-    # ── states ───────────────────────────────────────────────────────────
+    # ── 状态保存（States） ───────────────────────────────────────────────
 
     def _save_due(self, before: int, after: int) -> None:
         cfg = self.cfg
@@ -2607,8 +2754,8 @@ class Learner:
         slim: bool = False,
         pins: Sequence[str] = (),
     ) -> list[str]:
-        """Have rank 0 write the states asked for. They leave out the held rows'
-        inputs: a resume drops every held row (`HoldBack.resume`)."""
+        """指令 rank 0 写出所请求的各类状态文件。状态中不包含 held 行的输入数据：
+        因为 resume 时会丢弃所有 held 行（`HoldBack.resume`）。"""
         job: dict[str, Any] = {
             "state": state,
             "full": full,
@@ -2626,7 +2773,7 @@ class Learner:
             print(f"[e2e] saved {', '.join(os.path.basename(p) for p in written)}", flush=True)
         return written
 
-    # ── stops, guards, logs ──────────────────────────────────────────────
+    # ── 停机、安全守卫与日志 ─────────────────────────────────────────────
 
     def _stop_wanted(self, *, every_s: float = 1.0) -> bool:
         now = time.time()
@@ -2651,8 +2798,8 @@ class Learner:
         raise NanStop(json.dumps(rec))
 
     def _f9_note(self, e: dict[str, Any], hung: bool) -> dict[str, Any]:
-        """Append a segment with F9 hits to `ops/f9_hits.jsonl`: seed, cell and the first
-        violation texts replay it. `dropped` says it was a hung segment (`_f9_hung`)."""
+        """将触发 F9 命中的 segment 追加写入 `ops/f9_hits.jsonl`：记录 seed、cell 及
+        首批违规文本以便复现。`dropped` 标明其是否属于卡死 segment（`_f9_hung`）。"""
         rec = {
             "time": time.time(),
             "it": int(self.n_dispatched),
@@ -2669,7 +2816,7 @@ class Learner:
             p.parent.mkdir(parents=True, exist_ok=True)
             with open(p, "a", encoding="utf-8") as f:
                 f.write(json.dumps(_jsonable(rec)) + "\n")
-        except OSError as ex:  # a full disk must not hide the hit: the alarm still carries it
+        except OSError as ex:  # 磁盘满不得掩盖 F9 命中：告警文件中仍会携带该信息
             print(f"[learner] f9_hits.jsonl not written: {ex}", flush=True)
         return rec
 
@@ -2698,7 +2845,7 @@ class Learner:
             return float(x) if isinstance(x, (int, float)) and math.isfinite(x) else nan
 
         row = {
-            # ── the ops contract's fields (ops_contract.STATS_FIELDS) ──
+            # ── ops contract 规范字段（ops_contract.STATS_FIELDS） ──
             "it": int(self.algo.clocks.it),
             "decisions": int(self.algo.clocks.decisions),
             "time": now,
@@ -2746,9 +2893,9 @@ class Learner:
             "wheel_mismatch": cst.get("wheel_mismatch"),
             "source_mismatch": cst.get("source_mismatch"),
             "stamps": dict(self.stamps),
-            # ── the update ──
+            # ── 更新阶段统计 ──
             "update": {k: v for k, v in ust.items() if k not in _ROW_UPDATE_KEYS},
-            # ── collection ──
+            # ── 采集阶段统计 ──
             "collection": cst["collection"],
             "sampler_seed": cst["sampler_seed"],
             "runs_done": self.runs_done,
@@ -2784,16 +2931,16 @@ class Learner:
             "totals": dict(self.totals),
             "workers": self.workers_stats if self.workers_stats else None,
         }
-        # GH #1197: the same per character (a one-character lane has one entry), and
-        # an all-character lane's scheduled non-Ironclad share (`mix.mix_share`).
+        # GH #1197：按角色细分的同类指标（单角色 lane 只有一条记录），以及全角色 lane
+        # 当前调度下的非 Ironclad 占比（`mix.mix_share`）。
         row["by_char"] = by_char_row(
             cst["run_ends"], default=self.cfg.character, rows_char=cst["rows_char"], update=ust
         )
-        if self.cfg.forced:  # GH #1541: the forced runs' outcomes, per card
+        if self.cfg.forced:  # GH #1541：按卡牌统计强制卡组 run 的结果
             from .forced import forced_stats
 
             row["forced"] = forced_stats(cst["run_ends"])
-        if self.cfg.human:  # the human-start runs' outcomes, per start act
+        if self.cfg.human:  # 按起始 Act 统计人类开局 run 的结果
             from .human import human_stats
 
             row["human"] = human_stats(cst["run_ends"])
@@ -2802,8 +2949,8 @@ class Learner:
 
             row["mix_share"] = mix_share(row["decisions"], MixCfg.from_dict(self.cfg.mix))
         if cst.get("distill") is not None:
-            # GH #1197 "acting": the serving-time teacher and the workers' shadows (the
-            # segments' `distill/*` counters arrive with their end records).
+            # GH #1197 "acting"：推理时蒸馏 teacher 与 worker 侧 shadow 环境的统计
+            # （各 segment 的 `distill/*` 计数器随其结束记录到达）。
             sc = cst["segment_counts"]
             d = dict(cst["distill"])
             d.update(
@@ -2886,7 +3033,7 @@ class Learner:
             self._t_evals = now
             self._evals_tick()
 
-    # ── evals (ops contract item 8) ──────────────────────────────────────
+    # ── 评测调度（ops contract 第 8 条） ─────────────────────────────────
 
     def _evals_tick(self) -> None:
         sd, cfg = self.sd, self.cfg
@@ -2923,7 +3070,7 @@ class Learner:
         src = reqs[0]
         dst = running / src.name
         try:
-            src.rename(dst)  # the claim
+            src.rename(dst)  # 原子认领该评测请求
         except OSError:
             return
         req = OC.read_json(dst) or {}
@@ -2949,9 +3096,9 @@ class Learner:
         else:
             cmd = eval_argv(cfg.eval_cmd.format(**fields), nice)
         if out.is_dir():
-            (out / "result.json").unlink(missing_ok=True)  # a rerun files only its own result
+            (out / "result.json").unlink(missing_ok=True)  # 重跑时仅保留本次产出的结果
         log = open(str(out) + ".log", "a", encoding="utf-8")
-        env = {**os.environ, **OC.WORKER_THREAD_ENV}  # an eval is a worker too
+        env = {**os.environ, **OC.WORKER_THREAD_ENV}  # 评测进程同样按 worker 限制线程数
         p = subprocess.Popen(
             cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env
         )
@@ -2973,7 +3120,7 @@ class Learner:
                 path.rename(q / path.name)
             del self.evals[rid]
 
-    # ── the learning check (plan §7) ─────────────────────────────────────
+    # ── 学习检查（Learning Check，plan §7） ──────────────────────────────
 
     def learning_check(self) -> dict[str, Any]:
         cfg = self.cfg
@@ -2985,7 +3132,7 @@ class Learner:
                 rows = [json.loads(x) for x in f if x.strip()]
         ev_stat = lc_combat_ev(rows)
         ev = ev_stat["median"]
-        # A NaN a rollback discarded still fails the check: read the parked rows too.
+        # 回滚丢弃过的 NaN 仍须导致检查不通过：因此也一并检查归档的 orphan 行。
         po = self.sd.p(OC.STATS_ORPHAN)
         parked = []
         if po.exists():
@@ -3003,7 +3150,7 @@ class Learner:
             "last_mean": float(np.mean(last)) if last else math.nan,
             "gain": gain,
             "margin": cfg.lc_margin,
-            "ev_combat": ev,  # the gated statistic: lc_combat_ev's median
+            "ev_combat": ev,  # 门控统计量：lc_combat_ev 的中位数
             "ev_combat_rows": ev_stat["rows"],
             "ev_combat_last5": ev_stat["last5_mean"],
             "ev_min": cfg.lc_ev,
@@ -3013,10 +3160,10 @@ class Learner:
             "stamps": self.stamps,
         }
 
-    # ── the main loop ────────────────────────────────────────────────────
+    # ── 主训练循环 ───────────────────────────────────────────────────────
 
     def _limit(self) -> str:
-        """Why the run ends now ("" = it goes on)."""
+        """返回当前应结束运行的原因（"" 表示继续运行）。"""
         cfg = self.cfg
         if self.algo.clocks.decisions >= self.algo.cfg.budget_decisions:
             return "budget"
@@ -3027,8 +3174,8 @@ class Learner:
         return ""
 
     def _check_batch(self, cst: dict[str, Any]) -> None:
-        """Refuse a collection that a worker on another wheel or source took part in
-        (its messages' stamps or its segment ends): ALARM before the batch trains."""
+        """拒绝由其他 wheel 或源码版本的 worker 参与采集的批次（检查其消息 stamps 或
+        segment 结束记录）：在该批次进入训练前触发 ALARM。"""
         wheel, src = self._worker_mismatch(cst["ends"] + cst["bad_stamps"])
         cst["wheel_mismatch"], cst["source_mismatch"] = wheel, src
         if wheel:
@@ -3037,7 +3184,7 @@ class Learner:
             self._guard("SOURCE_MISMATCH", src)
 
     def train(self) -> str:
-        """Run until the budget, a limit or a stop; returns why it ended."""
+        """持续运行直至耗尽预算、触发上限或收到停止信号；返回结束原因。"""
         cfg = self.cfg
         rec = _jsonable(
             asdict(cfg)
@@ -3045,8 +3192,8 @@ class Learner:
                 "stamps": self.stamps,
                 "resumed_from": self.resumed_from,
                 "teachers": self.teacher_provenance(),
-                # The distillation teacher (never a stamp: `stamps.teacher` is the combat
-                # teacher's, which the restart rule checks).
+                # 蒸馏 teacher 配置（不写入 stamps：`stamps.teacher` 专指重启规则校验的
+                # combat teacher）。
                 "distill": {
                     k: v for k, v in self.algo.cfg.to_dict().items() if k.startswith("distill_")
                 },
@@ -3054,7 +3201,7 @@ class Learner:
         )
         OC.atomic_write_text(self.sd.p("cfg.json"), json.dumps(rec, indent=1) + "\n")
         old = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
-        with contextlib.suppress(ValueError):  # not the main thread (tests)
+        with contextlib.suppress(ValueError):  # 非主线程时忽略（如单元测试）
             for s in old:
                 signal.signal(s, self._on_signal)
         self.start()
@@ -3062,7 +3209,7 @@ class Learner:
         why = ""
         gc_was = gc.isenabled()
         if cfg.manual_gc:
-            gc.disable()  # `_collect_garbage` runs it, once an iteration
+            gc.disable()  # 改为每迭代由 `_collect_garbage` 手动触发
         try:
             while not why:
                 why = self._limit()
@@ -3072,18 +3219,17 @@ class Learner:
                 if cst is None:
                     break
                 self._check_batch(cst)
-                # Cut before waiting on the update: the cut reads only the segments,
-                # which the update's landing leaves alone, so its time hides under the
-                # update's instead of adding to the iteration (#1550).
+                # 在等待更新完成之前先做切分：切分仅读取 segments，不受更新落地影响，
+                # 因此切分耗时被隐藏在更新等待时间内，不额外增加迭代总时长（#1550）。
                 tc = time.time()
                 cut = self.cut()
                 cut[3]["cut_early_s"] = time.time() - tc
-                self._pack_done(block=True)  # the last cut's update, if not yet submitted
+                self._pack_done(block=True)  # 若上次切分的更新尚未提交，等待并提交之
                 if self.inflight is not None:
                     self._poll(block=True)
                 self.dispatch(cst, cut)
-                # Its rows would otherwise keep their update's row block mapped until the
-                # next cut, past the update's landing.
+                # 及时释放 cut 引用：否则其引用的行会让本次更新的共享内存块一直保持映射，
+                # 直到下一次切分（晚于更新落地）。
                 del cut
                 if cfg.manual_gc:
                     self._collect_garbage()
@@ -3121,23 +3267,23 @@ class Learner:
         return why
 
 
-# ── held rows in a state ─────────────────────────────────────────────────
+# ── 状态中的 held 行与统计工具 ──────────────────────────────────────────
 
 
-#: Update statistics a stats row carries elsewhere (`kl`, `entropy`, `by_char`).
+#: stats 行中已放到其他字段（`kl`、`entropy`、`by_char`）的更新统计键。
 _ROW_UPDATE_KEYS = ("kl_t", "ent_norm_t", "ent_norm_ct", "kl_ct", "vloss_c")
-#: The acts a run's per-character boss and death counts cover.
+#: 按角色统计 boss 胜率与死亡分布时覆盖的 Act 编号。
 ACTS = (1, 2, 3)
 
 
-#: The option kinds `_kind_stats` counts: POTION_TARGET (GH #1604), the potion popup's
-#: USE_POTION_OOC and DISCARD_POTION (GH #1606).
+#: `_kind_stats` 统计的选项类型：POTION_TARGET（GH #1604），以及药水弹窗的
+#: USE_POTION_OOC 与 DISCARD_POTION（GH #1606）。
 KIND_STATS: Final = {"potion_target": 5, "use_potion_ooc": 54, "discard_potion": 55}
 
 
 def _kind_stats(rb: Any, metas: np.ndarray, acts: np.ndarray, out: Counter) -> None:
-    """Count, over a round's live rows, those offering each `KIND_STATS` kind
-    (`<name>_offered`) and those choosing it (`<name>_chosen`)."""
+    """在一轮的有效（live）行中，统计提供各 `KIND_STATS` 选项的行数（`<name>_offered`）
+    以及选中它们的行数（`<name>_chosen`）。"""
     live = metas[:, MC["boot"]] == 0
     nc = np.asarray(rb["n_classes"], np.int64)
     kinds = np.asarray(rb["cls_kind"], np.int64)
@@ -3156,14 +3302,14 @@ def _ratio(k: float, n: float) -> float:
 
 
 def run_char_stats(ends: Sequence[Mapping[str, Any]]) -> dict[str, float]:
-    """One character's run results from its counted runs' end records (GH #1197).
+    """根据单个角色计入统计的 run 结束记录汇总其对局结果（GH #1197）。
 
-    Per act k, `boss_win_act<k>` is boss fights won / fought. The env counts boss
-    fights per run, not per act (`fights/boss`, `fights_won/boss`), so a run that
-    ended in act k fought and beat one boss in each earlier act, and the rest of its
-    boss fights are act k's (two in act 3, the double boss). `deaths_act<k>` is the
-    share of runs lost in act k (a capped run is a loss, not a death);
-    `elite_win` is elite fights won / fought. A rate with no fight or run is NaN."""
+    对每个 Act k，`boss_win_act<k>` 为该 Act 的 boss 胜率（胜场 / 场次）。由于环境按
+    整局 run 而非按 Act 统计 boss 战（`fights/boss`、`fights_won/boss`），在 Act k
+    结束的 run 必然在前 k - 1 个 Act 各打赢了一场 boss，其余 boss 战均归属 Act k
+    （Act 3 有两场，即双 boss）。`deaths_act<k>` 为在 Act k 阵亡的 run 占比（触及上限的
+    capped run 算败局但不算阵亡）；`elite_win` 为精英战胜率（胜场 / 场次）。无对应战斗
+    或 run 时比率记为 NaN。"""
     n = len(ends)
     fought = Counter()
     won = Counter()
@@ -3171,7 +3317,7 @@ def run_char_stats(ends: Sequence[Mapping[str, Any]]) -> dict[str, float]:
     elite = [0, 0]
     for e in ends:
         c = e.get("counts") or {}
-        act = min(int(e.get("act") or 0), ACTS[-1])  # past act 3 (none in v0.111.0): act 3's
+        act = min(int(e.get("act") or 0), ACTS[-1])  # 超出 Act 3（v0.111.0 中不存在）：归入 Act 3
         bf, bw = int(c.get("fights/boss", 0)), int(c.get("fights_won/boss", 0))
         for k in ACTS:
             if k < act:
@@ -3206,11 +3352,10 @@ def by_char_row(
     rows_char: Mapping[str, int],
     update: Mapping[str, Any],
 ) -> dict[str, dict[str, Any]]:
-    """A stats row's `by_char` (GH #1197): per character, `run_char_stats` of the
-    iteration's counted runs (an end record without a `character` is `default`'s),
-    `share` of the collected policy rows, and the update's normalised `entropy` and
-    `kl` per decision type and value loss `vloss` on that character's rows. A
-    character with rows or runs this iteration has an entry."""
+    """构造 stats 行的 `by_char` 字段（GH #1197）：按角色汇总本迭代计入统计的 run 的
+    `run_char_stats`（未注明 `character` 的结束记录归入 `default`）、该角色在采集策略行
+    中的占比 `share`，以及更新阶段在该角色行上按决策类型统计的归一化 `entropy`、`kl` 和
+    value loss `vloss`。本迭代有对应行或 run 的角色都会生成一条记录。"""
     by: dict[str, list[Mapping[str, Any]]] = {}
     for e in run_ends:
         by.setdefault(str(e.get("character") or default), []).append(e)
@@ -3232,18 +3377,15 @@ def by_char_row(
 
 
 def park_orphan_stats(stats: Path, orphan: Path, it: int) -> int:
-    """Move the rows of `stats` past iteration `it` (and a torn line) to `orphan`.
+    """将 `stats` 中迭代号大于 `it` 的行（以及末尾截断行）移至 `orphan`。
 
-    A stats row is written after its update and before that update's state, and
-    state.pt only every `state_every` decisions (5M at launch: ~38 iterations of
-    131,072 decisions), so a kill or a rollback leaves the rows of every
-    iteration after the state it resumes from, up to ~38, which the resumed lane
-    writes again with the same `it`. Every window rule on the rows (the driver's
-    CAPS, E1_REVERT and HELD_ROW_LEAK, the learning check, the pre-flight counts)
-    would read those twice. After this the file's `it` is unique and increasing.
-    The parked rows are appended to `orphan` (fsynced) before `stats` is
-    rewritten, so a kill in between duplicates rows there, never loses one.
-    Returns how many rows moved."""
+    每条 stats 行在更新完成后、状态写出前追加写入，而 state.pt 每 `state_every` 条决策
+    才保存一次（启动时为 5M，即 ~38 次 131,072 决策的迭代），因此进程被强杀或回滚后，
+    resume 所用状态之后的迭代（最多 ~38 次）仍会留在 stats 中，恢复后又会以相同 `it`
+    重新写入。所有基于行窗口的规则（driver 的 CAPS、E1_REVERT、HELD_ROW_LEAK，以及
+    learning_check 和 pre-flight 计数）都会重复读取这些行。调用本函数后，文件内的 `it`
+    严格唯一且递增。被移出的行会先追加写入 `orphan` 并执行 fsync，再原子覆写 `stats`，
+    因此即使中途被强杀也只会造成 orphan 中重复，绝不丢失记录。返回移动的行数。"""
     if not stats.is_file():
         return 0
     keep: list[str] = []
@@ -3253,7 +3395,7 @@ def park_orphan_stats(stats: Path, orphan: Path, it: int) -> int:
             continue
         try:
             row = json.loads(line)
-        except ValueError:  # a torn last line: the next append would extend it
+        except ValueError:  # 截断的末行：下次追加会拼接到它后面
             park.append(line)
             continue
         n = row.get("it") if isinstance(row, dict) else None
@@ -3270,20 +3412,19 @@ def park_orphan_stats(stats: Path, orphan: Path, it: int) -> int:
 
 
 def lost_runs(algo: A.AlgoState) -> list[int]:
-    """The runs of every held row: at a resume all of them, since the open segments
-    die with the old session's workers and their uids never recur."""
+    """返回所有 held 行所属的 run 列表：resume 时即全部 run，因为未结束的 segment 会随
+    旧会话的 worker 一起消失，且其 uid 不会再次出现。"""
     return sorted({int(x) for x in algo.hold.cols["run_uid"]}) if len(algo.hold) else []
 
 
-#: The most rows of a table the fill check reads (`fill_sample`).
+#: 填充校验单次读取的最大行数（`fill_sample`）。
 FILL_SAMPLE_ROWS = 65536
 
 
 def fill_sample(blk: Chunk) -> Mapping[str, np.ndarray]:
-    """The rows the fill check reads. A dense table goes whole (views of its block).
-    A compact one's dense matrices are built for the check, so it reads evenly spaced
-    rows, at most `FILL_SAMPLE_ROWS` (65,536 rows are ~2 GB dense); the check's
-    findings are ones that hold on any sample (`fillcheck`)."""
+    """提取供填充校验读取的行样本。稠密表直接返回整块视图；紧凑表需为校验构造稠密矩阵，
+    因此等间隔抽样至多 `FILL_SAMPLE_ROWS` 行（65,536 行转为稠密格式约 ~2 GB）；
+    校验检出的均为在任意样本上必然成立的问题（`fillcheck`）。"""
     if not C.is_compact(blk.rb):
         return blk.rb
     idx = np.arange(0, blk.n, max(1, -(-blk.n // FILL_SAMPLE_ROWS)), dtype=np.int64)
@@ -3291,9 +3432,9 @@ def fill_sample(blk: Chunk) -> Mapping[str, np.ndarray]:
 
 
 def held_from_state(h: dict[str, Any] | None, compact: bool | None = None) -> Held:
-    """The held rows' inputs a full state carries (`update.held_blob`), by ref.
-    `compact`: the row layout to hold them in (`Cfg.compact_rows`; None: as saved),
-    so a state saved with the other layout joins this start's rows."""
+    """按 ref 还原完整状态中携带的 held 行输入（`update.held_blob`）。
+    `compact` 指定目标行布局（`Cfg.compact_rows`；None 表示保持原布局），使以另一种
+    布局保存的状态能够与本次启动的行拼接。"""
     if not h:
         return Held()
     rb = {k: v.numpy() for k, v in h["rows"].items()}
@@ -3312,12 +3453,11 @@ def pack_rows(
     threads: int = 1,
     place: bool = False,
 ) -> tuple[shared_memory.SharedMemory, dict[str, Any], float]:
-    """The update's row block of a cut: the rows `src` (the joined table's, in its
-    order) copied into one `SharedMemory` block on `threads` threads, in the
-    table's order (`rowstore.gather_to_shm`) or, with `place`, chunk by chunk with
-    a row map (`rowstore.place_to_shm`, `Cfg.place_rows`); the table's values
-    written over theirs (`table_to_rows`), and the copy's wall time.
-    It only reads `src`'s chunks and `table`, so it runs in the cut's thread."""
+    """构建一次切分的更新行块：用 `threads` 个线程将 `src`（按拼接表顺序排列的行）拷贝进
+    单个 `SharedMemory` 块——按表顺序重排（`rowstore.gather_to_shm`），或当 `place` 为
+    True 时按 chunk 原样放置并附带行映射表（`rowstore.place_to_shm`、`Cfg.place_rows`）；
+    随后将拼接表的逐行字段覆写进去（`table_to_rows`），并返回共享内存对象、布局及拷贝
+    墙钟耗时。本函数仅读取 `src` 中的 chunk 和 `table`，因此可安全运行在切分后台线程中。"""
     t0 = time.time()
     shm, layout = (place_to_shm if place else gather_to_shm)(src, threads=threads)
     try:
@@ -3333,14 +3473,13 @@ def pack_rows(
 
 
 def table_to_rows(rb: dict[str, np.ndarray], table: Mapping[str, np.ndarray]) -> None:
-    """Write the joined table's per-row values into its row batch, in place. SCHEMA.md
-    revision 2 (section 9.1) took WP4a's flags: `bootstrap` marks a value-only
-    row, a cut's (stored again next iteration) or, with `done`, a practice
-    segment's end; `done` alone a terminal. A bootstrap row's reward is 0 (a
-    cut row's reward belongs to its next storing). The acting-time fields, the
-    run uid, `t` and the cell come from the table too; the ranks rebuild the
-    table themselves (`algo.join`) and train on its values."""
-    # A placed block (`rowstore.place_to_shm`): table row `i` is its row `at[i]`.
+    """将拼接表的逐行值原地写入行批次 `rb`。SCHEMA.md revision 2（section 9.1）采用了
+    WP4a 的标志位约定：`bootstrap` 标记仅含 value 的行，包括切分边界行（下一迭代会再次
+    入库）以及同时置位 `done` 的 practice segment 结束行；单独的 `done` 表示普通终止行。
+    bootstrap 行的 reward 为 0（切分边界行的 reward 归属其下次入库）。动作时字段、
+    run uid、`t` 及 cell 也均取自 `table`；各 rank 会自行重建表（`algo.join`）并基于
+    表中的值执行训练。"""
+    # 直接放置块（`rowstore.place_to_shm`）：表的第 `i` 行位于块内第 `at[i]` 行。
     at: Any = rb.get(ROW_OF, ...)
     if (len(rb["n_tok"]) if at is ... else len(at)) != len(table["ref"]):
         raise RuntimeError("the row batch and the table have different lengths")
@@ -3372,7 +3511,7 @@ def _jsonable(x: Any) -> Any:
     return x
 
 
-# ── CLI ──────────────────────────────────────────────────────────────────
+# ── 命令行接口（CLI） ────────────────────────────────────────────────────
 
 
 def _add_cfg_args(p: argparse.ArgumentParser) -> None:

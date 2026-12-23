@@ -636,6 +636,347 @@ pub fn tactical_live(snap: &Value, actions: &[Value], player: &Value) -> (Vec<f6
     (md, kill, hp_loss_live(snap, player))
 }
 
+/// Native twin of [`tactical_live`] + [`dies_before_acting`] reading
+/// [`sts2_wire::emit::CombatLive`] directly without cloning `snap` or
+/// round-tripping through JSON, returning `(max_damage, killable, hp_loss,
+/// dies_before_acting)`.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+pub(crate) fn tactical_live_native(
+    snap: &Value,
+    actions: &[Value],
+    player: &Value,
+    live: &sts2_wire::emit::CombatLive,
+    d_hand: &[Value],
+) -> (Vec<f64>, Vec<f64>, f64, Vec<f64>) {
+    let enemies = list_or_empty(snap, "enemies");
+    let n = enemies.len();
+    let hand = list_or_empty(snap, "hand");
+
+    // Bitmask of playable hand indices (fast path for hand <= 64, fallback Vec).
+    let mut playable_mask = 0u64;
+    let mut playable_hi: Vec<usize> = Vec::new();
+    for a in actions {
+        if get(a, "action").and_then(Value::as_str) == Some("play") {
+            if let Some(idx) = get(a, "card_index")
+                .and_then(py_int)
+                .and_then(|v| usize::try_from(v).ok())
+            {
+                if idx < 64 {
+                    playable_mask |= 1u64 << idx;
+                } else {
+                    playable_hi.push(idx);
+                }
+            }
+        }
+    }
+    let is_playable = |i: usize| {
+        if i < 64 {
+            (playable_mask & (1u64 << i)) != 0
+        } else {
+            playable_hi.contains(&i)
+        }
+    };
+
+    let p_snap = get(snap, "player");
+    let energy = int_or0(p_snap.and_then(|p| get(p, "energy"))).max(0);
+    let stars = int_or0(p_snap.and_then(|p| get(p, "stars"))).max(0);
+    let eu = usize::try_from(energy).unwrap_or(0);
+    let su = usize::try_from(stars).unwrap_or(0);
+
+    let mut fixed = vec![0.0f64; n];
+    let mut items: Vec<(usize, usize, Vec<f64>)> = Vec::new();
+    let mut xe: Vec<(Vec<f64>, Vec<f64>, Vec<Vec<f64>>)> = Vec::new();
+    let mut xs: Vec<(usize, Vec<f64>, Vec<f64>, Vec<Vec<f64>>)> = Vec::new();
+
+    let fill_map = |m: &std::collections::BTreeMap<usize, f64>, out: &mut [f64]| {
+        for (&j, &v) in m {
+            if j < n && v > 0.0 {
+                out[j] = v;
+            }
+        }
+    };
+
+    for (i, c) in hand.iter().enumerate() {
+        if !is_playable(i) {
+            continue;
+        }
+        let dmg_m = live.dmg.get(i);
+        let gen_o = live.gen.get(i).and_then(Option::as_ref);
+        let has_dmg = dmg_m.is_some_and(|m| !m.is_empty());
+        if !has_dmg && gen_o.is_none() {
+            continue;
+        }
+
+        let cost = int_or0(get(c, "cost")).max(0);
+        let star_cost = int_or0(d_hand.get(i).and_then(|dc| get(dc, "star_cost_live")));
+        let base_cost = int_or0(get(c, "base_cost"));
+
+        // Fast path: ordinary non-X card with no gen_live (common Ironclad case).
+        if base_cost >= 0 && star_cost >= 0 && gen_o.is_none() {
+            let mut row = vec![0.0f64; n];
+            let mut any_pos = false;
+            if let Some(m) = dmg_m {
+                for (&j, &(d, h)) in m {
+                    if j < n && d > 0 {
+                        let x = f64::from(d) * f64::from(h);
+                        if x > 0.0 {
+                            row[j] = x;
+                            any_pos = true;
+                        }
+                    }
+                }
+            }
+            if !any_pos {
+                continue;
+            }
+            if cost == 0 && star_cost == 0 {
+                for (a, b) in fixed.iter_mut().zip(&row) {
+                    *a += b;
+                }
+            } else if cost <= energy && star_cost <= stars {
+                items.push((
+                    usize::try_from(cost).unwrap_or(0),
+                    usize::try_from(star_cost).unwrap_or(0),
+                    row,
+                ));
+            }
+            continue;
+        }
+
+        let mut att = vec![0.0f64; n];
+        if let Some(m) = dmg_m {
+            for (&j, &(d, h)) in m {
+                if j < n && d > 0 {
+                    let x = f64::from(d) * f64::from(h);
+                    if x > 0.0 {
+                        att[j] = x;
+                    }
+                }
+            }
+        }
+        let mut flat = vec![0.0f64; n];
+        let mut per = vec![0.0f64; n];
+        let mut kill_row = vec![0.0f64; n];
+        let mut byx: Vec<Vec<f64>> = Vec::new();
+        if let Some(g) = gen_o {
+            fill_map(&g.flat, &mut flat);
+            fill_map(&g.per_energy, &mut per);
+            for &j in &g.kills {
+                if j < n && !get(&enemies[j], "is_dead").is_some_and(truthy) {
+                    let m = &enemies[j];
+                    let hp = get(m, "hp")
+                        .filter(|v| truthy(v))
+                        .map_or(0.0, |v| fnum(Some(v)));
+                    let bl = get(m, "block")
+                        .filter(|v| truthy(v))
+                        .map_or(0.0, |v| fnum(Some(v)));
+                    kill_row[j] = hp + bl;
+                }
+            }
+            if !g.by_x.is_empty() {
+                byx = g
+                    .by_x
+                    .iter()
+                    .map(|m| {
+                        let mut r = vec![0.0f64; n];
+                        fill_map(m, &mut r);
+                        r
+                    })
+                    .collect();
+            }
+        }
+        let any = |v: &[f64]| v.iter().any(|x| *x != 0.0);
+        if base_cost < 0 {
+            let pe: Vec<f64> = att.iter().zip(&per).map(|(a, b)| a + b).collect();
+            if any(&pe) || any(&flat) || byx.iter().any(|t| any(t)) {
+                xe.push((pe, flat, byx));
+            }
+            continue;
+        }
+        if star_cost < 0 {
+            let ps: Vec<f64> = if stars > 0 {
+                att.iter().map(|a| a / stars as f64).collect()
+            } else {
+                vec![0.0; n]
+            };
+            if cost <= energy && (any(&ps) || any(&flat) || byx.iter().any(|t| any(t))) {
+                xs.push((usize::try_from(cost).unwrap_or(0), ps, flat, byx));
+            }
+            continue;
+        }
+        let row: Vec<f64> = (0..n)
+            .map(|j| (att[j] + flat[j]).max(kill_row[j]))
+            .collect();
+        if !any(&row) {
+            continue;
+        }
+        let star_cost = star_cost.max(0);
+        if cost == 0 && star_cost == 0 {
+            for (a, b) in fixed.iter_mut().zip(&row) {
+                *a += b;
+            }
+        } else if cost <= energy && star_cost <= stars {
+            items.push((
+                usize::try_from(cost).unwrap_or(0),
+                usize::try_from(star_cost).unwrap_or(0),
+                row,
+            ));
+        }
+    }
+
+    let w = su + 1;
+    let mut md = Vec::with_capacity(n);
+    let mut dp = vec![0.0f64; (eu + 1) * w];
+    for j in 0..n {
+        dp.fill(0.0);
+        for (cost, star_cost, row) in &items {
+            let v = row[j];
+            if v <= 0.0 {
+                continue;
+            }
+            for e in (*cost..=eu).rev() {
+                for s in (*star_cost..=su).rev() {
+                    let t = dp[(e - cost) * w + s - star_cost] + v;
+                    if t > dp[e * w + s] {
+                        dp[e * w + s] = t;
+                    }
+                }
+            }
+        }
+        let mut best = dp[eu * w + su];
+        for (pe, flat, byx) in &xe {
+            let (p, b) = (pe[j], flat[j]);
+            let table = !byx.is_empty();
+            let at_x = |k: usize| byx.get(k).map_or(0.0, |r| r[j]);
+            let live_c = if table {
+                b > 0.0 || byx.iter().any(|r| r[j] > 0.0)
+            } else {
+                p > 0.0 || b > 0.0
+            };
+            if live_c {
+                for e in 0..=eu {
+                    let lin = if table {
+                        at_x(eu - e)
+                    } else {
+                        p * (eu - e) as f64
+                    };
+                    let cand = dp[e * w + su] + lin + b;
+                    if cand > best {
+                        best = cand;
+                    }
+                }
+            }
+        }
+        for (cost, ps, flat, byx) in &xs {
+            let (p, b) = (ps[j], flat[j]);
+            let table = !byx.is_empty();
+            let at_x = |k: usize| byx.get(k).map_or(0.0, |r| r[j]);
+            let live_c = if table {
+                b > 0.0 || byx.iter().any(|r| r[j] > 0.0)
+            } else {
+                p > 0.0 || b > 0.0
+            };
+            if live_c {
+                for s in 0..=su {
+                    let lin = if table {
+                        at_x(su - s)
+                    } else {
+                        p * (su - s) as f64
+                    };
+                    let cand = dp[(eu - cost) * w + s] + lin + b;
+                    if cand > best {
+                        best = cand;
+                    }
+                }
+            }
+        }
+        md.push(fixed[j] + best);
+    }
+
+    let kill = killable(snap, &md);
+
+    // `dies_before_acting` computed once and reused for `hp_loss_live` + `E_DIES_FIRST`.
+    let dies: Vec<f64> = enemies
+        .iter()
+        .enumerate()
+        .map(|(j, m)| {
+            let hp = get(m, "hp")
+                .filter(|v| truthy(v))
+                .map_or(0.0, |v| fnum(Some(v)));
+            let flagged = live.end.dies.contains(&j);
+            f64::from(u8::from(
+                flagged && !get(m, "is_dead").is_some_and(truthy) && hp > 0.0,
+            ))
+        })
+        .collect();
+
+    let num = |v: Option<&Value>| v.filter(|v| truthy(v)).map_or(0.0, |v| fnum(Some(v)));
+    let mut block = num(p_snap.and_then(|p| get(p, "block"))) + f64::from(live.end.block);
+    let mut osty = ally_hp_of(player);
+    let powers = list_or_empty(snap, "powers");
+    let mut buffer = f64::from(live.end.buffer);
+    let intangible = power_amount(powers, "INTANGIBLE") > 0.0;
+    let rod = relic_index(snap, "TUNGSTEN_ROD");
+    let rem_at = relic_index(snap, "BEATING_REMNANT");
+    let mut left = match (live.end.remnant, rem_at) {
+        (Some(v), Some(_)) => Some(f64::from(v)),
+        _ => None,
+    };
+    let rod_first = rod.is_some_and(|r| rem_at.is_none_or(|m| r < m));
+    let mut loss = f64::from(live.end.self_loss);
+    for (j, m) in enemies.iter().enumerate() {
+        if get(m, "is_dead").is_some_and(truthy) || dies[j] != 0.0 {
+            continue;
+        }
+        for i in list_or_empty(m, "intents") {
+            if !matches!(
+                get(i, "kind").and_then(Value::as_str),
+                Some("Attack" | "DeathBlow")
+            ) {
+                continue;
+            }
+            let eff = get(i, "effective_amount").or_else(|| get(i, "amount"));
+            let dmg = eff.filter(|v| truthy(v)).map_or(0.0, |v| fnum(Some(v)));
+            #[allow(clippy::cast_possible_truncation)]
+            let times = get(i, "times")
+                .filter(|v| truthy(v))
+                .map_or(1, |v| fnum(Some(v)) as i64);
+            for _ in 0..times {
+                let blk = block.min(dmg);
+                block -= blk;
+                let mut unblk = dmg - blk;
+                if osty > 0.0 {
+                    let soaked = unblk.min(osty);
+                    osty -= soaked;
+                    unblk -= soaked;
+                }
+                if intangible && unblk >= 1.0 {
+                    unblk = 1.0;
+                }
+                if rod_first {
+                    unblk = (unblk - 1.0).max(0.0);
+                }
+                if let Some(lim) = left {
+                    unblk = unblk.min(lim);
+                }
+                if rod.is_some() && !rod_first {
+                    unblk = (unblk - 1.0).max(0.0);
+                }
+                if buffer > 0.0 && unblk > 0.0 {
+                    unblk = 0.0;
+                    buffer -= 1.0;
+                }
+                if let Some(lim) = left.as_mut() {
+                    *lim = (*lim - unblk).max(0.0);
+                }
+                loss += unblk;
+            }
+        }
+    }
+
+    (md, kill, loss, dies)
+}
+
 /// Per enemy, 1.0 if it is alive and `md` reaches its HP + block.
 fn killable(snap: &Value, md: &[f64]) -> Vec<f64> {
     list_or_empty(snap, "enemies")

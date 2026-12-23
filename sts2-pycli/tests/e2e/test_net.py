@@ -1438,3 +1438,233 @@ def test_compiled_policy_matches_eager():
         for path in (pol, fwd_logits):
             xb = N.precision_gap(net, b, bf16_policy=path)
             assert xb["p99_abs_dlogp"] < 0.05 and xb["mean_kl"] < 1e-3, xb
+
+
+# ── G1 逐维门控 + QK-Norm + 循环深度潜空间思考 ──────────────────────────────
+
+
+def _gated_recurrent_cfg(**kw):
+    base = {
+        "dim": 64,
+        "n_heads": 4,
+        "ffn": 128,
+        "num_hidden": 64,
+        "head_hidden": 64,
+        "value_layers": 1,
+        "qk_norm": True,
+        "attn_gate": True,
+        "n_think": 4,
+        "n_prelude": 2,
+        "n_core": 2,
+        "n_coda": 2,
+        "train_loops_min": 1,
+        "train_loops_max": 4,
+        "eval_loops": 4,
+    }
+    base.update(kw)
+    return N.NetConfig(**base)
+
+
+def test_gated_qk_norm_block_query_paths_match():
+    torch.manual_seed(7)
+    blk = N.Block(64, 4, 128, qk_norm=True, attn_gate=True).eval()
+    x = torch.randn(3, 9, 64)
+    pad = torch.tensor(
+        [
+            [False, False, False, False, False, True, True, True, True],
+            [False, False, False, False, False, False, False, False, True],
+            [False, False, False, False, False, False, False, False, False],
+        ]
+    )
+    keep = (~pad)[:, None, None, :]
+    with torch.no_grad():
+        full = blk(x, keep)
+        first = blk.forward_first(x, keep)
+        torch.testing.assert_close(first, full[:, 0], rtol=0, atol=1e-5)
+
+        lens = (~pad).sum(dim=1).to(torch.int32)
+        cu = torch.cat([torch.zeros(1, dtype=torch.int32), lens.cumsum(0)])
+        xp = x[~pad]
+        n = int(xp.shape[0])
+        ml = int(lens.max())
+        at = cu[:-1].long()
+        packed = blk.forward_packed(xp, N.Varlen(cu, cu, ml, ml, n, n, "pad"))
+        one = torch.arange(len(lens) + 1, dtype=torch.int32)
+        queried = blk.forward_query(xp, at, N.Varlen(one, cu, 1, ml, len(lens), n, "pad"))
+        torch.testing.assert_close(packed[at], full[:, 0], rtol=0, atol=1e-5)
+        torch.testing.assert_close(queried, full[:, 0], rtol=0, atol=1e-5)
+
+    # QK-Norm must preserve autocast dtype so CUDA Varlen activates FlashAttention
+    q_bf = torch.randn(4, 4, 16, dtype=torch.bfloat16)
+    k_bf = torch.randn(4, 4, 16, dtype=torch.bfloat16)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        qn, kn = blk._apply_qk_norm(q_bf, k_bf)
+    assert qn.dtype == torch.bfloat16 and kn.dtype == torch.bfloat16
+
+
+def test_gated_recurrent_packed_matches_padded_and_eval_loops(monkeypatch):
+    cfg = _gated_recurrent_cfg()
+    net = _loud_heads(N.E2ENet(cfg, seed=11)).eval()
+    rb = _rows(12, seed=42, ppool=True)
+    # 1. Deterministic per-row hash loops (1..4): padded == packed
+    _assert_packed_matches(net, rb, bf16=False, atol=1e-4)
+    # 2. Fixed loops (e.g. eval_loops=4 and test-time scaling 6): padded == packed
+    for k in (1, 4, 6):
+        net.fixed_loops = k
+        _assert_packed_matches(net, rb, bf16=False, atol=1e-4)
+    net.fixed_loops = None
+    # 3. act_greedy uses eval_loops (or STS2_E2E_EVAL_LOOPS) and restores fixed_loops
+    b = N.to_batch(rb, "cpu")
+    g4 = net.act_greedy(b, bf16=False)
+    assert net.fixed_loops is None
+    net.fixed_loops = 4
+    torch.testing.assert_close(g4, net.policy(b, bf16=False)[: b.n_real].argmax(-1))
+    net.fixed_loops = None
+    monkeypatch.setenv("STS2_E2E_EVAL_LOOPS", "6")
+    g6 = net.act_greedy(b, bf16=False)
+    assert net.fixed_loops is None
+    net.fixed_loops = 6
+    torch.testing.assert_close(g6, net.policy(b, bf16=False)[: b.n_real].argmax(-1))
+
+
+def test_gated_recurrent_gradients_and_param_breakdown():
+    cfg = _gated_recurrent_cfg()
+    net = _loud_heads(N.E2ENet(cfg, seed=3)).train()
+    bd = N.param_breakdown(net)
+    assert bd["total"] == N.n_params(net)
+    rb = _rows(16, seed=99, ppool=True)
+    b = N.to_batch(rb, "cpu")
+    out = net(b, bf16=False)
+    loss = out.logits[b.opt_mask].square().mean() + out.value.square().mean()
+    net.zero_grad(set_to_none=True)
+    loss.backward()
+    grads_padded = {
+        name: p.grad.detach().clone() for name, p in net.named_parameters() if p.grad is not None
+    }
+    for name in (
+        "think_emb",
+        "core_adapter.weight",
+        "core_s_norm.weight",
+        "core_x0_norm.weight",
+        "blocks.0.q_norm.weight",
+        "blocks.0.k_norm.weight",
+        "blocks.0.gate.weight",
+        "core_blocks.0.gate.weight",
+        "coda_blocks.0.gate.weight",
+        "value.blocks.0.gate.weight",
+    ):
+        p = dict(net.named_parameters())[name]
+        assert p.grad is not None and float(p.grad.abs().sum()) > 0.0, name
+
+    # Prefix-shrinking packed forward + backward must match padded reference exactly
+    pb = N.to_packed(rb, "cpu")
+    net.zero_grad(set_to_none=True)
+    out_p = net.forward_packed(pb, bf16=False)
+    opt_valid = torch.isfinite(out_p.logits)
+    loss_p = out_p.logits[opt_valid].square().mean() + out_p.value.square().mean()
+    loss_p.backward()
+    for name, g_pad in grads_padded.items():
+        p = dict(net.named_parameters())[name]
+        assert p.grad is not None, name
+        torch.testing.assert_close(p.grad, g_pad, rtol=1e-4, atol=1e-4)
+
+    # Also verify non-1 min loops (train_loops_min=2..4) and tiny 1-row batch edge cases
+    for lo, hi, n_rows in ((2, 4, 10), (1, 4, 1), (1, 4, 3)):
+        net_e = _loud_heads(
+            N.E2ENet(_gated_recurrent_cfg(train_loops_min=lo, train_loops_max=hi), seed=19)
+        ).eval()
+        _assert_packed_matches(
+            net_e, _rows(n_rows, seed=31 + n_rows, ppool=True), bf16=False, atol=1e-4
+        )
+
+
+def test_gated_recurrent_checkpoint_roundtrip(tmp_path):
+    cfg = _gated_recurrent_cfg()
+    net = _loud_heads(N.E2ENet(cfg, seed=5)).eval()
+    ckpt = tmp_path / "gr.pt"
+    N.save_checkpoint(ckpt, net)
+    net2, _ = N.load_checkpoint(ckpt)
+    net2.eval()
+    assert net2.cfg == cfg
+    b = N.to_batch(_rows(8, seed=7, ppool=True), "cpu")
+    with torch.no_grad():
+        o1, o2 = net(b, bf16=False), net2(b, bf16=False)
+    torch.testing.assert_close(o1.logits[b.opt_mask], o2.logits[b.opt_mask], rtol=0, atol=0)
+    torch.testing.assert_close(o1.value, o2.value, rtol=0, atol=0)
+
+
+def test_policy_packed_eval_fast_matches_padded_recurrent(monkeypatch):
+    """CPU eval fast paths (per-row unmasked SDPA, query-only last block, zero-prior
+    NumStem skip, contiguous core_adapter, head-split & kind LUT) must match padded
+    reference within FP32 tolerance across flat/recurrent, B=1/B=6, all-combat,
+    all-OOC, mixed, zero/non-zero prior, and STS2_E2E_EVAL_LOOPS overrides."""
+    for cfg in (N.NetConfig(dim=64, n_layers=2, n_heads=4, ffn=128), _gated_recurrent_cfg()):
+        net = _loud_heads(N.E2ENet(cfg, seed=23)).eval()
+        net.refresh_serve_cache()
+        assert net._serve_num_w_noprior is not None
+        assert net._serve_kind_combat_lut is not None
+        assert net._serve_kind_ooc_lut is not None
+        if cfg.n_core > 0:
+            assert net._serve_core_s_w is not None and net._serve_core_x0_w is not None
+
+        for seed, n_rows in ((11, 1), (12, 6)):
+            rb = _rows(n_rows, seed=seed, ppool=True)
+            for combat_mode in ("mixed", "all_combat", "all_ooc"):
+                rb_c = {k: v.copy() for k, v in rb.items()}
+                if combat_mode == "all_combat":
+                    rb_c["is_combat"][:] = True
+                elif combat_mode == "all_ooc":
+                    rb_c["is_combat"][:] = False
+                b = N.to_batch(rb_c, "cpu")
+                pb = N.to_packed(rb_c, "cpu", policy_only=True)
+                with torch.inference_mode():
+                    z_pad = net.policy(b, bf16=False)[: b.n_real]
+                    z_pck = net.policy_packed(pb, bf16=False, query_last=True)[: pb.n_real]
+                mask = b.opt_mask[: b.n_real]
+                torch.testing.assert_close(z_pck[mask], z_pad[mask], rtol=1e-4, atol=1e-4)
+                assert torch.isneginf(z_pck[~mask]).all()
+
+        # Verify STS2_E2E_EVAL_LOOPS override is honored by act_greedy_packed & StudentPolicy.act
+        rb_m = _rows(5, seed=31, ppool=True)
+        pol = N.StudentPolicy(net, device="cpu")
+        for loops in ("2", "3"):
+            monkeypatch.setenv("STS2_E2E_EVAL_LOOPS", loops)
+            b_m = N.to_batch(rb_m, "cpu")
+            pb_m = N.to_packed(rb_m, "cpu", policy_only=True)
+            want = net.act_greedy(b_m, bf16=False).tolist()
+            got_p = net.act_greedy_packed(pb_m, bf16=False).tolist()
+            assert got_p == want and pol.act(rb_m) == want
+
+        # Non-zero prior invalidates zero-prior cache cleanly and still matches padded
+        prior_tbl = np.zeros((N.layout().vocab_rows, C.N_PRIOR), np.float32)
+        prior_tbl[1:16, :] = 0.25
+        net.set_prior(prior_tbl)
+        assert net._serve_num_w_noprior is None
+        net.refresh_serve_cache()
+        assert net._serve_num_w_noprior is None
+        b_p = N.to_batch(rb_m, "cpu")
+        pb_p = N.to_packed(rb_m, "cpu", policy_only=True)
+        with torch.inference_mode():
+            zp1 = net.policy(b_p, bf16=False)[: b_p.n_real]
+            zp2 = net.policy_packed(pb_p, bf16=False)[: pb_p.n_real]
+        m_p = b_p.opt_mask[: b_p.n_real]
+        torch.testing.assert_close(zp2[m_p], zp1[m_p], rtol=1e-4, atol=1e-4)
+
+        # load_state_dict in eval mode also clears stale serving caches
+        net.refresh_serve_cache()
+        assert net._serve_kind_combat_lut is not None
+        net.load_state_dict(net.state_dict())
+        assert net._serve_num_w_noprior is None
+        assert net._serve_core_s_w is None
+        assert net._serve_core_x0_w is None
+        assert net._serve_kind_combat_lut is None
+        assert net._serve_kind_ooc_lut is None
+
+        # Returning to train mode clears all serving caches
+        net.refresh_serve_cache()
+        net.train(True)
+        assert net._serve_num_w_noprior is None
+        assert net._serve_core_s_w is None
+        assert net._serve_core_x0_w is None
+        assert net._serve_kind_combat_lut is None
+        assert net._serve_kind_ooc_lut is None

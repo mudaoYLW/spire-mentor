@@ -67,6 +67,7 @@ import datetime as dt
 import hashlib
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -91,7 +92,7 @@ BAR_ALPHA = 0.01
 HOLM_ALPHA = 0.05
 BARR_LINES = (0.40, 0.56)
 CHARACTER = "Ironclad"
-ASCENSION = 10
+ASCENSION = int(os.environ.get("STS2_E2E_ASCENSION", "10"))
 #: Paired-bootstrap resamples per contrast (P2); tests lower it for speed.
 BOOT_RESAMPLES = S.BOOT_RESAMPLES
 

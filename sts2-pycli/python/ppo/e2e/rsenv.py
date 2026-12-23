@@ -53,9 +53,32 @@ from .env import (
     run_fingerprint,
 )
 from .invariants import InvariantChecker
-from .tokens import N_CAT, N_CONT, Tok
+from .tokens import ACTOR_DEFAULTS, N_CAT, N_CONT, Tok
 
 _F16 = np.dtype(np.float16)
+
+_RAW_BATCH_FIELDS: tuple[tuple[str, np.dtype, int], ...] = tuple(
+    (name, np.dtype(C.FIELDS[name].dtype), int(C.FIELDS[name].width or 0))
+    for name in (
+        "cat",
+        "cont",
+        "sec",
+        "tok_flags",
+        "mem_tok",
+        "mem_class",
+        "cls_tok",
+        "cls_kind",
+        "pcat",
+        "pcont",
+        "psec",
+        "pool_tok",
+        "pool_vid",
+        "pool_w",
+        "ppool_tok",
+        "ppool_vid",
+        "ppool_w",
+    )
+)
 
 
 def _u16(b: bytes) -> np.ndarray:
@@ -63,7 +86,7 @@ def _u16(b: bytes) -> np.ndarray:
 
 
 def _f16(b: bytes) -> np.ndarray:
-    return np.frombuffer(b, np.uint16).view(_F16)
+    return np.frombuffer(b, _F16)
 
 
 def tok_of(t: dict[str, Any]) -> Tok:
@@ -94,6 +117,51 @@ def tok_of(t: dict[str, Any]) -> Tok:
     )
 
 
+def raw_row_batch(
+    raw_toks: list[dict[str, Any]],
+    *,
+    run_uid: list[int] | None = None,
+    t: list[int] | None = None,
+    **row_fields: Any,
+) -> dict[str, np.ndarray]:
+    """Assemble raw Rust `tok` byte dicts directly into a `contracts` row batch,
+    skipping per-decision `Tok` wrapper and `np.frombuffer` overhead."""
+    n = len(raw_toks)
+    F = C.FIELDS
+
+    def col(name: str, vals: Any) -> np.ndarray:
+        return np.asarray(vals, np.dtype(F[name].dtype))
+
+    def per_row(name: str, default: Any) -> np.ndarray:
+        v = row_fields.get(name, default)
+        return col(name, v if isinstance(v, (list, tuple, np.ndarray)) else [v] * n)
+
+    n_classes = col("n_classes", [len(rt["cls_tok"]) >> 1 for rt in raw_toks])
+    b: dict[str, np.ndarray] = {
+        "run_uid": col("run_uid", run_uid if run_uid is not None else [0] * n),
+        "t": col("t", t if t is not None else list(range(n))),
+        "is_combat": col("is_combat", [bool(rt["is_combat"]) for rt in raw_toks]),
+        "dtype": col("dtype", [int(rt["dtype"]) for rt in raw_toks]),
+        "n_classes": n_classes,
+        "n_tok": col("n_tok", [len(rt["sec"]) for rt in raw_toks]),
+        "n_mem": col("n_mem", [len(rt["mem_tok"]) >> 1 for rt in raw_toks]),
+        "n_priv": col("n_priv", [len(rt["psec"]) for rt in raw_toks]),
+        "n_pool": col("n_pool", [len(rt["pool_tok"]) >> 1 for rt in raw_toks]),
+        "n_ppool": col("n_ppool", [len(rt["ppool_tok"]) >> 1 for rt in raw_toks]),
+        "sctx_lo": col("sctx_lo", [int(rt["sctx_lo"]) for rt in raw_toks]),
+        "n_sctx": col("n_sctx", [int(rt["n_sctx"]) for rt in raw_toks]),
+    }
+    for name, default in ACTOR_DEFAULTS.items():
+        b[name] = per_row(name, default)
+    for name, dt, width in _RAW_BATCH_FIELDS:
+        arr = np.frombuffer(bytearray().join(rt[name] for rt in raw_toks), dt)
+        if width:
+            arr = arr.reshape(-1, width)
+        b[name] = arr
+    b["tprob"] = np.full(int(n_classes.sum()), np.nan, np.float32)
+    return b
+
+
 #: The decision fields a distill shadow's row must share with the main env's.
 _SHADOW_KEYS = ("row", "is_combat", "dtype", "n_classes", "unit", "bootstrap", "reward")
 
@@ -119,6 +187,7 @@ class RsDecision:
     `E2EDecision`, and its tokenized row (`tok`)."""
 
     __slots__ = (
+        "_raw_tok",
         "_tok",
         "_tok_error",
         "act",
@@ -151,22 +220,29 @@ class RsDecision:
         self.classes = r.get("classes")
         self.act = r.get("act")
         self.floor = r.get("floor")
-        t = r.get("tok")
-        self._tok = tok_of(t) if t is not None else None
+        self._raw_tok: dict[str, Any] | None = r.get("tok")
+        self._tok: Tok | None = None
         self._tok_error = r.get("tok_error")
         # The chars-off shadow's row of the same decision (`RsE2EEnv`'s distill shadow),
         # the teacher's input; None without a shadow or when it was lost.
         self.tok_t: Tok | None = None
 
     @property
-    def tok(self) -> Tok:
-        """The row (`tokens.encode(d, rare=rare, priv=True)`); raises what the
-        Python tokenizer would have raised."""
-        if self._tok is None:
+    def raw_tok(self) -> dict[str, Any]:
+        """The raw Rust tokenizer byte dict; raises what `.tok` raises if missing."""
+        if self._raw_tok is None:
             msg = str(self._tok_error or "the env did not tokenize this row")
             if msg.startswith("SchemaError"):
                 raise C.SchemaError(msg)
             raise RuntimeError(msg)
+        return self._raw_tok
+
+    @property
+    def tok(self) -> Tok:
+        """The row (`tokens.encode(d, rare=rare, priv=True)`); raises what the
+        Python tokenizer would have raised."""
+        if self._tok is None:
+            self._tok = tok_of(self.raw_tok)
         return self._tok
 
     @property
@@ -191,10 +267,12 @@ class RsE2EEnv:
         segment: Segment = RUN,
         rare: Any = None,
         detail: bool = False,
+        priv: bool = True,
         f9_queue_max: int | None = None,
     ) -> None:
         """`detail` adds `members`, `classes`, `act` and `floor` to every row (a per-row
-        copy the worker does not need); `f9_queue_max` overrides the F9 bound (module doc)."""
+        copy the worker does not need); `priv=False` skips PRIV token encoding (eval);
+        `f9_queue_max` overrides the F9 bound (module doc)."""
         import sts2_rs
 
         self.cfg = cfg = cfg or EnvConfig()
@@ -223,6 +301,8 @@ class RsE2EEnv:
             "fight_decisions": int(cfg.max_fight_decisions),
             "run_decisions": int(cfg.max_run_decisions),
         }
+        self._env_raise = sts2_rs.E2eEnvRaise
+        self._has_f9 = float(cfg.f9_p) > 0.0
         self._env = sts2_rs.E2eTrainEnv(
             rm,
             self.seed,
@@ -230,9 +310,11 @@ class RsE2EEnv:
             capture=self._on_capture is not None,
             f9_seed=f9_seed,
             f9_rate=float(cfg.f9_p),
-            priv_=True,
+            priv_=bool(priv),
             rare=rare,
             chars=factory.fill_chars(),
+            run_history=factory.fill_run_history(),
+            **({"route_relic": True} if factory.fill_route_relic() else {}),
             caps=caps,
             game_version=factory.GAME_VERSION,
             detail=bool(detail),
@@ -286,6 +368,16 @@ class RsE2EEnv:
         return self._env.rm()
 
     @property
+    def hp_pair(self) -> tuple[int, int]:
+        """Lightweight `(current_hp, max_hp)` read without cloning `RunManager`."""
+        fn = getattr(self._env, "hp_pair", None)
+        if fn is not None:
+            hp, mhp = fn()
+            return int(hp), max(1, int(mhp))
+        rm = self._env.rm()
+        return int(rm.current_hp), max(1, int(rm.max_hp))
+
+    @property
     def rows(self) -> int:
         return int(self._env.rows)
 
@@ -309,6 +401,13 @@ class RsE2EEnv:
         return self._call("reset")
 
     def step(self, choice: int) -> RsDecision | E2ETerminal:
+        if self._shadow is None:
+            try:
+                r = self._env.step(int(choice))
+            except self._env_raise as ex:
+                self._drain()  # the Python env checked these before it raised
+                raise _python_error(*ex.args) from None
+            return self._out(r)
         return self._call("step", int(choice))
 
     def step_action(self, ai: int) -> RsDecision | E2ETerminal:
@@ -322,11 +421,9 @@ class RsE2EEnv:
     # ── internals ───────────────────────────────────────────────────────────
 
     def _call(self, name: str, *args: Any) -> RsDecision | E2ETerminal:
-        import sts2_rs
-
         try:
             r = getattr(self._env, name)(*args)
-        except sts2_rs.E2eEnvRaise as ex:
+        except self._env_raise as ex:
             self._shadow = None
             self._drain()  # the Python env checked these before it raised
             raise _python_error(*ex.args) from None
@@ -381,7 +478,8 @@ class RsE2EEnv:
         return tok_of(ts)
 
     def _out(self, r: dict[str, Any]) -> RsDecision | E2ETerminal:
-        self._drain()
+        if self._on_capture is not None or self._has_f9:
+            self._drain()
         if r["kind"] == "decision":
             d = RsDecision(r, self.segment.cell_id)
             if d.bootstrap:
@@ -393,8 +491,8 @@ class RsE2EEnv:
         """Captures to `cfg.on_capture`, sampled states through the F9 checks
         (`E2EEnv._f9_step`), both in the order the env made them."""
         cb = self._on_capture
-        for c in self._env.drain_captures():
-            if cb is not None:
+        if cb is not None:
+            for c in self._env.drain_captures():
                 cb(
                     Capture(
                         cell=str(c["cell"]),
@@ -406,23 +504,24 @@ class RsE2EEnv:
                         idx=tuple(int(i) for i in c["idx"]),
                     )
                 )
-        chk = self.f9
-        for st in self._env.drain_f9():
-            tol = getattr(chk, "tolerated", None)
-            before = dict(tol) if tol else None
-            found = chk.check(st, None, run_key=self._f9_key)
-            self._f9_counts["f9/checks"] += 1
-            if tol:
-                for reason, n in tol.items():
-                    dn = n - (before or {}).get(reason, 0)
-                    if dn:
-                        self._f9_counts["f9/tolerated"] += dn
-                        self._f9_counts[f"f9/tolerated/{reason}"] += dn
-            for v in found:
-                self._f9_counts["f9/violations"] += 1
-                self._f9_counts[f"f9/{v.code}"] += 1
-                if len(self.f9_violations) < 8:
-                    self.f9_violations.append(f"{v.code}: {v.detail}")
+        if self._has_f9:
+            chk = self.f9
+            for st in self._env.drain_f9():
+                tol = getattr(chk, "tolerated", None)
+                before = dict(tol) if tol else None
+                found = chk.check(st, None, run_key=self._f9_key)
+                self._f9_counts["f9/checks"] += 1
+                if tol:
+                    for reason, n in tol.items():
+                        dn = n - (before or {}).get(reason, 0)
+                        if dn:
+                            self._f9_counts["f9/tolerated"] += dn
+                            self._f9_counts[f"f9/tolerated/{reason}"] += dn
+                for v in found:
+                    self._f9_counts["f9/violations"] += 1
+                    self._f9_counts[f"f9/{v.code}"] += 1
+                    if len(self.f9_violations) < 8:
+                        self.f9_violations.append(f"{v.code}: {v.detail}")
 
     def _finish(self, t: dict[str, Any]) -> E2ETerminal:
         rm = self._env.rm()
@@ -476,3 +575,9 @@ def _python_error(etype: str, msg: str) -> BaseException:
     if etype == "NoActions":
         return NoActions(text)
     return RuntimeError(text)
+
+
+def eval_env(seed: int) -> RsE2EEnv:
+    """Eval-mode Rust env factory (`--env ppo.e2e.rsenv:eval_env`): disables unused
+    PRIV token encoding and F9 invariant sampling for fast greedy evaluation."""
+    return RsE2EEnv(seed, cfg=EnvConfig(f9_p=0.0, rust=True), priv=False)

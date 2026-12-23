@@ -123,12 +123,28 @@ impl From<TokRow> for crate::net::PolicyRow {
 }
 
 #[derive(Clone, Debug)]
+struct RouteCtxCache {
+    /// Total tokens when `ROUTE_NEXT` is included (`1 + n_next`).
+    n_toks: usize,
+    /// `[n_toks * N_CAT]` pre-filled categorical slab (token 0 = `ROUTE_CTX`, rest = `ROUTE_NEXT`).
+    cat: Vec<i16>,
+    /// `[n_toks * N_CONT]` pre-filled f16 continuous slab.
+    cont: Vec<u16>,
+    /// `[n_toks]` section ids.
+    sec: Vec<u8>,
+    /// `[n_toks]` token flags (all 0).
+    flags: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 struct Static {
     key: (u8, i32),
     fm: Value,
     bosses: Vec<String>,
     /// PRIV_RUN of this `(act, floor)`, made at its first PRIV read.
     priv_run: std::sync::OnceLock<PrivRun>,
+    /// Route context & next-hop preview of this `(act, floor)`.
+    route_ctx: std::sync::OnceLock<RouteCtxCache>,
 }
 
 /// The tokenizer's per-run state: the run-static reads (map, bosses) of the
@@ -142,6 +158,14 @@ pub struct TokCache {
     /// (`factory.fill_chars()`): true for a net whose launch declared it.
     /// Another character's rows always carry it.
     chars: bool,
+    /// Whether rows carry the "run-history" fill event
+    /// (`factory.fill_run_history()`): honest per-act encounter & event history
+    /// plus live `?`-room pity odds.
+    run_history: bool,
+    /// Whether rows carry the "route-relic" fill event
+    /// (`factory.fill_route_relic()`): all-screen route context & next-hop
+    /// preview plus OOC relic 4-dim counters.
+    route_relic: bool,
 }
 
 impl TokCache {
@@ -157,6 +181,16 @@ impl TokCache {
     /// which carry the flag without a net.
     pub fn set_chars(&mut self, on: bool) {
         self.chars = on;
+    }
+
+    /// Declare (or drop) the "run-history" fill event.
+    pub fn set_run_history(&mut self, on: bool) {
+        self.run_history = on;
+    }
+
+    /// Declare (or drop) the "route-relic" fill event.
+    pub fn set_route_relic(&mut self, on: bool) {
+        self.route_relic = on;
     }
 
     /// Drop the run-static reads (`tokens.clear_cache()` at a run start).
@@ -227,7 +261,11 @@ fn ench_amount(e: Option<&Value>) -> f64 {
 
 /// `x` as float16 bits, saturating at ±[`F16_MAX`] (`T.f16`). In-range values
 /// round exactly as a plain cast does.
+#[inline]
 fn to_f16(x: f32) -> u16 {
+    if x.to_bits() == 0 {
+        return 0;
+    }
     f16::from_f32(x.clamp(-F16_MAX, F16_MAX)).to_bits()
 }
 
@@ -247,7 +285,7 @@ fn absent_cat() -> [i16; N_CAT] {
 struct Buf {
     absent: [i16; N_CAT],
     cat: Vec<i16>,
-    cont: Vec<f32>,
+    cont: Vec<u16>,
     sec: Vec<u8>,
     flags: Vec<u8>,
     pool_tok: Vec<u16>,
@@ -276,7 +314,7 @@ impl Buf {
     fn new_tok(&mut self, section: u8, flags: u8) -> usize {
         let t = self.sec.len();
         self.cat.extend_from_slice(&self.absent);
-        self.cont.extend(std::iter::repeat_n(0.0f32, N_CONT));
+        self.cont.extend(std::iter::repeat_n(0u16, N_CONT));
         self.sec.push(section);
         self.flags.push(flags);
         t
@@ -289,7 +327,7 @@ impl Buf {
     fn f(&mut self, t: usize, col: usize, x: f64) {
         #[allow(clippy::cast_possible_truncation)]
         {
-            self.cont[t * N_CONT + col] = x as f32;
+            self.cont[t * N_CONT + col] = to_f16(x as f32);
         }
     }
 }
@@ -302,6 +340,7 @@ struct Run<'a> {
     obs: Option<&'a Value>,
     deck: Vec<(String, bool)>,
     ench: Vec<Value>,
+    n_ench: usize,
     relics: Vec<String>,
     potions: Vec<String>,
 }
@@ -343,6 +382,7 @@ impl<'a> Run<'a> {
             },
             |v| v.as_array().cloned().unwrap_or_default(),
         );
+        let n_ench = ench.iter().take(deck.len()).filter(|e| truthy(e)).count();
         let relics = og("relics").map_or_else(|| emit_rm::relics(rm), strings);
         let potions = og("potions").map_or_else(|| emit_rm::potions(rm), strings);
         Self {
@@ -350,6 +390,28 @@ impl<'a> Run<'a> {
             obs,
             deck,
             ench,
+            n_ench,
+            relics,
+            potions,
+        }
+    }
+
+    /// Lightweight `Run` for combat decisions (`obs == None`, `ench` JSON values unused).
+    fn new_combat(rm: &'a RunManager) -> Self {
+        let deck = emit_rm::master_deck_detailed(rm);
+        let n_ench = emit_rm::master_deck_enchantments(rm)
+            .into_iter()
+            .take(deck.len())
+            .flatten()
+            .count();
+        let relics = emit_rm::relics(rm);
+        let potions = emit_rm::potions(rm);
+        Self {
+            rm,
+            obs: None,
+            deck,
+            ench: Vec::new(),
+            n_ench,
             relics,
             potions,
         }
@@ -402,10 +464,13 @@ impl<'a> Run<'a> {
 
 // ── head: RUNCTX, SUMMARY, BOSS ──────────────────────────────────────────
 
-fn static_of<'c>(cache: &'c mut TokCache, run: &Run<'_>) -> &'c std::sync::Arc<Static> {
-    let key = (run.act(), run.floor());
+fn static_of_key(
+    cache: &mut TokCache,
+    key: (u8, i32),
+    make_fm: impl FnOnce() -> Value,
+) -> &std::sync::Arc<Static> {
     if cache.stat.as_ref().is_none_or(|s| s.key != key) {
-        let fm = run.full_map();
+        let fm = make_fm();
         let mut bosses = Vec::new();
         for k in ["boss", "second_boss"] {
             if let Some(b) = get(&fm, k).filter(|b| truthy(b)) {
@@ -419,9 +484,19 @@ fn static_of<'c>(cache: &'c mut TokCache, run: &Run<'_>) -> &'c std::sync::Arc<S
             fm,
             bosses,
             priv_run: std::sync::OnceLock::new(),
+            route_ctx: std::sync::OnceLock::new(),
         }));
     }
     cache.stat.as_ref().expect("static entry")
+}
+
+fn static_of<'c>(cache: &'c mut TokCache, run: &Run<'_>) -> &'c std::sync::Arc<Static> {
+    static_of_key(cache, (run.act(), run.floor()), || run.full_map())
+}
+
+fn static_of_rm<'c>(cache: &'c mut TokCache, rm: &RunManager) -> &'c std::sync::Arc<Static> {
+    let key = (rm.run_state.act_index, rm.run_state.total_floor);
+    static_of_key(cache, key, || emit_rm::full_map(rm))
 }
 
 fn cur_row(fm: &Value) -> i64 {
@@ -807,7 +882,14 @@ fn head(
     encounter: Option<&str>,
     player: Option<&Value>,
 ) -> (Buf, std::sync::Arc<Static>) {
-    let mut buf = Buf::new(if d.is_combat() { 8 } else { 64 });
+    let head_cap = if d.is_combat() {
+        8 + if cache.route_relic { 8 } else { 0 }
+            + if cache.run_history { 3 } else { 0 }
+            + if player.is_some() { 4 } else { 0 }
+    } else {
+        64 + if cache.route_relic { 8 } else { 0 }
+    };
+    let mut buf = Buf::new(head_cap);
     let st = static_of(cache, run).clone();
     runctx(
         &mut buf,
@@ -847,18 +929,12 @@ fn head(
             n_upg += 1;
         }
     }
-    let n_ench = run
-        .ench
-        .iter()
-        .take(run.deck.len())
-        .filter(|e| truthy(e))
-        .count();
     summary(
         &mut buf,
         "SUM_DECK",
         &m,
         n_upg,
-        i64::try_from(n_ench).unwrap_or(0),
+        i64::try_from(run.n_ench).unwrap_or(0),
     );
     let mut rel = Members::default();
     for r in &run.relics {
@@ -873,10 +949,200 @@ fn head(
         buf.f(t, const { xf("B_ORDER") }, k as f64);
         buf.f(t, const { xf("B_ACT") }, act / 3.0);
     }
+    if cache.run_history {
+        let hist = run.rm.run_state.run_history();
+        run_history_tokens(&mut buf, &hist);
+    }
+    if cache.route_relic {
+        route_context_tokens(&mut buf, d, &st);
+    }
     if let Some(p) = player {
         chars_tokens(&mut buf, p);
     }
     (buf, st)
+}
+
+fn write_route_cols(buf: &mut Buf, t: usize, st: &[f64; 8]) {
+    buf.f(t, const { xf("M_ELITE_MIN") }, st[0] / 5.0);
+    buf.f(t, const { xf("M_ELITE_MAX") }, st[1] / 5.0);
+    buf.f(t, const { xf("M_REST_MIN") }, st[2] / 5.0);
+    buf.f(t, const { xf("M_REST_MAX") }, st[3] / 5.0);
+    buf.f(t, const { xf("M_SHOP_MAX") }, st[4] / 5.0);
+    buf.f(t, const { xf("M_UNKNOWN_MAX") }, st[5] / 5.0);
+    buf.f(t, const { xf("M_FIGHTS_TO_REST") }, st[6] / 5.0);
+    buf.f(t, const { xf("M_ROWS_LEFT") }, st[7] / 17.0);
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn route_context_tokens(buf: &mut Buf, d: &Decision, st: &Static) {
+    let cached = st.route_ctx.get_or_init(|| {
+        let fm = &st.fm;
+        let mn = map_nodes(fm);
+        let br = boss_row(fm);
+        let rt = route(&mn, br);
+        let cur = get(fm, "current_coord").filter(|c| truthy(c));
+        let mut cr = cur
+            .and_then(|c| get(c, "row"))
+            .and_then(py_int)
+            .unwrap_or(-1);
+        let mut cur_key = cur.map(|c| (get(c, "col").and_then(py_int).unwrap_or(0), cr));
+        if cur.is_none() {
+            let row0: Vec<Coord> = mn.order.iter().copied().filter(|k| k.1 == 0).collect();
+            if let [k] = row0[..] {
+                cr = 0;
+                cur_key = Some(k);
+            }
+        }
+        let raw_kids: Vec<Coord> = match cur_key.and_then(|k| mn.nodes.get(&k)) {
+            Some(n) => kids(n)
+                .into_iter()
+                .filter(|k| mn.nodes.contains_key(k))
+                .collect(),
+            None => mn.order.iter().copied().filter(|k| k.1 == cr + 1).collect(),
+        };
+        let unique: std::collections::BTreeSet<Coord> = raw_kids.into_iter().collect();
+        let next_items: Vec<(i16, i64, [f64; 8])> = unique
+            .into_iter()
+            .take(schema::MAX_ROUTE_NEXT)
+            .filter_map(|k| {
+                let s = *rt.get(&k)?;
+                let rid = room_of_node(&node_type(mn.nodes[&k]));
+                Some((rid, k.0, s))
+            })
+            .collect();
+        let rooms: std::collections::BTreeSet<i16> =
+            next_items.iter().map(|&(rid, _, _)| rid).collect();
+        let ctx_room = if rooms.len() == 1 {
+            *rooms.iter().next().unwrap_or(&0)
+        } else {
+            0
+        };
+        let rows_left = (br - cr).max(0) as f64;
+        let agg = if next_items.is_empty() {
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, rows_left]
+        } else {
+            let mn_ = |i: usize| {
+                next_items
+                    .iter()
+                    .map(|(_, _, k)| k[i])
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let mx_ = |i: usize| {
+                next_items
+                    .iter()
+                    .map(|(_, _, k)| k[i])
+                    .fold(f64::NEG_INFINITY, f64::max)
+            };
+            [
+                mn_(0),
+                mx_(1),
+                mn_(2),
+                mx_(3),
+                mx_(4),
+                mx_(5),
+                mn_(6),
+                rows_left,
+            ]
+        };
+        let n_next = i64::try_from(next_items.len()).unwrap_or(0);
+        let n_toks = 1 + next_items.len();
+        let mut slab = Buf::new(n_toks);
+        let t = slab.new_tok(const { schema::sec("ROUTE_CTX") }, 0);
+        slab.c(t, const { xc("X_ROOM") }, ctx_room);
+        slab.c(t, const { xc("X_POS") }, pos(n_next));
+        write_route_cols(&mut slab, t, &agg);
+        for &(room_id, col, ref item_st) in &next_items {
+            let nt = slab.new_tok(const { schema::sec("ROUTE_NEXT") }, 0);
+            slab.c(nt, const { xc("X_ROOM") }, room_id);
+            slab.c(nt, const { xc("X_POS") }, pos(col));
+            write_route_cols(&mut slab, nt, item_st);
+        }
+        RouteCtxCache {
+            n_toks,
+            cat: slab.cat,
+            cont: slab.cont,
+            sec: slab.sec,
+            flags: slab.flags,
+        }
+    });
+    let take = if d.dtype == dt::MAP { 1 } else { cached.n_toks };
+    buf.cat.extend_from_slice(&cached.cat[..take * N_CAT]);
+    buf.cont.extend_from_slice(&cached.cont[..take * N_CONT]);
+    buf.sec.extend_from_slice(&cached.sec[..take]);
+    buf.flags.extend_from_slice(&cached.flags[..take]);
+}
+
+fn run_history_tokens(buf: &mut Buf, h: &sts2_core::RunHistory) {
+    let t = buf.new_tok(const { schema::sec("HIST_CTX") }, 0);
+    buf.c(
+        t,
+        const { xc("X_ID_MAIN") },
+        vid_s(Reg::Encounter, h.act_elite_encounters.last().copied()),
+    );
+    buf.c(
+        t,
+        const { xc("X_ID_AUX") },
+        vid_s(Reg::Encounter, h.act_normal_encounters.last().copied()),
+    );
+    buf.f(
+        t,
+        const { xf("H_MONSTERS") },
+        f64::from(h.monster_combats_this_act) / 10.0,
+    );
+    buf.f(
+        t,
+        const { xf("H_ELITES") },
+        f64::from(h.elite_combats_this_act) / 5.0,
+    );
+    buf.f(
+        t,
+        const { xf("H_EVENTS") },
+        f64::from(h.events_visited_this_act) / 10.0,
+    );
+    buf.f(
+        t,
+        const { xf("H_UNK_MONSTER") },
+        f64::from(h.unk_monster_prob),
+    );
+    buf.f(t, const { xf("H_UNK_SHOP") }, f64::from(h.unk_shop_prob));
+    buf.f(
+        t,
+        const { xf("H_UNK_TREASURE") },
+        f64::from(h.unk_treasure_prob),
+    );
+
+    let mut enc = Members::default();
+    for &e in &h.act_normal_encounters {
+        enc.add(vocab::load().id(Reg::Encounter, Some(e)), 1.0);
+    }
+    for &e in &h.act_elite_encounters {
+        enc.add(vocab::load().id(Reg::Encounter, Some(e)), 2.0);
+    }
+    let p = buf.len();
+    let _ = buf.new_tok(const { schema::sec("HIST_ENCOUNTERS") }, TF_POOLED);
+    let p16 = u16::try_from(p).unwrap_or(u16::MAX);
+    for &(id, w) in &enc.v {
+        if id != 0 {
+            buf.pool_tok.push(p16);
+            buf.pool_vid.push(id);
+            buf.pool_w.push(w);
+        }
+    }
+
+    let mut ev = Members::default();
+    for &e in &h.visited_events {
+        ev.add(vocab::load().id(Reg::Event, Some(e)), 1.0);
+    }
+    let p = buf.len();
+    let _ = buf.new_tok(const { schema::sec("HIST_EVENTS") }, TF_POOLED);
+    let p16 = u16::try_from(p).unwrap_or(u16::MAX);
+    for &(id, w) in &ev.v {
+        if id != 0 {
+            buf.pool_tok.push(p16);
+            buf.pool_vid.push(id);
+            buf.pool_w.push(w);
+        }
+    }
 }
 
 // ── combat ───────────────────────────────────────────────────────────────
@@ -1008,12 +1274,6 @@ fn star_cost(c: &Value, stars: f64) -> f64 {
     }
 }
 
-/// `_dmg_live(v)`: `dmg x hits` of one `dmg_live` entry.
-fn dmg_live(v: &Value) -> f64 {
-    let a = v.as_array().map_or(&[][..], Vec::as_slice);
-    ff(a.first()) * ff(a.get(1))
-}
-
 /// `_class_reps(d)`: per member, the member its class applies. A live value
 /// on an action token is its representative's, so the members of a class
 /// stay token-identical: the honest merge key does not see a per-instance
@@ -1028,7 +1288,7 @@ fn class_reps(d: &Decision) -> Vec<usize> {
 /// SCHEMA.md 13.2): star cost on HAND / ACT_PLAY (the class
 /// representative's, [`class_reps`]), the turn counters and Doom on STATE,
 /// armed relics.
-#[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
 fn chars_trailing(
     xcont: &mut [f32],
     sec: &[u8],
@@ -1037,15 +1297,15 @@ fn chars_trailing(
     acts: &[Value],
     player: &Value,
     reps: &[usize],
+    star_hand: &[Value],
 ) {
     let fo = SCTX_N_CONT;
     let fw = N_CONT - SCTX_N_CONT;
     let mut put = |ti: usize, col: usize, v: f64| xcont[ti * fw + col - fo] = v as f32;
-    let hand = list_or_empty(snap, "hand");
     let stars = ff(get(snap, "player").and_then(|p| get(p, "stars")));
     let hand_tok = (0..a0).filter(|&i| sec[i] == const { schema::sec("HAND") });
     for (i, ti) in hand_tok.enumerate() {
-        if let Some(c) = hand.get(i) {
+        if let Some(c) = star_hand.get(i) {
             put(ti, const { xf("C_STAR_COST") }, star_cost(c, stars));
         }
     }
@@ -1055,7 +1315,7 @@ fn chars_trailing(
             && sec[a0 + k] == const { schema::sec("ACT_PLAY") }
         {
             let i = get(a, "card_index").and_then(py_int).unwrap_or(-1);
-            if let Some(c) = usize::try_from(i).ok().and_then(|i| hand.get(i)) {
+            if let Some(c) = usize::try_from(i).ok().and_then(|i| star_hand.get(i)) {
                 put(a0 + k, const { xf("C_STAR_COST") }, star_cost(c, stars));
             }
         }
@@ -1102,7 +1362,7 @@ fn is_sly(card: Option<&Value>) -> bool {
 /// `T_DMG` from `dmg_live` (`dmg x hits`, the block's own scaling),
 /// `BLK_PREV` from `blk_live`, on HAND and ACT_PLAY; `SLY` on ACT_CHOOSE.
 /// An action token takes its class representative's values ([`class_reps`]).
-/// `snap` is the live snapshot.
+/// Reads native [`sts2_wire::emit::CombatLive`] directly (no JSON clone).
 #[allow(clippy::cast_possible_truncation)]
 fn chars_sctx(
     tk: &mut sctx::SctxTokens,
@@ -1111,6 +1371,7 @@ fn chars_sctx(
     reps: &[usize],
     bv: &CombatState,
     d_bv: &Value,
+    live: &sts2_wire::emit::CombatLive,
 ) {
     const DMG_PREV: usize = const { sc("DMG_PREV") };
     const BLK_PREV: usize = const { sc("BLK_PREV") };
@@ -1118,26 +1379,28 @@ fn chars_sctx(
     const SLY: usize = const { sc("SLY") };
     const W: usize = SCTX_N_CONT;
     let a0 = tk.len() - tk.n_act;
-    let hand = list_or_empty(snap, "hand");
-    let card_cols = |cont: &mut [f32], ti: usize, c: &Value| {
+    let hand_len = list_or_empty(snap, "hand").len();
+    let card_cols = |cont: &mut [f32], ti: usize, idx: usize| {
         let mut mx: Option<f64> = None;
-        if let Some(m) = get(c, "dmg_live").and_then(Value::as_object) {
-            for v in m.values() {
-                let x = dmg_live(v);
-                if mx.is_none_or(|m| x > m) {
+        if let Some(m) = live.dmg.get(idx) {
+            for &(d, h) in m.values() {
+                let x = f64::from(d) * f64::from(h);
+                if mx.is_none_or(|cur| x > cur) {
                     mx = Some(x);
                 }
             }
         }
         cont[ti * W + DMG_PREV] = (mx.unwrap_or(0.0) / 30.0) as f32;
-        cont[ti * W + BLK_PREV] = (ff(get(c, "blk_live")) / 20.0) as f32;
+        let blk = live.blk.get(idx).copied().flatten().map_or(0.0, f64::from);
+        cont[ti * W + BLK_PREV] = (blk / 20.0) as f32;
     };
-    let hand_tok: Vec<usize> = (0..a0)
-        .filter(|&i| tk.sec[i] == const { schema::sec("HAND") })
-        .collect();
-    for (i, &ti) in hand_tok.iter().enumerate() {
-        if let Some(c) = hand.get(i) {
-            card_cols(&mut tk.cont, ti, c);
+    let mut hi = 0usize;
+    for ti in 0..a0 {
+        if tk.sec[ti] == const { schema::sec("HAND") } {
+            if hi < hand_len {
+                card_cols(&mut tk.cont, ti, hi);
+            }
+            hi += 1;
         }
     }
     let ch = get(snap, "choice").filter(|c| !c.is_null());
@@ -1148,16 +1411,23 @@ fn chars_sctx(
         let act = &acts[reps[k]];
         if tk.sec[ti] == const { schema::sec("ACT_PLAY") } {
             let i = get(act, "card_index").and_then(py_int).unwrap_or(-1);
-            let Some(c) = usize::try_from(i).ok().and_then(|i| hand.get(i)) else {
+            let Some(idx) = usize::try_from(i).ok().filter(|&idx| idx < hand_len) else {
                 continue;
             };
-            card_cols(&mut tk.cont, ti, c);
+            card_cols(&mut tk.cont, ti, idx);
             let tix = get(act, "target_index")
                 .filter(|v| !v.is_null())
                 .and_then(py_int);
-            if let Some(tix) = tix.filter(|t| usize::try_from(*t).is_ok_and(|t| t < n_enemies)) {
-                let v = get(c, "dmg_live").and_then(|m| get(m, &tix.to_string()));
-                tk.cont[ti * W + T_DMG] = (v.map_or(0.0, dmg_live) / 30.0) as f32;
+            if let Some(tix) = tix
+                .and_then(|t| usize::try_from(t).ok())
+                .filter(|&t| t < n_enemies)
+            {
+                let v = live
+                    .dmg
+                    .get(idx)
+                    .and_then(|m| m.get(&tix))
+                    .map_or(0.0, |&(d, h)| f64::from(d) * f64::from(h));
+                tk.cont[ti * W + T_DMG] = (v / 30.0) as f32;
             }
         } else if tk.sec[ti] == const { schema::sec("ACT_CHOOSE") } && ch.is_some() {
             let pcc = pc_cards.get_or_insert_with(|| {
@@ -1267,13 +1537,15 @@ fn encode_combat(
         .ok_or("combat decision without a combat view")?;
     let bv: &CombatState = &cv.bv;
     let acts = &d.obs_actions;
-    let run = Run::new(rm, None);
+    let run = Run::new_combat(rm);
     // The row carries the "chars" fill event: its live keys, and only here.
     let no_player = Value::Object(serde_json::Map::new());
     let player =
         (run.char_id(cache.chars) != 0).then(|| get(&cv.d_bv, "player").unwrap_or(&no_player));
-    let live = player.map(|_| snapshot::live_snapshot(&cv.snap, bv, &cv.d_bv));
-    let snap = live.as_ref().unwrap_or(&cv.snap);
+    let live_piles_snap = player.and_then(|_| snapshot::live_piles_if_any(&cv.snap, &cv.d_bv));
+    let snap = live_piles_snap.as_ref().unwrap_or(&cv.snap);
+    let live_data = player.map(|_| sts2_wire::emit::combat_live(bv));
+    let reps_opt = player.map(|_| class_reps(d));
     let picked = combat_picks(snap, acts);
     let (hb, _fm) = head(
         d,
@@ -1286,8 +1558,8 @@ fn encode_combat(
     );
     let rl2 = Rl2::of(bv);
     let mut tk = sctx::tokens(snap, acts, &rl2)?;
-    if player.is_some() {
-        chars_sctx(&mut tk, snap, acts, &class_reps(d), bv, &cv.d_bv);
+    if let (Some(live), Some(reps)) = (live_data.as_ref(), reps_opt.as_deref()) {
+        chars_sctx(&mut tk, snap, acts, reps, bv, &cv.d_bv, live);
     }
     let tele = sts2_wire::emit::combat::enemy_telegraphs(bv).map_err(|e| e.to_string())?;
     let fc = sts2_wire::emit::combat::enemy_intent_forecast(bv, 3).map_err(|e| e.to_string())?;
@@ -1304,8 +1576,8 @@ fn encode_combat(
     let a0 = t - n_mem;
 
     // cat: head rows, then S_ctx slots + trailing columns.
-    let mut cat = Vec::with_capacity(n * N_CAT);
-    cat.extend_from_slice(&hb.cat);
+    let mut cat = hb.cat;
+    cat.reserve(t * N_CAT);
     let mut xcat = vec![0i16; t * (N_CAT - SCTX_N_CAT)];
     let mut xcont = vec![0f32; t * (N_CONT - SCTX_N_CONT)];
     let xo = SCTX_N_CAT;
@@ -1327,8 +1599,8 @@ fn encode_combat(
     let ch = get(snap, "choice").filter(|c| !c.is_null());
     let piles = get(&cv.d_bv, "deck")
         .filter(|p| truthy(p))
-        .cloned()
-        .unwrap_or(Value::Null);
+        .unwrap_or(&Value::Null);
+    let d_hand = list_or_empty(piles, "hand");
     let enemies = list_or_empty(snap, "enemies");
     let mut pc_cards: Option<Vec<Value>> = None;
     for (k, &kind) in d.kinds.iter().enumerate() {
@@ -1370,7 +1642,7 @@ fn encode_combat(
                 &mut xcat,
                 a0 + k,
                 const { xc("X_ID_MOD") },
-                choice_ench(pcc, su, &piles),
+                choice_ench(pcc, su, piles),
             );
         }
     }
@@ -1422,15 +1694,15 @@ fn encode_combat(
         }
     }
     // Tactical and intent columns per enemy.
-    let (md, kill, loss) = match player {
-        None => tactical::tactical(snap, acts),
-        // A "chars" row: `snap` is the live snapshot (GH #1197, SCHEMA.md 13.5).
-        Some(p) => tactical::tactical_live(snap, acts, p),
+    let (md, kill, loss, first) = if let (Some(p), Some(live)) = (player, live_data.as_ref()) {
+        tactical::tactical_live_native(snap, acts, p, live, d_hand)
+    } else {
+        let (md, kill, loss) = tactical::tactical(snap, acts);
+        (md, kill, loss, Vec::new())
     };
     let doomed = player.map_or_else(Vec::new, |_| tactical::doomed(snap));
-    let first = player.map_or_else(Vec::new, |p| tactical::dies_before_acting(snap, p));
-    if let Some(p) = player {
-        chars_trailing(&mut xcont, &tk.sec, a0, snap, acts, p, &class_reps(d));
+    if let (Some(p), Some(reps)) = (player, reps_opt.as_deref()) {
+        chars_trailing(&mut xcont, &tk.sec, a0, snap, acts, p, reps, d_hand);
     }
     let em: Vec<usize> = (0..a0)
         .filter(|&i| tk.sec[i] == const { schema::sec("ENEMY") })
@@ -1472,16 +1744,18 @@ fn encode_combat(
         }
         cat.extend_from_slice(&xcat[ti * xw..(ti + 1) * xw]);
     }
-    let mut cont = Vec::with_capacity(n * N_CONT);
-    cont.extend(hb.cont.iter().map(|&x| to_f16(x)));
+    let mut cont = hb.cont;
+    cont.reserve(t * N_CONT);
     for ti in 0..t {
         let r = &tk.cont[ti * SCTX_N_CONT..(ti + 1) * SCTX_N_CONT];
         cont.extend(r.iter().map(|&x| to_f16(x)));
         cont.extend(xcont[ti * fw..(ti + 1) * fw].iter().map(|&x| to_f16(x)));
     }
-    let mut sec = hb.sec.clone();
+    let mut sec = hb.sec;
+    sec.reserve(t);
     sec.extend_from_slice(&tk.sec);
-    let mut flags = hb.flags.clone();
+    let mut flags = hb.flags;
+    flags.reserve(t);
     flags.extend(std::iter::repeat_n(TF_TEACHER, t));
     let a0n = n - n_mem;
     for f in &mut flags[a0n..] {
@@ -2214,9 +2488,24 @@ fn encode_ooc(d: &Decision, rm: &RunManager, cache: &mut TokCache) -> Result<Tok
     let run = Run::new(rm, Some(&ov.run_obs));
     let (mut buf, fm) = head(d, &run, cache, None, None, None, None);
     deck_tokens(&mut buf, &run);
-    for r in &run.relics {
+    for (j, r) in run.relics.iter().enumerate() {
         let t = buf.new_tok(const { schema::sec("RELIC") }, 0);
         buf.c(t, const { xc("X_ID_MAIN") }, vid_s(Reg::Relic, Some(r)));
+        if cache.route_relic {
+            if let Some(&rid) = rm.run_state.relics.get(j) {
+                let shown = sts2_core::relic_status::run_relic_display(&rm.run_state, rid);
+                if let Some(ctr) = shown.counter {
+                    buf.f(t, const { sc("R_CTR") }, f64::from(ctr) / 10.0);
+                    buf.f(t, const { sc("R_HAS") }, 1.0);
+                }
+                if rm.run_state.wax_relics.contains(&rid) {
+                    buf.f(t, const { sc("R_WAX") }, 1.0);
+                }
+                if rm.run_state.melted_relics.contains(&rid) {
+                    buf.f(t, const { sc("R_MELT") }, 1.0);
+                }
+            }
+        }
     }
     for (j, p) in run.potions.iter().enumerate() {
         if !p.is_empty() {
@@ -2254,7 +2543,7 @@ fn encode_ooc(d: &Decision, rm: &RunManager, cache: &mut TokCache) -> Result<Tok
     }
     let u16_of = |x: usize| u16::try_from(x).unwrap_or(u16::MAX);
     Ok(TokRow {
-        cont: buf.cont.iter().map(|&x| to_f16(x)).collect(),
+        cont: buf.cont,
         cat: buf.cat,
         sec: buf.sec,
         tok_flags: buf.flags,
@@ -2311,6 +2600,8 @@ pub fn encode_for(
     cache: &mut TokCache,
 ) -> Result<TokRow, String> {
     cache.set_chars(net.fills("chars"));
+    cache.set_run_history(net.fills("run-history"));
+    cache.set_route_relic(net.fills("route-relic"));
     let _tables = crate::build::Scope::enter(net.build()?);
     let row = encode(d, rm, cache)?;
     dump_row(d, &row);
@@ -2531,11 +2822,10 @@ fn privs(
         }
     }
     // PRIV_RUN: cached with the run-static reads of this (act, floor).
-    let run = Run::new(rm, None);
-    let st = static_of(cache, &run).clone();
+    let st = static_of_rm(cache, rm).clone();
     let pr = st
         .priv_run
-        .get_or_init(|| priv_run_static(rm, run.act(), &st.fm));
+        .get_or_init(|| priv_run_static(rm, rm.run_state.act_index, &st.fm));
     let pos = u16::try_from(n).unwrap_or(u16::MAX);
     r.pcat.extend_from_slice(&pr.cat);
     r.pcont.extend_from_slice(&pr.cont);
@@ -2769,7 +3059,16 @@ mod tests {
         });
         let mut x = vec![0f32; sec.len() * (N_CONT - SCTX_N_CONT)];
         // One class: member 1 carries member 0's (the representative's) star cost.
-        chars_trailing(&mut x, &sec, 6, &snap, &acts, &player, &[0, 0]);
+        chars_trailing(
+            &mut x,
+            &sec,
+            6,
+            &snap,
+            &acts,
+            &player,
+            &[0, 0],
+            list_or_empty(&snap, "hand"),
+        );
         let sc = const { xf("C_STAR_COST") };
         assert_eq!(
             [col(&x, 1, sc), col(&x, 2, sc), col(&x, 3, sc)],
@@ -2809,7 +3108,7 @@ mod tests {
         let c = |t: usize, name: &str| buf.cat[t * N_CAT + xc(name)];
         assert_eq!(c(0, "X_ID_MAIN"), vid_s(Reg::Monster, Some("Osty")));
         assert_eq!(c(1, "X_ID_MAIN"), vid_s(Reg::Monster, Some("Wuppy")));
-        let hpf = buf.cont[N_CONT + schema::sc("E_HPF")];
+        let hpf = f16::from_bits(buf.cont[N_CONT + schema::sc("E_HPF")]).to_f32();
         assert!((hpf - 0.5).abs() < 1e-6);
         let arrows: Vec<[i16; 3]> = (2..6)
             .map(|t| [c(t, "X_POS"), c(t, "X_FOOL1"), c(t, "X_FOOL2")])

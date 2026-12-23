@@ -522,6 +522,21 @@ def test_the_packed_serve_flag_parses_and_defaults_off() -> None:
     base = ["train", "--save-dir", "x"]
     assert not L.cfg_from_args(p.parse_args(base)).packed_serve
     assert L.cfg_from_args(p.parse_args([*base, "--packed-serve", "true"])).packed_serve
+    assert not L.cfg_from_args(p.parse_args(base)).serve_policy_only
+    assert L.cfg_from_args(p.parse_args([*base, "--serve-policy-only", "true"])).serve_policy_only
+
+
+def test_serve_policy_only_matches_packed_serving_logp_and_actions(tmp_path: Path) -> None:
+    """`serve_policy_only` skips Value/PRIV during serving: actions and `logp_behav`
+    agree identically with `packed_serve=True`, while `v_behav` is finite zeros."""
+    pk, st1 = _serve_round(tmp_path / "packed", 1, packed_serve=True)
+    po, st2 = _serve_round(tmp_path / "policy_only", 1, packed_serve=True, serve_policy_only=True)
+    for k in ("actor", "t_src", "tprob", "action", "iter"):
+        assert np.array_equal(pk[k], po[k], equal_nan=k == "tprob"), k
+    np.testing.assert_allclose(po["logp_behav"], pk["logp_behav"], rtol=0, atol=1e-5)
+    np.testing.assert_allclose(po["v_behav"], 0.0, rtol=0, atol=0)
+    for k in ("agree", "agree_n", "teacher_rows"):
+        assert st1[k] == st2[k], k
 
 
 def _meta(uid: int, t: int, *, boot: bool = False, practice: bool = False) -> np.ndarray:
@@ -2211,7 +2226,7 @@ def test_a_lane_draws_its_run_seeds_from_its_prereg_block(tmp_path: Path) -> Non
         ("throwaway", dict(campaign, run_seed_base=throwaway.start)),  # the default before
         ("student", {"run_seed_base": student.start}),
         ("span", dict(campaign, run_seed_base=student.stop - 1_000_000)),
-        ("slots", {"n_envs": 65}),
+        ("slots", {"n_envs": 257}),
         ("workers", dict(campaign, workers=81, n_envs=32)),
     ):
         with pytest.raises(L.UsageError, match=r"run seeds|n-envs"):
@@ -3442,7 +3457,9 @@ def test_a_filter_that_keeps_every_row_and_the_diagnostic_train_as_the_plain_upd
     row and the diagnostic only reads: both leave the very same nets."""
     base, net = _train(tmp_path, "off")
     assert all("adv_filter" not in u and "adv_diag" not in u for u in base)
-    assert all(u["prepass_rows_fwd"] == u["n_table"] - u["rows_dormant"] for u in base)
+    assert all(
+        u["rows_trained"] <= u["prepass_rows_fwd"] <= u["n_table"] - u["rows_dormant"] for u in base
+    )
     for mode in ("pi", "pi+v"):
         rows, n2 = _train(tmp_path, mode, adv_filter=mode, adv_filter_frac=0.0)
         _same_nets(net, n2)

@@ -438,3 +438,129 @@ def test_a_double_boss_segment_plays_to_the_outcome(won_run_captures) -> None:
         assert t.total_reward == pytest.approx(
             1.0 + 0.05 + 0.002 * (t.floor - cap.snap.total_floor() - 1)
         )
+
+
+def test_prioritized_practice_mix_validation_and_eviction() -> None:
+    m = P.check_practice_mix({"fail_weight": 8.0, "hp_loss_weight": 4.0, "hp_loss_frac": 0.35})
+    assert m == {"fail_weight": 8.0, "hp_loss_weight": 4.0, "hp_loss_frac": 0.35}
+    for bad in (
+        {"fail_weight": 0.5},
+        {"hp_loss_weight": float("nan")},
+        {"hp_loss_frac": 0.0},
+        {"hp_loss_frac": 1.2},
+    ):
+        with pytest.raises(ValueError):
+            P.check_practice_mix(bad)
+
+    q = P.PracticeQueues(worker=0, seed=7, mix=m, queue_len=8, max_uses=4)
+    assert q.prioritized
+    e_fail = q.add(fake("BOSS_ACT3_DOUBLE", 100), now=1)
+    q.mark_outcome(e_fail, lost=True, hp_loss_frac=1.0)
+    e_heavy = q.add(fake("BOSS_ACT3_DOUBLE", 101), now=2)
+    q.mark_outcome(e_heavy, lost=False, hp_loss_frac=0.40)
+    e_easy = q.add(fake("BOSS_ACT3_DOUBLE", 102), now=3)
+    q.mark_outcome(e_easy, lost=False, hp_loss_frac=0.10)
+    assert e_fail is not None and e_fail.weight == pytest.approx(8.0)
+    assert e_heavy is not None and e_heavy.weight == pytest.approx(4.0)
+    assert e_easy is not None and e_easy.weight == pytest.approx(1.0)
+
+    # Flood with 20 easy wins: prioritized entries survive eviction!
+    for k in range(20):
+        q.add(fake("BOSS_ACT3_DOUBLE", 200 + k), now=10 + k)
+    seeds = {e.cap.seed for e in q.q["BOSS_ACT3_DOUBLE"]}
+    assert 100 in seeds and 101 in seeds
+    assert 102 not in seeds
+    assert q.stats["priority/fail/BOSS_ACT3_DOUBLE"] == 1
+    assert q.stats["priority/hp_loss/BOSS_ACT3_DOUBLE"] == 1
+
+
+def test_prioritized_take_oversamples_hard_entries() -> None:
+    q = P.PracticeQueues(
+        worker=0,
+        seed=42,
+        mix={"fail_weight": 10.0, "hp_loss_weight": 4.0},
+        queue_len=16,
+        max_uses=10_000,
+    )
+    hard = q.add(fake("BOSS_ACT2", 999), now=0)
+    q.mark_outcome(hard, lost=True)
+    for k in range(10):
+        q.add(fake("BOSS_ACT2", k), now=1)
+    # Expected draw probability of seed 999 is 10 / (10 + 10) = 0.50 (vs 1/11 = 9% uniform).
+    hits = sum(1 for _ in range(1000) if q.take("BOSS_ACT2").cap.seed == 999)
+    assert 420 <= hits <= 580
+    assert q.stats["taken_priority/BOSS_ACT2"] == hits
+
+
+def test_pending_entries_survive_eviction_and_priority_cap_prevents_saturation() -> None:
+    q = P.PracticeQueues(
+        worker=0,
+        seed=11,
+        mix={"fail_weight": 2.0},
+        queue_len=8,
+        max_uses=4,
+    )
+    # Fill >= 50% (5/8) with weight=2.0 failures, plus 3 weight=1.0 wins.
+    for k in range(5):
+        e = q.add(fake("BOSS_ACT3_DOUBLE", k), now=k)
+        q.mark_outcome(e, lost=True)
+    for k in range(5, 8):
+        e = q.add(fake("BOSS_ACT3_DOUBLE", k), now=k)
+        q.mark_outcome(e, lost=False)
+    # Add an in-flight pending entry (simulating Boss #1 entry before outcome).
+    pend = q.add(fake("BOSS_ACT3_DOUBLE", 99), now=10)
+    assert pend is not None
+    pend.pending = True
+    # Above 50% priority cap, eviction falls back to FIFO (oldest non-pending) rather than
+    # evicting all weight=1.0 wins or the in-flight pending entry.
+    for k in range(100, 106):
+        e = q.add(fake("BOSS_ACT3_DOUBLE", k), now=k)
+        q.mark_outcome(e, lost=False)
+    assert pend in q.q["BOSS_ACT3_DOUBLE"]
+    q.mark_outcome(pend, lost=True)
+    assert not pend.pending and pend.weight == pytest.approx(2.0)
+    # Queue keeps healthy win diversity (weight=1.0 entries are not all starved out).
+    wins_in_q = sum(1 for e in q.q["BOSS_ACT3_DOUBLE"] if e.weight == pytest.approx(1.0))
+    assert wins_in_q >= 4
+
+
+def test_segment_source_fallback_seeds_do_not_consume_group_seeds() -> None:
+    q = P.PracticeQueues(worker=0, seed=1, mix={"share": 0.5}, min_active=8)
+    group_seeds = iter([1000, 1000, 1000, 1000])
+    fb_seeds = iter([9001, 9002])
+    src = P.SegmentSource(q, group_seeds, n_slots=2, fallback_seeds=fb_seeds)
+    # Slot 0 is a practice slot; queue is empty so it falls back to a full run using fb_seeds.
+    env0 = src.next(slot=0, t=0)
+    assert env0.seed == 9001 and src.stats["practice/run_fallback"] == 1
+    # Slot 1 is a full-run slot and still gets the first untouched group seed.
+    env1 = src.next(slot=1, t=0)
+    assert env1.seed == 1000
+
+
+def test_priority_cap_frac_zero_and_unreachable_cell_skip() -> None:
+    q = P.PracticeQueues(
+        worker=0,
+        seed=17,
+        mix={
+            "boss": 0.85,
+            "elite_mix": {"ELITE_ACT1": 0.4, "ELITE_ACT2": 0.6, "ELITE_ACT3": 0.0},
+            "fail_weight": 2.0,
+            "priority_cap_frac": 0.0,
+        },
+        queue_len=4,
+    )
+    # ELITE_ACT3 is neither directly sampled nor a fallback target -> skipped.
+    assert "ELITE_ACT3" not in q.reachable_cells
+    assert q.add(fake("ELITE_ACT3", 1), now=0) is None
+    assert q.stats["capture/skipped_unreachable/ELITE_ACT3"] == 1
+    # ELITE_ACT1 & ELITE_ACT2 remain reachable.
+    first = q.add(fake("ELITE_ACT1", 10), now=1)
+    assert first is not None
+    q.mark_outcome(first, lost=True)  # weight=2.0
+    for k in range(11, 15):
+        e = q.add(fake("ELITE_ACT1", k), now=k)
+        q.mark_outcome(e, lost=False)
+    # With priority_cap_frac=0.0, pure FIFO evicted the oldest entry despite weight=2.0.
+    assert first not in q.q["ELITE_ACT1"]
+    with pytest.raises(ValueError, match="priority_cap_frac"):
+        P.check_practice_mix({"priority_cap_frac": 1.5})

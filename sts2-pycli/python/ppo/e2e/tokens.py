@@ -1,70 +1,23 @@
-"""The e2e tokenizer: one SCHEMA.md row per decision, combat and out of combat (WP3b).
+"""端到端（e2e）Tokenizer：每次决策生成一行符合 SCHEMA.md 规范的数据，同时覆盖战斗内与战斗外（WP3b）。
 
-`encode(d)` turns one stored decision (`ppo.e2e.env.E2EDecision`, or any
-object with its fields: `decision_from_state` builds one from a recorded
-state) into a `Tok`: the token arrays of one row of the row batch
-(`contracts.ROW_FIELDS`), in the layout `docs/experiments/
-2026-11-03-ironclad-e2e-v111/SCHEMA.md` fixes:
+`encode(d)` 将单条已存储决策（`ppo.e2e.env.E2EDecision` 或任意具备其字段的对象；`decision_from_state` 可从录制状态构造该对象）编码为一个 `Tok`，即行批次（`contracts.ROW_FIELDS`）中单行的 Token 数组，布局遵循 `docs/experiments/2026-11-03-ironclad-e2e-v111/SCHEMA.md` 的定义：
 
-* token 0 `RUNCTX` (the state token), tokens 1-5 the summaries (draw,
-  discard, exhaust, deck, relics; each owns pool entries), then one or two
-  `BOSS` tokens (`full_map()["boss"]`, `["second_boss"]`);
-* a combat row continues with #1081's S_ctx block, bit for bit: the tokens
-  `combat_ctx.tokens.tokens(snapshot, obs_actions, rollout_features(bv),
-  "S_ctx")` builds, its 15 categorical slots passed through the combat
-  teacher's `RareMap` exactly as `combat_ppo.encode.Encoder.encode` does, its
-  122 continuous columns saturated to float16 (`teacher_slice` is byte-equal
-  to `Encoder.encode`'s arrays, X-C). The tokenizer only appends trailing
-  columns: content ids (`X_ID_*`, from the slots BEFORE the RareMap, so the
-  student sees every id), `X_KIND`, `X_POS`, the tactical columns
-  (`E_MAXDMG`, `E_KILLABLE`, `S_HP_LOSS_END`), `K_PICKED`, and the WP-ENG-1
-  telegraph and forecast once the wheel has the getters. Every legal action
-  keeps its token; members of a merged class after the first carry
-  `TF_HIDDEN`;
-* an out-of-combat (OOC) row continues with the run body (`DECK`, `RELIC`,
-  `POTION`, `OFFER`, `MAPNODE` on map decisions) and one `OPT_*` token per
-  merged class.
+* Token 0 为 `RUNCTX`（状态 Token），Token 1-5 为汇总 Token（抽牌堆、弃牌堆、消耗堆、牌组、遗物，各自拥有对应的 pool 条目），随后是 1 个或 2 个 `BOSS` Token（`full_map()["boss"]`、`["second_boss"]`）；
+* 战斗行紧接着包含 #1081 的 S_ctx 区块，逐比特一致：即 `combat_ctx.tokens.tokens(snapshot, obs_actions, rollout_features(bv), "S_ctx")` 构建的 Token，其 15 个类别槽位（categorical slots）与 `combat_ppo.encode.Encoder.encode` 完全一致地经过战斗 teacher 的 `RareMap`，其 122 个连续列饱和截断为 float16（`teacher_slice` 与 `Encoder.encode` 的数组按字节完全一致，X-C）。Tokenizer 仅在末尾追加扩展列：内容 ID（`X_ID_*`，取自经过 RareMap 之前的原始槽位，以便 student 看到全部 ID）、`X_KIND`、`X_POS`、战术列（`E_MAXDMG`、`E_KILLABLE`、`S_HP_LOSS_END`）、`K_PICKED`，以及在 wheel 提供对应 getter 后填入的 WP-ENG-1 telegraph 与 forecast 信息。每个合法动作都会保留其 Token；同一合并等价类（merged class）中除首个成员外的其余成员均带有 `TF_HIDDEN` 标志；
+* 战斗外（OOC）行紧接着包含局内主体 Token（`DECK`、`RELIC`、`POTION`、`OFFER`，以及地图决策时的 `MAPNODE`），随后每个合并等价类对应一个 `OPT_*` Token。
 
-A row of another character's run, and an Ironclad row in a launch that
-declares it, also carries the "chars" fill event (GH #1373, SCHEMA.md section
-13): the character in RUNCTX's `X_CHAR`, and on a combat row the pet (`ALLY`:
-Osty) and the orb belt (`ORB`) between the `BOSS` tokens and the S_ctx block,
-`E_DOOMED` on the enemies, and the Osty and Frost terms of `S_HP_LOSS_END`.
-Since GH #1197 such a row also prices its tactical and S_ctx damage / block
-columns live (`tactical.live_snapshot`, SCHEMA.md 13.5) and carries the star
-cost, dies-first, turn-counter, player-Doom and armed-relic columns (13.2).
-Without the declaration an Ironclad row is unchanged.
+其他角色对局的行，以及在声明该事件的启动配置下的 Ironclad 行，还会携带 "chars" 填充事件（GH #1373，SCHEMA.md 第 13 节）：在 RUNCTX 的 `X_CHAR` 中记录角色，并在战斗行的 `BOSS` Token 与 S_ctx 区块之间插入宠物（`ALLY`：Osty）与充能球栏位（`ORB`），在敌人 Token 上写入 `E_DOOMED`，并在 `S_HP_LOSS_END` 中计入 Osty 与 Frost 项。自 GH #1197 起，此类行还会实时计算其战术列与 S_ctx 伤害/格挡列（`tactical.live_snapshot`，SCHEMA.md 13.5），并携带 star 消耗、先死判定（dies-first）、回合计数器、玩家 Doom 以及遗物就绪（armed-relic）列（13.2）。未声明该事件时，Ironclad 行的布局保持不变。
 
-PRIV tokens (value only) go in the separate `pcat`/`pcont`/`psec` arrays:
-the true top-10 draw (`PRIV_DRAW`), the true next moves (`PRIV_ENEMY`, once
-the wheel has `peek_intents`) and this act's room queues and the later
-bosses (`PRIV_RUN`, from the `PrivSource`). The policy part reads only the
-belief view, the legal actions in its index space, and the run through the
-env's `contracts.POLICY_CALLS` facade; it never reads a PRIV source.
+PRIV Token（仅限 Value 使用）存放在独立的 `pcat`/`pcont`/`psec` 数组中：真实抽牌堆顶 10 张牌（`PRIV_DRAW`）、敌人真实后续行动（`PRIV_ENEMY`，在 wheel 提供 `peek_intents` 后启用）以及本幕房间队列与后续幕的 Boss（`PRIV_RUN`，来自 `PrivSource`）。Policy 部分仅读取 belief view、其索引空间中的合法动作，以及经由 env 的 `contracts.POLICY_CALLS` 外观（facade）暴露的对局信息；绝不会读取任何 PRIV 数据源。
 
-Two entry points:
+两个入口点：
 
-* `Tokenizer`, the `contracts.Tokenizer` the env and the actor drive with
-  `contracts.EnvDecision`s (SCHEMA.md §8.2): `reset_fight`, `observe`,
-  `encode`, `encode_priv`. It keeps the fight's `IntentLog` itself.
-* `encode(d)` for an `env.E2EDecision`-like object that carries its own
-  combat view (`snap` with `ehist`, `d_bv`) and `rm`; `decision_from_state`
-  builds one from a recorded state (`RecordedDecision`).
+* `Tokenizer`：由 env 和 actor 通过 `contracts.EnvDecision` 驱动的 `contracts.Tokenizer`（SCHEMA.md §8.2），提供 `reset_fight`、`observe`、`encode`、`encode_priv` 方法，并自行维护每场战斗的 `IntentLog`。
+* `encode(d)`：面向自带战斗视图（含 `ehist` 的 `snap`、`d_bv`）与 `rm` 的类 `env.E2EDecision` 对象；`decision_from_state` 可从录制状态（`RecordedDecision`）构造此类对象。
 
-The policy part reads the run as `contracts.POLICY_CALLS` (schema revision 2)
-allows: `honest_obs(obs)` out of combat (no run seed; event previews through
-`honest_event_options`, so the O_EV_* columns are `event_delta_columns`),
-else the run facade (`rm.master_deck_enchantments`, `rm.ascension_level`,
-`rm.pending_enchantment`, `rm.act_floor` included), and in combat the belief
-view, whose `encounter_id` (WP-ENG-1) fills RUNCTX's `X_ID_AUX`.
+Policy 部分严格按 `contracts.POLICY_CALLS`（schema revision 2）的许可读取对局信息：战斗外通过 `honest_obs(obs)` 读取（不含对局种子；事件预览经由 `honest_event_options`，因此 `O_EV_*` 列由 `event_delta_columns` 生成），其余通过 run facade（包括 `rm.master_deck_enchantments`、`rm.ascension_level`、`rm.pending_enchantment`、`rm.act_floor`）读取；战斗内则读取 belief view，其中 `encounter_id`（WP-ENG-1）用于填充 RUNCTX 的 `X_ID_AUX`。
 
-Caching (X-T): the run-static reads (map, bosses, PRIV room counts) once per
-(run, act, floor), and one-entry memos for the parts that are pure functions
-of an input the next decision usually repeats: the deck summary, the relic
-counts and the PRIV_DRAW rows (a draw reuses the rows of the cards still in
-the window). Outputs never alias a cached array; `memo_state` and
-`memo_restore` let a timing harness replay a call with the memos as the run
-left them (`ppo.e2e.tokcheck`).
+缓存机制（X-T）：对局静态只读数据（地图、Boss、PRIV 房间计数）按 `(run, act, floor)` 缓存一次；对于下一次决策通常会重复相同输入的纯函数部分，则使用单条目备忘录（one-entry memos）：牌组汇总、遗物计数以及 PRIV_DRAW 行（抽牌时复用仍在窗口内的卡牌行）。输出结果绝不与缓存数组共享引用（alias）；`memo_state` 与 `memo_restore` 支持计时测试框架按对局当时的备忘录状态重放调用（`ppo.e2e.tokcheck`）。
 """
 
 from __future__ import annotations
@@ -102,7 +55,7 @@ _ROOM_OF_NODE = {
 _CARDLIKE = ("HAND", "DRAW_UNK", "DRAW_TOP", "DRAW_BOT", "DISCARD", "EXHAUST", "PLAY", "ACT_PLAY")
 
 
-# ── the row ──────────────────────────────────────────────────────────────
+# ── 行数据结构（row） ────────────────────────────────────────────────────
 
 
 def _u16(x: Any) -> np.ndarray:
@@ -111,7 +64,7 @@ def _u16(x: Any) -> np.ndarray:
 
 @dataclass
 class Tok:
-    """One decision's slice of the row batch: everything but the actor's fields."""
+    """行批次中单次决策对应的切片：包含除 actor 侧字段之外的全部数据。"""
 
     is_combat: bool
     dtype: int
@@ -148,7 +101,7 @@ class Tok:
         return len(self.psec)
 
     def policy_arrays(self) -> tuple[np.ndarray, ...]:
-        """Everything the policy trunk and heads read (T14 compares these)."""
+        """Policy 主干与各个 head 所读取的全部数组（T14 用于对比这些数组）。"""
         return (
             self.cat,
             self.cont,
@@ -165,7 +118,7 @@ class Tok:
         )
 
     def teacher(self) -> dict[str, Any]:
-        """The combat teacher's view (`contracts.teacher_slice` of this row)."""
+        """战斗 teacher 视角的切片（该行的 `contracts.teacher_slice`）。"""
         lo, hi = self.sctx_lo, self.sctx_lo + self.n_sctx
         return {
             "cat": self.cat[lo:hi, :NS_CAT],
@@ -197,8 +150,8 @@ def row_batch(
     tprob: list[np.ndarray] | None = None,
     **row_fields: Any,
 ) -> dict[str, np.ndarray]:
-    """A `contracts` row batch of `toks`. Per-row fields default to
-    `ACTOR_DEFAULTS` (a scalar or a per-row list overrides), `tprob` to NaN."""
+    """将一组 `toks` 组装为 `contracts` 规范的行批次。逐行字段默认取自
+    `ACTOR_DEFAULTS`（可传入标量或逐行列表覆盖），`tprob` 默认填充 NaN。"""
     n = len(toks)
     F = CT.FIELDS
 
@@ -258,13 +211,13 @@ def row_batch(
     return b
 
 
-# ── lookup tables ────────────────────────────────────────────────────────
+# ── 查找表 ───────────────────────────────────────────────────────────────
 
 
 @lru_cache(maxsize=4)
 def _luts(game_version: str) -> dict[str, np.ndarray]:
-    """S_ctx table row -> content id, per content slot (PAD -> NONE, UNK -> UNK_*)."""
-    del game_version  # the cache key: S_ctx's tables follow the selected build
+    """按内容槽位建立 S_ctx 词表行号 -> 内容 ID 的映射表（PAD -> NONE，UNK -> UNK_*）。"""
+    del game_version  # 仅作为缓存键：S_ctx 词表随当前选定的游戏构建版本变化
     tv, v = T.vocab(), V.load()
     out = {}
     for slot, reg in (
@@ -296,11 +249,10 @@ _ID_SLOTS = ("card", "relic", "potion", "power", "monster", "enchantment")
 
 @lru_cache(maxsize=4)
 def _id_tables(game_version: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """The S_ctx content ids per section in one gather: for each section and
-    role (MAIN, MOD, REL, and MAIN's EPOWER card fallback), the S_ctx slot
-    column it reads (`col`, `[64, 4]`) and that slot's offset (`base`) into
-    `joined`, every slot's `luts()` table after a zero block (a role a
-    section lacks reads the zero block)."""
+    """一次 gather 完成各 Section 的 S_ctx 内容 ID 查找：针对每个 Section 与角色
+    （MAIN、MOD、REL 以及 MAIN 的 EPOWER 卡牌回退），返回其读取的 S_ctx 槽位列索引
+    （`col`，`[64, 4]`）及该槽位在 `joined` 中的偏移量（`base`）；`joined` 由一段
+    零值块后接各槽位的 `luts()` 表拼接而成（某 Section 缺失的角色会读取零值块）。"""
     L = _luts(game_version)
     zero = max(len(L[x]) for x in _ID_SLOTS)
     off, parts, at = {}, [np.zeros(zero, np.int16)], zero
@@ -378,18 +330,16 @@ def _pos(i: int) -> int:
     return min(int(i) + 1, 63)
 
 
-# ── token buffer ─────────────────────────────────────────────────────────
+# ── Token 缓冲区 ────────────────────────────────────────────────────────
 
 
-# One-entry memos (X-T "SUMMARY caching"), one set per run: a part of the row that
-# is a pure function of its key is reused while the key equals the same run's
-# previous call's. Consecutive decisions of a fight share the master deck and the
-# relics on almost every step, and the true top-10 draw within a turn. A worker
-# encodes its env slots round-robin, so the memos are keyed by (run, slot): each run
-# hits its own entries as if it ran alone (GH #1097 TOK-1). The value depends only
-# on the content key, so a run key only decides who hits. Values are never exposed:
-# callers copy them into the row. `clear_cache` drops a run's memos with its
-# run-static entry; `_MEMO_MAX` bounds the rest.
+# 单条目备忘录（X-T "SUMMARY caching"），按对局各自维护一组：行中属于其键的纯函数的
+# 部分，只要键与同一对局上一次调用相同即可直接复用。同一场战斗中的连续决策几乎每步都
+# 共享相同的主牌组与遗物，同一回合内也共享真实的抽牌堆顶 10 张牌。单个 worker 会轮询
+# 编码其各个 env 槽位，因此备忘录按 `(run, slot)` 索引，使每局都能像独立运行一样命中
+# 自身缓存（GH #1097 TOK-1）。缓存值仅依赖内容键，run 键只决定命中归属。缓存值从不
+# 对外直接暴露：调用方会将其拷贝至输出行中。`clear_cache` 会随对局静态缓存一并清除
+# 该局的备忘录；其余条目由 `_MEMO_MAX` 限制总容量。
 _MEMO: dict[tuple[Any, str], tuple[Any, Any]] = {}
 _MEMO_MAX = 4096
 
@@ -410,7 +360,7 @@ def _memo_put(run: Any, slot: str, entry: tuple[Any, Any]) -> None:
 
 
 def _memo_key(d: Any) -> Any:
-    """The memos' run key of a decision: `_Run.key` without building a `_Run`."""
+    """获取单次决策在备忘录中的 run 键：无需构造 `_Run` 即可得到与 `_Run.key` 一致的键。"""
     rk = getattr(d, "run_key", None)
     if rk is not None:
         return rk
@@ -419,7 +369,7 @@ def _memo_key(d: Any) -> Any:
 
 
 def memo_state() -> dict[tuple[Any, str], tuple[Any, Any]]:
-    """The memos, for a timing harness to replay a call as it ran."""
+    """导出当前备忘录状态，供计时测试框架按对局实际运行状态重放调用。"""
     return dict(_MEMO)
 
 
@@ -432,7 +382,7 @@ _ABSENT_ROWS: dict[int, np.ndarray] = {}
 
 
 def _absent_rows(n: int) -> np.ndarray:
-    """`n` absent cat rows (a copy of a cached tile)."""
+    """生成 `n` 行默认缺省 cat 数组（对缓存平铺模板的拷贝）。"""
     t = _ABSENT_ROWS.get(n)
     if t is None:
         t = _ABSENT_ROWS[n] = np.tile(_ABSENT_CAT, (n, 1))
@@ -440,11 +390,10 @@ def _absent_rows(n: int) -> np.ndarray:
 
 
 class _Buf:
-    """Growable token rows for the head and the OOC body.
+    """用于行头部与 OOC 主体的可动态扩容 Token 行缓冲区。
 
-    Rows live in preallocated arrays (X-T: no per-token allocation, no
-    stacking); `new` returns views of the next row, so a caller finishes a
-    row before it asks for the next one (a growth step copies the rows)."""
+    所有行存放在预分配数组中（X-T：避免逐 Token 分配与堆叠）；`new` 返回下一行的
+    数组视图，因此调用方必须在请求下一行前填完当前行（扩容时会拷贝已有行）。"""
 
     def __init__(self, cap: int = 16) -> None:
         self._cat = _absent_rows(cap)
@@ -485,13 +434,13 @@ class _Buf:
         return self._cat[:n], self._cont[:n], self._sec[:n], self._flags[:n]
 
 
-# ── run view: what the policy may read ───────────────────────────────────
+# ── 局内只读视图：Policy 可读取的内容 ───────────────────────────────────
 
 
 class _Run:
-    """The run reads of one decision: `honest_obs(run_obs)` first (out of
-    combat), then the policy facade (`contracts.POLICY_CALLS`'s `rm.*`): the
-    env's `PolicySource.run()`, or a legacy decision's `rm`."""
+    """单次决策的对局读取入口：战斗外优先读取 `honest_obs(run_obs)`，其次通过
+    Policy 外观（`contracts.POLICY_CALLS` 中的 `rm.*`）读取，即 env 的
+    `PolicySource.run()` 或旧版决策对象的 `rm`。"""
 
     def __init__(self, d: Any) -> None:
         self.d = d
@@ -501,7 +450,7 @@ class _Run:
         else:
             self.f = (pol() if callable(pol) else pol).run()
         obs = getattr(d, "run_obs", None)
-        # The policy reads `obs` only as `honest_obs(obs)`; an `_EnvView`'s is already.
+        # Policy 仅允许以 `honest_obs(obs)` 形式读取 `obs`；`_EnvView` 的 obs 已预先净化。
         self.obs = {} if not obs else obs if isinstance(d, _EnvView) else CT.honest_obs(obs)
         self._relics: list[Any] | None = None
         self._deck: list[Any] | None = None
@@ -509,8 +458,7 @@ class _Run:
         self._floor: int | None = None
         self._char: int | None = None
         rk = getattr(d, "run_key", None)
-        # The run-static cache key: the run uid on the env path, else the run
-        # object (checked with `is`).
+        # 对局静态缓存键：在 env 路径下使用 run uid，否则使用 run 对象本身（以 `is` 校验）。
         self.key, self.anchor = (rk, rk) if rk is not None else (id(d.rm), d.rm)
 
     def act(self) -> int:
@@ -524,8 +472,7 @@ class _Run:
         return self._floor
 
     def read(self, name: str) -> Any:
-        """A facade read (`rm.<name>`, called if it is a method); None when the
-        facade lacks it."""
+        """执行外观读取（`rm.<name>`，若是方法则调用之）；外观不支持时返回 None。"""
         v = getattr(self.f, name, None)
         return v() if callable(v) else v
 
@@ -553,8 +500,8 @@ class _Run:
         return self.obs["map"] if "map" in self.obs else self.f.full_map()
 
     def act_floor(self, fm: dict[str, Any]) -> int:
-        """`rm.act_floor()`; without the read, the map row + 1 (0 before the
-        first node), which equals it on every one of 916 recorded states."""
+        """读取 `rm.act_floor()`；若无此接口，则回退为地图行号 + 1（首个节点前为 0），
+        该值在全部 916 条录制状态上均与 `rm.act_floor()` 一致。"""
         if "act_floor" in self.obs:
             return int(self.obs["act_floor"])
         a = self.read("act_floor")
@@ -571,10 +518,10 @@ class _Run:
             return int(a)
         from . import factory
 
-        return int(factory.ASCENSION)  # the campaign's construction (plan §3.1)
+        return int(factory.ASCENSION)  # 本次训练计划的默认构造配置（plan §3.1）
 
 
-# ── head: RUNCTX, SUMMARY, BOSS ──────────────────────────────────────────
+# ── 头部：RUNCTX、SUMMARY、BOSS ──────────────────────────────────────────
 
 
 def _bosses(fm: dict[str, Any]) -> list[str]:
@@ -582,18 +529,16 @@ def _bosses(fm: dict[str, Any]) -> list[str]:
 
 
 def bosses_left(act: int, n_this_act: int, ascension: int) -> int:
-    """Boss fights left in the run, this act's included: the visible run
-    structure (three acts; from A10 act 3 ends in two bosses). `n_this_act`
-    counts this act's bosses not yet beaten (`bosses_beaten`)."""
+    """本局剩余的 Boss 战总数（含本幕）：基于可见对局结构（共三幕；从 A10 起
+    第 3 幕末尾包含双 Boss）。`n_this_act` 为本幕尚未击败的 Boss 数（见 `bosses_beaten`）。"""
     later = sum(2 if a == 3 and ascension >= 10 else 1 for a in range(act + 1, 4))
     return n_this_act + later
 
 
 def bosses_beaten(fm: dict[str, Any], in_combat: bool) -> int:
-    """This act's bosses already beaten (review finding TOK-3): those on map rows
-    below the current one (boss 1 during the A10 act-3 boss 2), and the current row's
-    boss once its fight is over (its card reward and boss relic). A boss room's
-    decisions before its fight's end are combat decisions."""
+    """统计本幕已击败的 Boss 数量（评审发现 TOK-3）：包括位于当前行下方地图行上的
+    Boss（如 A10 第 3 幕第 2 个 Boss 战期间的第 1 个 Boss），以及当前行 Boss 在战斗
+    结束后（卡牌奖励与 Boss 遗物阶段）的计数。Boss 房战斗结束前的所有决策均为战斗决策。"""
     cur = _cur_row(fm)
     rows = [
         int(b["row"])
@@ -614,23 +559,22 @@ def _boss_row(fm: dict[str, Any]) -> int:
 
 
 def _sel_spec(d: Any) -> tuple[float, ...]:
-    """`(min, max, picked, can_skip)` of the open selection, raw counts: the
-    env's `Selection` (`d.sel`, SCHEMA.md §2.4; zeros on every type but
-    COMBAT_CHOICE and CARD_GRANT)."""
+    """当前打开选择界面的 `(min, max, picked, can_skip)` 原始计数：取自 env 的
+    `Selection`（`d.sel`，SCHEMA.md §2.4；除 COMBAT_CHOICE 与 CARD_GRANT 外均为 0）。"""
     s = getattr(d, "sel", None) or CT.NO_SELECTION
     return float(s.min), float(s.max), float(s.picked), float(s.can_skip)
 
 
 def _encounter_id(d: Any) -> Any:
-    """This fight's encounter id: `bv.encounter_id` (WP-ENG-1, `POLICY_CALLS`),
-    None before the wheel has the getter."""
+    """当前战斗的 encounter ID：取自 `bv.encounter_id`（WP-ENG-1，`POLICY_CALLS`），
+    在 wheel 提供该 getter 前返回 None。"""
     bv = getattr(d, "bv", None)
     enc = getattr(bv, "encounter_id", None) if bv is not None else None
     return enc() if callable(enc) else enc
 
 
 def _event_name(d: Any, run: _Run) -> Any:
-    """`rm.current_event_name()` on EVENT and NEOW: the env's `event_name`."""
+    """EVENT 与 NEOW 决策下的 `rm.current_event_name()`：优先取 env 提供的 `event_name`。"""
     ev = getattr(d, "event_name", None)
     if ev:
         return ev
@@ -688,7 +632,7 @@ def _runctx(
 
 
 def _summary(buf: _Buf, sec: str, members: dict[int, float], n_upg: int, n_ench: int) -> None:
-    """A pooled summary token: one pool entry per distinct id (weight = count)."""
+    """生成一个池化汇总 Token：每个不同 ID 对应一条 pool 条目（权重 = 出现次数）。"""
     pos = len(buf)
     _cat, cont = buf.new(sec, CT.TF_POOLED)
     n = sum(members.values())
@@ -739,8 +683,8 @@ def _card_vid(cid: Any) -> int:
 def _pile_summary(
     counted: list[tuple[dict[str, Any], Any]], *singles: list[dict[str, Any]]
 ) -> tuple[dict[int, float], int, int]:
-    """Per-id counts of a snapshot pile: `(card, count)` pairs, then single
-    cards (the draw pile's known top and bottom)."""
+    """统计快照牌堆中各卡牌 ID 的数量：先汇总 `(card, count)` 对，再汇总单张牌
+    （抽牌堆已知顶部与底部卡牌）。"""
     c: dict[int, float] = {}
     n_upg = n_ench = 0
     for card, n in counted:
@@ -762,13 +706,13 @@ def _pile_summary(
     return c, n_upg, n_ench
 
 
-# Run-static reads, cached per (run, act, floor): the map, the bosses and the
-# PRIV room counts change only when the run moves to another room (X-T
-# "tokenizer caching"). Keyed by the run object's identity (checked with `is`).
+# 对局静态只读数据，按 `(run, act, floor)` 缓存：地图、Boss 与 PRIV 房间计数
+# 仅在进入新房间时才发生变化（X-T "tokenizer caching"）。按对局对象的身份索引
+# （使用 `is` 校验）。
 _STATIC: dict[int, tuple[Any, tuple[int, int], dict[str, Any]]] = {}
 _STATIC_MAX = 512
-# Run uids one `Tokenizer` tracks for restart detection, least recent dropped
-# first (with its run-static entry), so a long-lived worker stays bounded.
+# 单个 `Tokenizer` 为检测对局重开而跟踪的 run uid 数量上限，最久未使用的条目优先淘汰
+# （连同其对局静态缓存），确保长期运行的 worker 内存有界。
 _T_MAX = 4096
 
 
@@ -795,7 +739,7 @@ def _static(run: _Run) -> dict[str, Any]:
 
 
 def clear_cache(key: Any = None) -> None:
-    """Drop the run-static cache and the memos: all of them, or one run's (`_Run.key`)."""
+    """清空对局静态缓存与备忘录：清空全部，或仅清空指定对局（`_Run.key`）的条目。"""
     if key is None:
         _STATIC.clear()
         _MEMO.clear()
@@ -806,10 +750,9 @@ def clear_cache(key: Any = None) -> None:
 
 
 def run_char(run: _Run) -> int:
-    """X_CHAR of the row (`contracts.CHAR_ID`), or 0 when it carries no "chars"
-    data (SCHEMA.md section 13): an Ironclad run in a process that does not
-    declare the event (`factory.fill_chars`), or a run view without the
-    `character` read (a recording that predates it)."""
+    """返回该行的 X_CHAR（`contracts.CHAR_ID`）；若不携带 "chars" 数据
+    （SCHEMA.md 第 13 节）则返回 0：包括未声明该事件（`factory.fill_chars`）的
+    进程中的 Ironclad 对局，或缺少 `character` 读取接口的对局视图（早于该字段的录制数据）。"""
     if run._char is None:
         c = run.obs.get("character")
         if c is None:
@@ -822,7 +765,7 @@ def run_char(run: _Run) -> int:
 
 
 def _ironclad_chars() -> bool:
-    """Whether this process's Ironclad rows carry the "chars" event."""
+    """当前进程中的 Ironclad 行是否携带 "chars" 事件。"""
     import os
 
     from . import factory
@@ -831,7 +774,7 @@ def _ironclad_chars() -> bool:
 
 
 def _ally(buf: _Buf, species: str, o: dict[str, Any]) -> None:
-    """One ALLY token: a pet (`$.player.osty`, `$.player.wuppy`) and its HP."""
+    """生成一个 ALLY Token：宠物（`$.player.osty`、`$.player.wuppy`）及其生命值。"""
     cat, cont = buf.new("ALLY")
     cat[XC["X_ID_MAIN"]] = _vid("monster", species)
     hp, mhp = _f(o.get("hp")), max(1.0, _f(o.get("max_hp")))
@@ -842,9 +785,9 @@ def _ally(buf: _Buf, species: str, o: dict[str, Any]) -> None:
 
 
 def _chars_tokens(buf: _Buf, player: dict[str, Any]) -> None:
-    """The "chars" tokens of a combat row, after the BOSS tokens: the pets
-    (`ALLY`: Osty, then the "fool" event's Wuppy, alive or dead), the orb belt
-    (`ORB`, one per slot), then the "fool" event's ARROW and MELODY tokens."""
+    """战斗行中位于 BOSS Token 之后的 "chars" Token：宠物（`ALLY`：Osty，随后是
+    "fool" 事件的 Wuppy，无论存活或阵亡）、充能球栏位（`ORB`，每槽位一个），
+    以及 "fool" 事件的 ARROW 与 MELODY Token。"""
     o = player.get("osty")
     if o:
         _ally(buf, "Osty", o)
@@ -868,9 +811,8 @@ def _chars_tokens(buf: _Buf, player: dict[str, Any]) -> None:
 
 
 def _fool_tokens(buf: _Buf, fool: dict[str, Any]) -> None:
-    """The "fool" event's ARROW and MELODY tokens (SCHEMA.md section 13.6) from
-    `$.player.fool`: one ARROW per slot, a pending Shoot slot as one more ready
-    arrow after them, then the MELODY token."""
+    """从 `$.player.fool` 生成 "fool" 事件的 ARROW 与 MELODY Token（SCHEMA.md 第 13.6 节）：
+    每个槽位一个 ARROW，待发射的 Shoot 槽位作为其后的额外就绪箭矢，最后生成 MELODY Token。"""
     cap = CT.FOOL_COUNT_CAP
     slots = [(int(a[0]), int(a[1])) for a in fool.get("arrows") or []]
     nxt = int(fool.get("next", -1))
@@ -892,7 +834,7 @@ def _fool_tokens(buf: _Buf, fool: dict[str, Any]) -> None:
 
 
 def _impaled(player: dict[str, Any] | None) -> dict[int, int]:
-    """`$.player.fool.impaled`: encounter index -> arrows impaled in that enemy."""
+    """解析 `$.player.fool.impaled`：敌人索引 -> 刺入该敌人的箭矢数量。"""
     fool = (player or {}).get("fool") or {}
     return {int(j): int(n) for j, n in fool.get("impaled") or []}
 
@@ -904,10 +846,10 @@ def _head(
     room: str | None,
     player: dict[str, Any] | None = None,
 ) -> tuple[_Buf, list[Any], list[Any]]:
-    """The head. `player` is `state_to_dict(bv)["player"]` on a combat row of
-    another character's run (`run_char(run) != 0`), else None."""
-    # A combat head is at most 8 tokens (29 with the "chars" and "fool" tokens); an OOC
-    # row grows from 64.
+    """构建行头部 Token。在其他角色对局的战斗行中（`run_char(run) != 0`），
+    `player` 为 `state_to_dict(bv)["player"]`，否则为 None。"""
+    # 战斗行头部最多 8 个 Token（包含 "chars" 与 "fool" Token 时最多 29 个）；
+    # OOC 行从 64 容量起步动态扩容。
     buf = _Buf(8 if d.is_combat else 64)
     stc = _static(run)
     fm = stc["fm"]
@@ -934,23 +876,134 @@ def _head(
         cat[XC["X_ID_MAIN"]] = _vid("encounter", b)
         cont[XF["B_ORDER"]] = float(k)
         cont[XF["B_ACT"]] = act / 3.0
+    from . import factory
+
+    if factory.fill_run_history():
+        _run_history_tokens(buf, run)
+    if factory.fill_route_relic():
+        _route_context_tokens(buf, d, stc)
     if player is not None:
         _chars_tokens(buf, player)
     return buf, deck, ench
 
 
-# ── combat ───────────────────────────────────────────────────────────────
+def _route_context_tokens(buf: _Buf, d: Any, stc: dict[str, Any]) -> None:
+    """生成 "route-relic" 填充事件的头部路线摘要 Token（ROUTE_CTX 与非 MAP 下的 ROUTE_NEXT），
+    与 Rust 侧 `sts2_e2e::tokens::route_context_tokens` 逐比特一致。"""
+    cached = stc.get("route_ctx")
+    if cached is None:
+        fm = stc["fm"]
+        nodes = _map_nodes(fm)
+        boss_row = _boss_row(fm)
+        rt = _route(nodes, boss_row)
+        cur = fm.get("current_coord")
+        if not cur:
+            row0 = [k for k in nodes if k[1] == 0]
+            if len(row0) == 1:
+                cur = {"col": row0[0][0], "row": 0}
+        cur_row = int(cur["row"]) if cur else -1
+        if cur and (int(cur["col"]), cur_row) in nodes:
+            raw_kids = [k for k in _kids(nodes[int(cur["col"]), cur_row]) if k in nodes]
+        else:
+            raw_kids = [k for k in nodes if k[1] == cur_row + 1]
+        next_keys = sorted(set(raw_kids), key=lambda k: (k[0], k[1]))[: CT.MAX_ROUTE_NEXT]
+        next_items = [
+            (
+                CT.ROOM_ID[_ROOM_OF_NODE.get(str(nodes[k].get("type")), "unknown")],
+                k[0],
+                rt[k],
+            )
+            for k in next_keys
+            if k in rt
+        ]
+        rooms = {r for r, _col, _st in next_items}
+        ctx_room = next(iter(rooms)) if len(rooms) == 1 else 0
+        if next_items:
+            ks = [st for _r, _col, st in next_items]
+            agg: tuple[float, ...] = (
+                min(k[0] for k in ks),
+                max(k[1] for k in ks),
+                min(k[2] for k in ks),
+                max(k[3] for k in ks),
+                max(k[4] for k in ks),
+                max(k[5] for k in ks),
+                min(k[6] for k in ks),
+                float(max(0, boss_row - cur_row)),
+            )
+        else:
+            agg = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, float(max(0, boss_row - cur_row)))
+        cached = (ctx_room, len(next_items), agg, next_items)
+        stc["route_ctx"] = cached
+    ctx_room, n_next, agg, next_items = cached
+    cat, cont = buf.new("ROUTE_CTX")
+    cat[XC["X_ROOM"]] = ctx_room
+    cat[XC["X_POS"]] = _pos(n_next)
+    _route_cols(cont, agg)
+    if d.dtype != DT["MAP"]:
+        for room_id, col, st in next_items:
+            ncat, ncont = buf.new("ROUTE_NEXT")
+            ncat[XC["X_ROOM"]] = room_id
+            ncat[XC["X_POS"]] = _pos(col)
+            _route_cols(ncont, st)
+
+
+def _run_history_tokens(buf: _Buf, run: _Run) -> None:
+    """生成 "run-history" 填充事件的 3 个头部 Token（HIST_CTX、HIST_ENCOUNTERS、HIST_EVENTS），
+    与 Rust 侧 `sts2_e2e::tokens::run_history_tokens` 逐比特一致。"""
+    h = run.read("run_history") or {}
+    norm = list(h.get("act_normal_encounters") or ())
+    elites = list(h.get("act_elite_encounters") or ())
+    events = list(h.get("visited_events") or ())
+
+    cat, cont = buf.new("HIST_CTX")
+    cat[XC["X_ID_MAIN"]] = _vid("encounter", elites[-1]) if elites else 0
+    cat[XC["X_ID_AUX"]] = _vid("encounter", norm[-1]) if norm else 0
+    cont[XF["H_MONSTERS"]] = float(h.get("monster_combats_this_act", 0)) / 10.0
+    cont[XF["H_ELITES"]] = float(h.get("elite_combats_this_act", 0)) / 5.0
+    cont[XF["H_EVENTS"]] = float(h.get("events_visited_this_act", 0)) / 10.0
+    cont[XF["H_UNK_MONSTER"]] = float(h.get("unk_monster_prob", 0.0))
+    cont[XF["H_UNK_SHOP"]] = float(h.get("unk_shop_prob", 0.0))
+    cont[XF["H_UNK_TREASURE"]] = float(h.get("unk_treasure_prob", 0.0))
+
+    enc_counts: dict[int, float] = {}
+    for e in norm:
+        vid = _vid("encounter", e)
+        enc_counts[vid] = enc_counts.get(vid, 0.0) + 1.0
+    for e in elites:
+        vid = _vid("encounter", e)
+        enc_counts[vid] = enc_counts.get(vid, 0.0) + 2.0
+    p_enc = buf.n
+    buf.new("HIST_ENCOUNTERS", CT.TF_POOLED)
+    for vid, w in enc_counts.items():
+        if vid:
+            buf.pool_tok.append(p_enc)
+            buf.pool_vid.append(vid)
+            buf.pool_w.append(w)
+
+    ev_counts: dict[int, float] = {}
+    for e in events:
+        vid = _vid("event", e)
+        ev_counts[vid] = ev_counts.get(vid, 0.0) + 1.0
+    p_ev = buf.n
+    buf.new("HIST_EVENTS", CT.TF_POOLED)
+    for vid, w in ev_counts.items():
+        if vid:
+            buf.pool_tok.append(p_ev)
+            buf.pool_vid.append(vid)
+            buf.pool_w.append(w)
+
+
+# ── 战斗（combat） ───────────────────────────────────────────────────────
 
 _HAND_SLOT = CT.SCTX_SLOTS.index("hand_slot")
 
 
 def combat_picks(snap: dict[str, Any], acts: list[dict[str, Any]]) -> list[int]:
-    """Option indices already picked in the open choice (SCHEMA.md §2.4).
+    """返回当前打开的选择界面中已被选中的选项索引列表（SCHEMA.md §2.4）。
 
-    The engine re-opens a multi-pick choice after each pick and offers one
-    `choose {selection: [i]}` per still-unpicked option, so an option no
-    choose action offers is picked: `env.combat_selection`'s `picked` counts
-    the same options.
+    引擎在每次选择后会重新打开多选界面，并为每个尚未选中的选项提供一条
+    `choose {selection: [i]}`，因此未被任何 choose 动作提供的选项即表示已选中；
+    `env.combat_selection` 中的 `picked` 统计的是同一批选项。
     """
     ch = snap.get("choice")
     if ch is None:
@@ -962,8 +1015,8 @@ def combat_picks(snap: dict[str, Any], acts: list[dict[str, Any]]) -> list[int]:
 
 
 def _intent_cols(cont: np.ndarray, cat: np.ndarray, j: int, tele: Any, fc: Any) -> None:
-    """WP-ENG-1 telegraph and forecast columns of enemy `j` (policy-visible
-    parts only: a forecast's `move_id` is PRIV)."""
+    """填入敌人 `j` 的 WP-ENG-1 telegraph 与 forecast 列（仅 Policy 可见部分：
+    forecast 中的 `move_id` 属于 PRIV）。"""
     if tele is not None and j < len(tele):
         ints = list(tele[j] or [])
         cont[XF["E_N_INTENTS"]] = len(ints) / 3.0
@@ -991,8 +1044,8 @@ def _intent_cols(cont: np.ndarray, cat: np.ndarray, j: int, tele: Any, fc: Any) 
 
 
 def _dead(enemies: list[dict[str, Any]], j: int) -> bool:
-    """Whether snapshot enemy `j` is dead: `peek_intents` keeps a dead
-    enemy's forecast, to be masked with the wire's `is_dead`."""
+    """判断快照中的敌人 `j` 是否已死亡：`peek_intents` 会保留已死敌人的 forecast，
+    需结合快照中的 `is_dead` 标志进行屏蔽。"""
     return j < len(enemies) and bool(enemies[j].get("is_dead"))
 
 
@@ -1024,22 +1077,22 @@ def _sctx_trailing(
     fc: Any,
     player: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The trailing columns of the S_ctx block: `[T, 17]` cat, `[T, 88]` cont.
-    `player` as in `_head`: with it, the "chars" terms of the tactical columns."""
+    """构建 S_ctx 区块的尾部扩展列：`[T, 17]` cat、`[T, 88]` cont。
+    `player` 含义同 `_head`：非 None 时启用战术列中的 "chars" 项。"""
     t = len(sec)
     xc = np.zeros((t, N_CAT - NS_CAT), np.int16)
     xf = np.zeros((t, N_CONT - NS_CONT), np.float32)
     o = NS_CAT
     s = sec.astype(np.int64)
-    # Content ids, one gather per role (`id_tables`): MAIN falls back to the
-    # card on an EPOWER token whose power slot is PAD (an intent's card).
+    # 内容 ID，按角色一次 gather（`id_tables`）：当 EPOWER Token 的 power 槽位为 PAD 时
+    # （意图附带卡牌的情况），MAIN 回退为该卡牌 ID。
     col, base, joined = id_tables()
     ids = joined[base[s] + cat15[np.arange(t)[:, None], col[s]]]
     main = ids[:, 0]
     xc[:, XC["X_ID_MAIN"] - o] = np.where(main > 0, main, ids[:, 3])
     xc[:, XC["X_ID_MOD"] - o] = ids[:, 1]
     xc[:, XC["X_ID_REL"] - o] = ids[:, 2]
-    # Action tokens: kind, potion slot and target, choose content.
+    # 动作 Token：动作类型、药水槽位与目标、CHOOSE 内容。
     a0 = t - n_act
     kinds = d.kinds
     xc[a0:, XC["X_KIND"] - o] = kinds
@@ -1050,11 +1103,9 @@ def _sctx_trailing(
     for k in [k for k, kind in enumerate(kinds) if kind in _EXTRA_KINDS]:
         a = acts[k]
         if kinds[k] in _POTION_KINDS:
-            # The slot the class drinks from: the env applies the class's
-            # representative, and two equal potions in two slots are one
-            # class (SCHEMA.md §5 keys a potion by id and target), so every
-            # member carries its representative's slot and members stay
-            # token-identical.
+            # 该等价类实际饮用的药水槽位：env 会执行该类的代表成员，且两个不同槽位中
+            # 相同的药水归为同一等价类（SCHEMA.md §5 按 id 与目标对药水分组），
+            # 因此每个成员都填入其代表成员的槽位，保证同等价类成员 Token 完全一致。
             rep = acts[d.members[int(d.classes[k])][0]]
             xc[a0 + k, XC["X_POS"] - o] = _pos(int(rep["slot"]))
             ti = a.get("target_index")
@@ -1070,14 +1121,14 @@ def _sctx_trailing(
                     pc_cards = (pc or {}).get("cards") or []
                 xc[a0 + k, XC["X_ID_MAIN"] - o] = _vid("card", opt["id"])
                 xc[a0 + k, XC["X_ID_MOD"] - o] = _choice_ench(pc_cards, s0, piles)
-    # Potion tokens: the belt slot (the snapshot drops empty slots).
+    # 药水 Token：写入腰带槽位（快照会省略空槽位）。
     pm = np.flatnonzero(s[:a0] == SEC["POTION"])
     if len(pm):
         belt = ((d_bv or {}).get("player") or {}).get("potions") or []
         slots = [i for i, p in enumerate(belt) if p] or list(range(len(pm)))
         for j, ti in enumerate(pm):
             xc[ti, XC["X_POS"] - o] = _pos(slots[j] if j < len(slots) else j)
-    # Picks: the hand cards an open multi-pick choice has selected.
+    # 已选项标记：标记当前多选界面中已被选中的手牌。
     if picked and ch is not None:
         hand_tok = np.flatnonzero(s[:a0] == SEC["HAND"])
         for i in picked:
@@ -1085,14 +1136,14 @@ def _sctx_trailing(
             hi = hi.get("hand_index") if hi else None
             if hi is not None and int(hi) < len(hand_tok):
                 xf[hand_tok[int(hi)], XF["K_PICKED"] - NS_CONT] = 1.0
-    # Tactical columns and the WP-ENG-1 intent columns, per enemy (a dead
-    # enemy keeps a forecast in the getter; it gets none here).
+    # 战术列与 WP-ENG-1 意图列，按敌人逐个填入（已死敌人在 getter 中仍保留 forecast，
+    # 此处不予写入）。
     if player is None:
         md, kill, loss = TC.tactical(snap, acts)
         doomed: list[float] = []
         first: list[float] = []
     else:
-        # A "chars" row: `snap` is the `live_snapshot` (GH #1197, SCHEMA.md 13.5).
+        # "chars" 行：`snap` 为 `live_snapshot`（GH #1197，SCHEMA.md 13.5）。
         md, kill, loss = TC.tactical_live(snap, acts, player)
         doomed = TC.doomed(snap)
         first = TC.dies_before_acting(snap, player)
@@ -1120,8 +1171,8 @@ def _sctx_trailing(
 
 
 def _star_cost(c: dict[str, Any], stars: float) -> float:
-    """`C_STAR_COST` of hand card `c`: its star cost now (`star_cost_live`) / 5, a
-    star-X card's (-1) the stars it would spend (all of them), 0 without one."""
+    """手牌 `c` 的 `C_STAR_COST`：当前 star 消耗（`star_cost_live`）/ 5；
+    star-X 牌（-1）按其将消耗的全部 star 数计算；无 star 消耗时为 0。"""
     sc = c.get("star_cost_live")
     if sc is None:
         return 0.0
@@ -1129,17 +1180,17 @@ def _star_cost(c: dict[str, Any], stars: float) -> float:
 
 
 def _dmg_live(v: Any) -> float:
-    """`dmg x hits` of one `dmg_live` entry (`[damage per hit, hits]`)."""
+    """单条 `dmg_live` 条目（`[单段伤害, 段数]`）的总伤害 `dmg x hits`。"""
     return float(v[0]) * float(v[1])
 
 
 def _class_reps(d: Any) -> list[int]:
-    """Per member, the member its class applies (`d.members[class][0]`). A live value
-    on an action token is its representative's, so the members of a class stay
-    token-identical (as the potion slot, `_sctx_trailing`): the honest merge key does
-    not see a per-instance live value (a pile card's Sly this turn; a free-this-turn
-    star cost on an Ironclad fight, which `env.combat_keys` splits on for every other
-    character, GH #1407)."""
+    """返回每个成员所属等价类实际执行的代表成员（`d.members[class][0]`）。
+    动作 Token 上的实时值一律取其代表成员的值，以确保同一等价类的成员保持
+    Token 完全一致（与药水槽位在 `_sctx_trailing` 中的做法相同）：诚实合并键
+    不会看到按实例区分的实时值（如牌堆中某张牌本回合获得的 Sly，或 Ironclad
+    战斗中的本回合免费 star 消耗；其他角色会在 `env.combat_keys` 中按此拆分，
+    GH #1407）。"""
     return [d.members[int(c)][0] for c in d.classes]
 
 
@@ -1152,9 +1203,9 @@ def _chars_trailing(
     player: dict[str, Any],
     reps: list[int],
 ) -> None:
-    """The trailing columns only a "chars" row has (GH #1197, SCHEMA.md 13.2): star
-    cost on HAND / ACT_PLAY (the class representative's, `_class_reps`), the turn
-    counters and Doom on STATE, armed relics."""
+    """仅 "chars" 行才具备的尾部列（GH #1197，SCHEMA.md 13.2）：HAND / ACT_PLAY
+    上的 star 消耗（取等价类代表成员的值，见 `_class_reps`）、STATE 上的回合计数器与
+    Doom，以及遗物就绪状态（armed relics）。"""
     hand = snap["hand"]
     stars = _f(snap["player"].get("stars"))
     for i, ti in enumerate(np.flatnonzero(s[:a0] == SEC["HAND"])):
@@ -1176,8 +1227,7 @@ def _chars_trailing(
 
 
 def _is_sly(card: dict[str, Any] | None) -> bool:
-    """Sly now: the keyword, or Sly this turn, in a hand card's `flags` or a pile
-    card's `pile_flags`."""
+    """判断卡牌当前是否具有 Sly（固有关键词或本回合 Sly，见手牌的 `flags` 或牌堆牌的 `pile_flags`）。"""
     if not card:
         return False
     f = [*(card.get("flags") or []), *(card.get("pile_flags") or [])]
@@ -1194,12 +1244,11 @@ def _chars_sctx(
     bv: Any,
     d_bv: dict[str, Any],
 ) -> None:
-    """The S_ctx columns a "chars" row prices live (GH #1197, SCHEMA.md 13.5), written
-    over `combat_ctx`'s values in `cont` (`[T, 122]` float32): `DMG_PREV` and `T_DMG`
-    from `dmg_live` (`dmg x hits`, the scaling `combat_ctx` uses), `BLK_PREV` from
-    `blk_live`, on HAND and ACT_PLAY; `SLY` on ACT_CHOOSE. An action token takes its
-    class representative's values (`_class_reps`). `snap` is the `live_snapshot`.
-    `ppo.combat_ctx` itself is untouched."""
+    """用实时计算结果覆盖 "chars" 行中 `cont`（`[T, 122]` float32）内 `combat_ctx`
+    写入的 S_ctx 列（GH #1197，SCHEMA.md 13.5）：在 HAND 与 ACT_PLAY 上，由 `dmg_live`
+    （`dmg x hits`，与 `combat_ctx` 缩放一致）写入 `DMG_PREV` 与 `T_DMG`，由 `blk_live`
+    写入 `BLK_PREV`；在 ACT_CHOOSE 上写入 `SLY`。动作 Token 取其等价类代表成员的值
+    （`_class_reps`）。`snap` 为 `live_snapshot`。`ppo.combat_ctx` 本身保持不动。"""
     s = sec.astype(np.int64)
     a0 = len(s) - n_act
     hand = snap["hand"]
@@ -1237,8 +1286,7 @@ def _chars_sctx(
 
 
 def _choice_ench(pc_cards: list[Any], s: int, piles: dict[str, Any]) -> int:
-    """The enchantment id of pending-choice option `s` (its pile card's);
-    `pc_cards` is `bv.pending_choice()["cards"]`."""
+    """获取待选项 `s`（对应牌堆中卡牌）的附魔 ID；`pc_cards` 为 `bv.pending_choice()["cards"]`。"""
     opt = _at(pc_cards, s)
     if not opt:
         return 0
@@ -1254,7 +1302,7 @@ def _rare_apply(rare: Any, cat15: np.ndarray) -> np.ndarray:
 
 
 def encode_combat(d: Any, *, rare: Any = None, priv: bool = True, check: bool = True) -> Tok:
-    """A combat decision's row (`d.is_combat`)."""
+    """编码单次战斗决策的行（`d.is_combat`）。"""
     import sts2_rs
 
     bv, snap = d.bv, d.snap
@@ -1264,14 +1312,14 @@ def encode_combat(d: Any, *, rare: Any = None, priv: bool = True, check: bool = 
     d_bv = getattr(d, "d_bv", None)
     player = None
     if run_char(run):
-        # The row carries the "chars" fill event: its live keys, and only here.
+        # 该行携带 "chars" 填充事件：仅在此处启用实时字段。
         if d_bv is None:
             d_bv = sts2_rs.state_to_dict(bv)
         player = d_bv.get("player") or {}
         snap = TC.live_snapshot(snap, bv, d_bv)
     buf, _deck, _ench = _head(d, run, snap, d.room, player)
     hcat, hcont, hsec, hflags = buf.arrays()
-    # S04 is the live max energy (a Pyre gained this turn counts at once).
+    # S04 为实时最大能量（本回合获得的 Pyre 立即计入）。
     rf = sts2_rs.rollout_features(bv, version=1, live_max_energy=True)
     tk = T.tokens(snap, acts, rf, "S_ctx")
     cat15 = tk["cat"]
@@ -1290,15 +1338,15 @@ def encode_combat(d: Any, *, rare: Any = None, priv: bool = True, check: bool = 
     if n_act != n_mem:
         raise CT.SchemaError(f"S_ctx built {n_act} action tokens for {n_mem} members")
     xc, xf = _sctx_trailing(cat15, sec, n_act, d, snap, d_bv, picked, tele, fc, player)
-    # The row's arrays, written in place: the head, then the S_ctx block.
+    # 原地写入该行的数组：先写头部，再写 S_ctx 区块。
     t = len(sec)
     lo = len(hsec)
     n = lo + t
     cat = np.empty((n, N_CAT), np.int16)
     cat[:lo] = hcat
-    # The assignments cast exactly as `Encoder.encode`'s `astype` calls do
-    # (`RareMap.apply`'s int64 to int16; `T.f16`'s saturating float16, which every
-    # float16 column here shares: an outlier saturates at ±65504, never inf).
+    # 此处赋值执行的转换与 `Encoder.encode` 中的 `astype` 调用完全一致
+    # （`RareMap.apply` 的 int64 转为 int16；`T.f16` 的饱和 float16，此处所有 float16 列
+    # 均采用该规则：异常大值饱和截断至 ±65504，绝不产生 inf）。
     cat[lo:, :NS_CAT] = cat15 if rare is None else rare.apply(cat15)
     cat[lo:, NS_CAT:] = xc
     cont = np.empty((n, N_CONT), np.float16)
@@ -1345,7 +1393,7 @@ _KEEP_CAT[_HAND_SLOT] = False
 
 
 def check_members_identical(tok: Tok, members: list[list[int]]) -> None:
-    """Members of one combat class tokenize identically except `hand_slot`."""
+    """校验同一战斗等价类的成员除 `hand_slot` 外其余 Token 特征完全一致。"""
     if len(members) == len(tok.mem_tok):
         return
     mt = tok.mem_tok.astype(np.int64)
@@ -1369,23 +1417,23 @@ def _pool_arrays(buf: _Buf) -> dict[str, np.ndarray]:
     }
 
 
-# ── out of combat ────────────────────────────────────────────────────────
+# ── 战斗外（OOC） ────────────────────────────────────────────────────────
 
 
 @lru_cache(maxsize=4)
 def _card_types_canonical(version: str) -> dict[str, str]:
-    """`combat_ctx.tokens.card_types(version)` keyed by `ppo.vocab.canonical`
-    (595 keys, no collision on v0.111.0)."""
+    """以 `ppo.vocab.canonical` 为键索引的 `combat_ctx.tokens.card_types(version)`
+    （共 595 个键，在 v0.111.0 上无冲突）。"""
     from ppo.vocab import canonical
 
     return {canonical(k): v for k, v in T.card_types(version).items()}
 
 
 def _card_type(cid: str) -> str:
-    """A card's `card_type` slot name ("?" when unknown) under any id spelling:
-    S_ctx's table is keyed by registry ids (`STRIKE_IRONCLAD`), while
-    `master_deck_detailed()` and the offers name cards in PascalCase
-    (`StrikeIronclad`)."""
+    """在任意 ID 拼写格式下返回卡牌的 `card_type` 槽位名（未知时返回 "?"）：
+    S_ctx 的查找表以注册表 ID（`STRIKE_IRONCLAD`）为键，而
+    `master_deck_detailed()` 与供给选项则使用 PascalCase 命名卡牌
+    （`StrikeIronclad`）。"""
     t = T._card_type(cid)
     if t != "?":
         return t
@@ -1412,9 +1460,9 @@ def _ench_amount(e: Any) -> float:
 
 
 def _deck_tokens(buf: _Buf, deck: list[Any], ench: list[Any], picked: Any = ()) -> None:
-    """One DECK token per distinct (card, upgraded, enchantment); the cards an
-    open pick-N deck select has picked (`picked`, master-deck positions, the
-    "deck-select" event) are their own groups, with K_PICKED."""
+    """每种不同的 `(card, upgraded, enchantment)` 组合生成一个 DECK Token；
+    进行中的选 N 张牌组选择界面里已被选中的牌（`picked`，主牌组索引位置，
+    对应 "deck-select" 事件）会单独成组，并设置 K_PICKED。"""
     chosen = {int(i) for i in picked or ()}
     groups: dict[Any, int] = {}
     order: list[Any] = []
@@ -1449,9 +1497,9 @@ def _kids(n: dict[str, Any]) -> list[tuple[int, int]]:
 def _route(
     nodes: dict[tuple[int, int], dict[str, Any]], boss_row: int
 ) -> dict[tuple[int, int], tuple[float, ...]]:
-    """Per node, over the paths from it to the boss (the node included):
-    elites min/max, rests min/max, most shops, most unknowns, fewest fights
-    before the first rest, rows to the boss row."""
+    """计算每个节点出发到达 Boss 的所有路径（含该节点自身）的统计摘要：
+    最少/最多精英数、最少/最多休息处数、最多商店数、最多问号房数、
+    到达首个休息处前的最少战斗数、距离 Boss 行的剩余行数。"""
     memo: dict[tuple[int, int], tuple[float, ...]] = {}
     for key in sorted(nodes, key=lambda k: -k[1]):
         n = nodes[key]
@@ -1480,7 +1528,7 @@ def _route(
 def _paths_through(
     nodes: dict[tuple[int, int], dict[str, Any]], start: list[tuple[int, int]]
 ) -> dict[tuple[int, int], int]:
-    """Paths from the current node through each node (forward counts)."""
+    """从当前节点出发途经每个节点的路径总数（前向计数）。"""
     cnt: dict[tuple[int, int], int] = {}
     for k in start:
         if k in nodes:
@@ -1498,16 +1546,15 @@ def _paths_through(
 def _map_body(
     buf: _Buf, fm: dict[str, Any], moves: list[dict[str, Any]]
 ) -> dict[int, tuple[float, ...]]:
-    """MAPNODE tokens (the reachable cone, nearest rows first, at most 40) and
-    each move column's route summary."""
+    """生成 MAPNODE Token（可达锥形区域，按最近行优先，最多 40 个）并返回
+    每个可移动列的路线统计摘要。"""
     nodes = _map_nodes(fm)
     boss_row = _boss_row(fm)
     route = _route(nodes, boss_row)
     cur = fm.get("current_coord")
     if not cur:
-        # An act's first move (GH #1616): no node is current yet and the moves
-        # are the start node's children (`next_map_children_cols`), so the
-        # player stands on the start node, the one node of row 0.
+        # 每一幕的第一步移动（GH #1616）：尚未停留在任何节点上，候选移动为起始节点的
+        # 子节点（`next_map_children_cols`），因此视玩家位于第 0 行的唯一节点即起始节点。
         row0 = [k for k in nodes if k[1] == 0]
         if len(row0) == 1:
             cur = {"col": row0[0][0], "row": 0}
@@ -1555,7 +1602,7 @@ def _route_cols(cont: np.ndarray, st: tuple[float, ...]) -> None:
 
 
 def _neow_relic(label: Any) -> int:
-    """The relic an event option's label or id names (Neow), or 0."""
+    """提取事件选项标签或 ID 中指代的遗物（Neow），若无则返回 0。"""
     v = V.load()
     for s in label:
         if s and v.has("relic", str(s)):
@@ -1574,7 +1621,7 @@ def _option(
     route: dict[int, tuple[float, ...]],
     fm: dict[str, Any],
 ) -> None:
-    """The token of option `i` (the representative of its class)."""
+    """生成第 `i` 个选项（即其等价类的代表成员）的 Token。"""
     obs = run.obs
     name = CT.kind_name(kind)
     flags = CT.TF_OPTION | CT.TF_REP
@@ -1648,12 +1695,12 @@ def _option(
         cat, cont = buf.new("OPT_POTION", flags)
         cat[XC["X_ID_MAIN"]] = _vid("potion", _at(run.potions(), a["discard_slot"]))
     elif name in ("USE_POTION_OOC", "DISCARD_POTION"):
-        # The "ooc-potion" fill event (SCHEMA.md section 14): the belt's potion.
+        # "ooc-potion" 填充事件（SCHEMA.md 第 14 节）：药水腰带上的药水。
         cat, cont = buf.new("RES_OPT_POTION_USE", flags)
         cat[XC["X_ID_MAIN"]] = _vid("potion", _at(run.potions(), a["potion_slot"]))
     elif CT.FILL_KIND_SECTION.get(kind) == CT.REWARD_SCREEN_SECTION:
-        # The "#1069" fill event (SCHEMA.md section 17): the reward the option takes
-        # or leaves, as the reward button shows it.
+        # "#1069" 填充事件（SCHEMA.md 第 17 节）：该选项领取或放弃的奖励，
+        # 按奖励按钮上展示的内容编码。
         cat, cont = buf.new("RES_OPT_REWARD", flags)
         reg = _REWARD_REGISTRY.get(str(a.get("reward")))
         if reg is not None:
@@ -1682,7 +1729,7 @@ def _option(
         cat, cont = buf.new("OPT_EVENT", flags)
         cat[XC["X_ID_MAIN"]] = _vid("event", _event_name(d, run))
         cat[XC["X_ID_MOD"]] = _neow_relic((opt.get("label"), opt.get("option_id")))
-        # The honest preview (SCHEMA.md §2.7): a relic-gaining option's gains are 0.
+        # 诚实预览（SCHEMA.md §2.7）：获得遗物的选项其数值增益置为 0。
         for col, v in CT.event_delta_columns(opt).items():
             cont[XF[col]] = v
     elif name == "REST_OPTION":
@@ -1697,22 +1744,21 @@ def _option(
 
 
 def _rest_options(run: _Run) -> list[Any]:
-    """`rm.rest_site_options()` (never `REST_OPTION_LABELS`: a relic's third
-    option would be mislabeled)."""
+    """读取 `rm.rest_site_options()`（绝不使用 `REST_OPTION_LABELS`：遗物提供的
+    第三个休息选项会被错误贴标）。"""
     if "rest_site_options" in run.obs:
         return list(run.obs["rest_site_options"])
     return list(run.f.rest_site_options())
 
 
-# A reward-screen option's content registry, by `available_actions()` `reward`.
+# 奖励界面选项对应的内容注册表，按 `available_actions()` 的 `reward` 字段映射。
 _REWARD_REGISTRY: dict[str, str] = {"potion": "potion", "relic": "relic", "special_card": "card"}
 
 
 def _offer(buf: _Buf, d: Any, run: _Run) -> None:
-    """Offered content that is not an option: the potion a swap would add,
-    the enchantment an enchant pick stamps, the chest's relic."""
+    """非动作选项的待供给内容：药水替换将获得的药水、附魔选择将施加的附魔、宝箱中的遗物。"""
     if d.dtype == DT["TREASURE_CHOICE"]:
-        # The "#1069" fill event (SCHEMA.md section 17): the relic the chest holds.
+        # "#1069" 填充事件（SCHEMA.md 第 17 节）：宝箱中装有的遗物。
         relic = next((a.get("id") for a in d.obs_actions if a.get("reward") == "chest_relic"), None)
         if relic:
             cat, _cont = buf.new("OFFER")
@@ -1737,13 +1783,26 @@ def _offer(buf: _Buf, d: Any, run: _Run) -> None:
 
 
 def encode_ooc(d: Any, *, priv: bool = True) -> Tok:
-    """An out-of-combat decision's row."""
+    """编码单次战斗外（OOC）决策的行。"""
     run = _Run(d)
     buf, deck, ench = _head(d, run, None, None)
     _deck_tokens(buf, deck, ench, run.obs.get("deck_select_picked_deck"))
-    for r in run.relics():
-        cat, _cont = buf.new("RELIC")
+    from . import factory
+
+    rel_states = (run.read("relic_states") or []) if factory.fill_route_relic() else ()
+    for j, r in enumerate(run.relics()):
+        cat, cont = buf.new("RELIC")
         cat[XC["X_ID_MAIN"]] = _vid("relic", r)
+        if j < len(rel_states):
+            rs = rel_states[j]
+            ctr = rs.get("counter")
+            if ctr is not None:
+                cont[CT.SCTX_C["R_CTR"]] = float(ctr) / 10.0
+                cont[CT.SCTX_C["R_HAS"]] = 1.0
+            if rs.get("is_wax"):
+                cont[CT.SCTX_C["R_WAX"]] = 1.0
+            if rs.get("is_melted"):
+                cont[CT.SCTX_C["R_MELT"]] = 1.0
     for j, p in enumerate(run.potions()):
         if p:
             cat, _cont = buf.new("POTION")
@@ -1779,12 +1838,12 @@ def encode_ooc(d: Any, *, priv: bool = True) -> Tok:
     return tok
 
 
-# ── PRIV (value only) ────────────────────────────────────────────────────
+# ── PRIV（仅限 Value） ───────────────────────────────────────────────────
 
 
 def _priv_arrays(d: Any, rare: Any) -> dict[str, np.ndarray]:
-    """PRIV_DRAW, PRIV_ENEMY and PRIV_RUN (16 at most): the row's PRIV arrays
-    under their `ROW_FIELDS` names. Reads `d.priv()` (a `PrivSource`)."""
+    """生成 PRIV_DRAW、PRIV_ENEMY 与 PRIV_RUN（最多 16 个）：按 `ROW_FIELDS` 命名返回
+    该行的 PRIV 数组。通过 `d.priv()`（即 `PrivSource`）读取。"""
     p = d.priv() if hasattr(d, "priv") else None
     cs = p.true_state() if p is not None else getattr(d, "cs", None)
     pc: list[np.ndarray] = []
@@ -1798,7 +1857,7 @@ def _priv_arrays(d: Any, rare: Any) -> dict[str, np.ndarray]:
         _priv_run(_Run(d), p, pc, pf, ps, pool)
     if len(ps) > CT.MAX_PRIV:
         raise CT.SchemaError(f"{len(ps)} PRIV tokens > {CT.MAX_PRIV}")
-    # `np.concatenate` copies: the PRIV_RUN parts are cached per floor.
+    # `np.concatenate` 会创建副本：PRIV_RUN 部分按楼层缓存。
     out = {}
     if ps:
         out["pcat"] = np.concatenate(pc).astype(np.int16, copy=False)
@@ -1808,7 +1867,7 @@ def _priv_arrays(d: Any, rare: Any) -> dict[str, np.ndarray]:
         out["pcat"] = np.zeros((0, N_CAT), np.int16)
         out["pcont"] = np.zeros((0, N_CONT), np.float16)
         out["psec"] = np.zeros(0, np.int8)
-    if pool:  # one (pos, vids, weights) per pooled PRIV token
+    if pool:  # 每个池化 PRIV Token 对应一条 (pos, vids, weights)
         out["ppool_tok"] = np.concatenate([np.full(len(v), pos, np.uint16) for pos, v, _ in pool])
         out["ppool_vid"] = np.concatenate([v for _, v, _ in pool])
         out["ppool_w"] = np.concatenate([w for _, _, w in pool])
@@ -1825,7 +1884,7 @@ def _priv(tok: Tok, d: Any, rare: Any) -> None:
 
 
 def _priv_draw(cs: Any, rare: Any, pc: list, pf: list, ps: list, run: Any = None) -> None:
-    """The true top-10 draw: #1081's priv layout (`COUNT` = rank). `run` keys the memo."""
+    """真实抽牌堆顶 10 张牌：沿用 #1081 的 priv 布局（`COUNT` = 排序位次）。`run` 为备忘录键。"""
     import sts2_rs
 
     g = _getter(cs, "true_draw_top")
@@ -1835,8 +1894,7 @@ def _priv_draw(cs: Any, rare: Any, pc: list, pf: list, ps: list, run: Any = None
         draw = sts2_rs.state_to_dict(cs)["deck"].get("draw_pile", [])[: CT.PRIV_DRAW_K]
     if not draw:
         return
-    # The rows depend on `rare` (held, compared with `is`) and on the build's
-    # content tables (`luts`).
+    # 行数据依赖于 `rare`（持有引用并用 `is` 比较）以及当前构建版本的内容查找表（`luts`）。
     import sts2_client
 
     key = (rare, sts2_client.GAME_VERSION, draw)
@@ -1855,8 +1913,7 @@ def _priv_draw(cs: Any, rare: Any, pc: list, pf: list, ps: list, run: Any = None
     ps.extend([SEC["PRIV_DRAW"]] * len(cat))
 
 
-# A PRIV_DRAW row's rank column as `card_feats` writes it (float32 `rank / 5`)
-# and `T.f16` casts it.
+# PRIV_DRAW 行的位次列，按 `card_feats` 写入（float32 `rank / 5`）并由 `T.f16` 转换后的结果。
 _DRAW_RANK = T.f16(np.asarray([(r + 1) / 5.0 for r in range(CT.PRIV_DRAW_K)], np.float32))
 
 
@@ -1867,10 +1924,9 @@ def _priv_draw_after(
     draw: list[dict[str, Any]],
     rare: Any,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The rows of `draw` from those of `prev`, the previous call's: after k
-    draws, the old window's cards k.. are the new window's 0.., each k ranks
-    nearer the top (a card's rows differ only in the rank column), and only
-    the cards below them need `card_feats`."""
+    """基于上一次调用的 `prev` 增量构造 `draw` 的行：抽走 k 张牌后，旧窗口中从 k 开始的卡牌
+    即新窗口中从 0 开始的卡牌，每张向前移动 k 个位次（同一张牌的行仅位次列不同），
+    只需对新进入窗口的下方卡牌调用 `card_feats`。"""
     n = len(prev)
     for k in range(1, n):
         m = n - k
@@ -1889,7 +1945,7 @@ def _priv_draw_after(
 def _priv_draw_rows(
     draw: list[dict[str, Any]], rare: Any, start: int = 0
 ) -> tuple[np.ndarray, np.ndarray]:
-    """PRIV_DRAW rows of `draw`, the cards at ranks `start + 1`, ..."""
+    """生成 `draw` 对应的 PRIV_DRAW 行，卡牌位次从 `start + 1` 起算。"""
     from ppo.combat_ctx.snapshot import _card
 
     b = T._Builder(T.vocab())
@@ -1909,7 +1965,7 @@ def _priv_draw_rows(
 
 
 def _priv_enemy(cs: Any, snap: dict[str, Any] | None, pc: list, pf: list, ps: list) -> None:
-    """Per live enemy, the true next three moves (WP-ENG-1 `peek_intents(3)`)."""
+    """为每个存活敌人编码真实的后续三次行动（WP-ENG-1 `peek_intents(3)`）。"""
     g = _getter(cs, "peek_intents")
     if g is None:
         return
@@ -1938,8 +1994,8 @@ _ROOM_COUNT_TYPES = (
 
 
 def _priv_run(run: _Run, p: Any, pc: list, pf: list, ps: list, pool: list) -> None:
-    """This act's room queues and the later acts' bosses (`PrivSource.act_rooms`,
-    `future`), cached with the run-static reads."""
+    """本幕房间队列与后续幕的 Boss（`PrivSource.act_rooms`、`future`），
+    随对局静态只读数据一同缓存。"""
     key = (run.act(), run.floor())
     st = _static_hit(run, key)
     pr = st.get("priv_run") if st is not None else None
@@ -1957,9 +2013,9 @@ def _priv_run(run: _Run, p: Any, pc: list, pf: list, ps: list, pool: list) -> No
 
 
 def _rooms_record(x: Any, what: str) -> Mapping[str, Any]:
-    """One act's `generated_rooms()` record (`contracts.PrivSource`). Anything
-    else raises: the env's `PrivSource` once returned `list(record)`, the
-    record's keys, and PRIV_RUN read zero rooms and no bosses without a sound."""
+    """校验单幕的 `generated_rooms()` 记录（`contracts.PrivSource`）。若非 Mapping 则抛错：
+    此前 env 的 `PrivSource` 曾误返回 `list(record)`（即键名列表），导致 PRIV_RUN 静默
+    读出 0 个房间且无 Boss。"""
     if not isinstance(x, Mapping):
         raise CT.SchemaError(f"PrivSource.{what} is {type(x).__name__}, not a rooms record")
     return x
@@ -1975,7 +2031,7 @@ def _priv_run_static(
     f[XF["P_ROOMS_MONSTER"]] = len(g.get("normal") or []) / 10.0
     f[XF["P_ROOMS_ELITE"]] = len(g.get("elite") or []) / 10.0
     f[XF["P_ROOMS_EVENT"]] = len(g.get("events_shuffled") or []) / 10.0
-    # Shops, rests and chests have no queue: the act's nodes ahead.
+    # 商店、休息处与宝箱没有生成队列：直接统计本幕前方剩余节点数。
     cur = _cur_row(fm)
     ahead = Counter(x.get("type") for r in fm.get("rows") or [] for x in r if int(x["row"]) > cur)
     for col, typ in _ROOM_COUNT_TYPES:
@@ -1995,9 +2051,9 @@ def _priv_run_static(
 
 
 class RunPriv:
-    """A `contracts.PrivSource` over a recorded run (`decision_from_state`):
-    `act_rooms()` is this act's `generated_rooms()` record, `future()` the
-    later acts' records, whose bosses PRIV_RUN reads (it reads no later map)."""
+    """面向录制对局（`decision_from_state`）的 `contracts.PrivSource` 实现：
+    `act_rooms()` 返回本幕的 `generated_rooms()` 记录，`future()` 返回后续幕的记录，
+    供 PRIV_RUN 读取后续 Boss（不读取后续幕地图）。"""
 
     __slots__ = ("_cs", "_rm")
 
@@ -2017,15 +2073,14 @@ class RunPriv:
         return list(self._rm.generated_rooms()[int(self._rm.act_index) :])
 
 
-# ── entry points ─────────────────────────────────────────────────────────
+# ── 入口函数 ─────────────────────────────────────────────────────────────
 
 
 def encode(d: Any, *, rare: Any = None, priv: bool = True) -> Tok:
-    """One decision's row arrays, for an `env.E2EDecision`-like object (it has
-    `rm`, `policy()`, `priv()`, the combat view and `sel`; `RecordedDecision`
-    is one). `rare` is the combat teacher's `RareMap` (None: S_ctx content
-    slots stay universe rows). A `contracts.EnvDecision` goes through
-    `Tokenizer`, which keeps the fight's intent log."""
+    """生成单次决策的行数组，适用于类 `env.E2EDecision` 对象（包含 `rm`、`policy()`、
+    `priv()`、战斗视图及 `sel`；`RecordedDecision` 即为此类对象）。`rare` 为战斗
+    teacher 的 `RareMap`（为 None 时，S_ctx 内容槽位保留全量词表行索引）。
+    `contracts.EnvDecision` 需经由维护战斗 IntentLog 的 `Tokenizer` 处理。"""
     if isinstance(d, CT.EnvDecision):
         raise TypeError("encode a contracts.EnvDecision with a tokens.Tokenizer")
     if d.is_combat:
@@ -2035,8 +2090,8 @@ def encode(d: Any, *, rare: Any = None, priv: bool = True) -> Tok:
 
 @dataclass(eq=False)
 class _EnvView:
-    """A `contracts.EnvDecision` read like a decision: `honest_obs(d.obs)` and
-    the tokenizer's combat view (`bv`, `d_bv`, `snap`, `room`)."""
+    """将 `contracts.EnvDecision` 适配为决策读取视图：包含 `honest_obs(d.obs)` 以及
+    Tokenizer 的战斗视图（`bv`、`d_bv`、`snap`、`room`）。"""
 
     is_combat: bool
     dtype: int
@@ -2070,24 +2125,22 @@ def _members(member_class: list[int], n_classes: int) -> list[list[int]]:
 
 
 def fight_room(run: Any) -> str:
-    """The fight's room (`monster`, `elite`, `boss`) from the run facade, as the
-    env's `fight_room` reads it."""
+    """从 run facade 读取当前战斗房间类型（`monster`、`elite`、`boss`），
+    与 env 的 `fight_room` 读取逻辑一致。"""
     room = (run.current_room() or {}).get("room_type")
     return room if room in ("monster", "elite", "boss") else "monster"
 
 
 class Tokenizer:
-    """WP3b's `contracts.Tokenizer` (SCHEMA.md §8.2), as the env and the actor
-    drive it.
+    """WP3b 的 `contracts.Tokenizer`（SCHEMA.md §8.2），由 env 与 actor 驱动。
 
-    `reset_fight()` at every fight start and `observe(policy)` at every combat
-    step, forced ones included, before the action: the fight's `IntentLog`
-    (#1081's `Encoder.observe`). `encode(d)` returns one row's policy arrays
-    and `encode_priv(d)` its PRIV arrays, under the `ROW_FIELDS` names; `encode`
-    never reads `d.priv`. `rare` is the combat teacher's `RareMap`.
+    每场战斗开始时调用 `reset_fight()`，每个战斗步（含强制步）在执行动作前调用
+    `observe(policy)`，以维护该场战斗的 `IntentLog`（对应 #1081 的 `Encoder.observe`）。
+    `encode(d)` 返回单行的 Policy 数组，`encode_priv(d)` 返回其 PRIV 数组，键名均遵循
+    `ROW_FIELDS`；`encode` 绝不读取 `d.priv`。`rare` 为战斗 teacher 的 `RareMap`。
 
-    It reads `d.obs` only as `contracts.honest_obs(d.obs)`, and the run
-    through `d.policy.run()` (`contracts.POLICY_CALLS`).
+    仅通过 `contracts.honest_obs(d.obs)` 读取 `d.obs`，并通过 `d.policy.run()`
+    （`contracts.POLICY_CALLS`）读取对局状态。
     """
 
     def __init__(self, rare: Any = None, *, check: bool = True) -> None:
@@ -2114,7 +2167,7 @@ class Tokenizer:
         d_bv = sts2_rs.state_to_dict(bv)
         room = fight_room(policy.run())
         snap = snapshot_from_parts(
-            bv.corpse_intents(d_bv) or d_bv,  # GH #1835, as env.snapshot_of
+            bv.corpse_intents(d_bv) or d_bv,  # GH #1835，与 env.snapshot_of 一致
             bv.card_damage_preview(),
             bv.card_block_preview(),
             bv.pending_choice(),
@@ -2127,9 +2180,9 @@ class Tokenizer:
             return self._last[1]
         uid = int(d.run_uid)
         if int(d.t) < self._t.pop(uid, -1):
-            # The uid's run started again: drop its run-static reads.
+            # 该 uid 对应的对局重新开始：清除其对局静态缓存。
             clear_cache(("uid", uid))
-        self._t[uid] = int(d.t)  # re-inserted: the dict runs least recent first
+        self._t[uid] = int(d.t)  # 重新插入：使字典按最久未使用（LRU）顺序排列
         if len(self._t) > _T_MAX:
             old = next(iter(self._t))
             del self._t[old]
@@ -2139,8 +2192,8 @@ class Tokenizer:
         if d.is_combat:
             bv = d.policy.belief()
             if self._view is None or self._view[0] is not bv:
-                # No observe for this state (a caller that skips the env's
-                # hooks): observe it now; an intent log needs every step.
+                # 当前状态尚未调用 observe（调用方跳过了 env 钩子）：
+                # 立即补调 observe；IntentLog 需要记录每一步。
                 self.observe(d.policy)
             view = self._view  # type: ignore[assignment]
         classes = np.asarray(d.member_class).tolist()
@@ -2166,7 +2219,7 @@ class Tokenizer:
         return v
 
     def tok(self, d: Any) -> Tok:
-        """The decision's `Tok` without PRIV (cached for the `encode_priv` that follows)."""
+        """生成该决策不含 PRIV 的 `Tok`（并缓存以供随后的 `encode_priv` 复用）。"""
         v = self._env_view(d)
         if self._last is not None and self._last[0] is d and self._last[2] is not None:
             return self._last[2]
@@ -2206,11 +2259,11 @@ class _NoPriv:
 
 
 class SelectionTracker:
-    """The grant picks the env applied since the grant opened (`Selection.picked`
-    on CARD_GRANT), for recorded runs: feed every decision of one run in order.
+    """记录自授予界面打开以来 env 已执行的卡牌授予选择次数（CARD_GRANT 上的 `Selection.picked`），
+    用于录制对局：请按顺序传入同一对局的每次决策。
 
-    A card grant that requires k picks arrives as k decisions whose offer
-    shrinks by the picked card; Sea Glass's optional grid likewise."""
+    需要选择 k 张的卡牌授予会表现为 k 次决策，每次候选项列表都会因已选卡牌而缩小；
+    Sea Glass 的可选网格同理。"""
 
     def __init__(self) -> None:
         self._key: Any = None
@@ -2218,7 +2271,7 @@ class SelectionTracker:
         self._last = 0
 
     def picked(self, run: Any, dtype: int) -> int:
-        """`run` is the run facade (`card_grant_options`, `act_index`, `total_floor`)."""
+        """`run` 为 run facade（需支持 `card_grant_options`、`act_index`、`total_floor`）。"""
         if dtype != DT["CARD_GRANT"]:
             self._key, self._n = None, 0
             return 0
@@ -2243,9 +2296,9 @@ def _grant_selection(run: Any, kinds: list[int], picked: int) -> Any:
 
 @dataclass(eq=False)
 class RecordedDecision:
-    """A recorded state (`ppo.e2e.recorder.State`) as an `E2EDecision`-like
-    object: the fields the tokenizer reads, classified and deduped as the env
-    does (`env.merged_classes`, `env.classify_ooc` + `env.ooc_keys`)."""
+    """将录制状态（`ppo.e2e.recorder.State`）封装为类 `E2EDecision` 对象：
+    包含 Tokenizer 需要读取的全部字段，并按 env 相同逻辑完成分类与去重
+    （`env.merged_classes`、`env.classify_ooc` + `env.ooc_keys`）。"""
 
     rm: Any
     kind: str
@@ -2283,7 +2336,7 @@ class RecordedDecision:
         return RunPriv(self.cs, self.rm)
 
     def env_decision(self, *, run_uid: int, t: int) -> Any:
-        """This decision as the schema's `contracts.EnvDecision` (SCHEMA.md §8.1)."""
+        """将当前决策转换为 schema 定义的 `contracts.EnvDecision`（SCHEMA.md §8.1）。"""
         combat = self.is_combat
         return CT.make_decision(
             run_uid=run_uid,
@@ -2305,8 +2358,8 @@ class RecordedDecision:
 def decision_from_state(
     st: Any, tracker: SelectionTracker | None = None
 ) -> RecordedDecision | None:
-    """The decision at a recorded state, or None when it has one merged class.
-    `tracker` counts a card grant's picks (feed it every state of the run)."""
+    """从录制状态构造对应的决策对象；若仅有一个合并等价类则返回 None。
+    `tracker` 用于统计卡牌授予的已选次数（需按顺序传入对局的每个状态）。"""
     import sts2_rs
 
     from ppo.env import classify_surface, metrics_snapshot, observe

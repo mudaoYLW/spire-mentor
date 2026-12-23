@@ -455,6 +455,27 @@ pub const FOOL_ALIASES: [(&str, &str); 5] = [
     ("X_FOOL2", "X_RES2"),
     ("X_FOOL3", "X_RES3"),
 ];
+/// The "run-history" fill event's names: honest per-act encounter & event
+/// history plus live `?`-room pity odds, aliased onto reserved sections
+/// `RES_56..58` and spare continuous columns `X_C_RES0..5`.
+pub const RUN_HISTORY_ALIASES: [(&str, &str); 9] = [
+    ("HIST_CTX", "RES_56"),
+    ("HIST_ENCOUNTERS", "RES_57"),
+    ("HIST_EVENTS", "RES_58"),
+    ("H_MONSTERS", "X_C_RES0"),
+    ("H_ELITES", "X_C_RES1"),
+    ("H_EVENTS", "X_C_RES2"),
+    ("H_UNK_MONSTER", "X_C_RES3"),
+    ("H_UNK_SHOP", "X_C_RES4"),
+    ("H_UNK_TREASURE", "X_C_RES5"),
+];
+/// The "route-relic" fill event's names: all-screen ahead-of-player route
+/// context & next-hop preview tokens (`RES_59..60`), paired with OOC relic
+/// counters (`SCTX_RELIC_COLS`).
+pub const ROUTE_RELIC_ALIASES: [(&str, &str); 2] =
+    [("ROUTE_CTX", "RES_59"), ("ROUTE_NEXT", "RES_60")];
+/// `ROUTE_NEXT` tokens per row at most (`contracts.MAX_ROUTE_NEXT`).
+pub const MAX_ROUTE_NEXT: usize = 7;
 /// ARROW tokens per row at most (`MAX_ARROW_TOKENS`).
 pub const MAX_ARROW_TOKENS: usize = 8;
 /// The cap of a count in an `X_FOOL` column (`FOOL_COUNT_CAP`; 16 rows).
@@ -491,6 +512,20 @@ const fn unalias(name: &str) -> &str {
     while i < FOOL_ALIASES.len() {
         if str_eq(FOOL_ALIASES[i].0, name) {
             return FOOL_ALIASES[i].1;
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < RUN_HISTORY_ALIASES.len() {
+        if str_eq(RUN_HISTORY_ALIASES[i].0, name) {
+            return RUN_HISTORY_ALIASES[i].1;
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < ROUTE_RELIC_ALIASES.len() {
+        if str_eq(ROUTE_RELIC_ALIASES[i].0, name) {
+            return ROUTE_RELIC_ALIASES[i].1;
         }
         i += 1;
     }

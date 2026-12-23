@@ -1788,6 +1788,21 @@ impl PyRunManager {
         self.inner.run_state.total_floor
     }
 
+    fn run_history<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let h = self.inner.run_state.run_history();
+        let d = PyDict::new(py);
+        d.set_item("monster_combats_this_act", h.monster_combats_this_act)?;
+        d.set_item("elite_combats_this_act", h.elite_combats_this_act)?;
+        d.set_item("events_visited_this_act", h.events_visited_this_act)?;
+        d.set_item("unk_monster_prob", h.unk_monster_prob)?;
+        d.set_item("unk_shop_prob", h.unk_shop_prob)?;
+        d.set_item("unk_treasure_prob", h.unk_treasure_prob)?;
+        d.set_item("act_normal_encounters", h.act_normal_encounters)?;
+        d.set_item("act_elite_encounters", h.act_elite_encounters)?;
+        d.set_item("visited_events", h.visited_events)?;
+        Ok(d)
+    }
+
     /// Canonical `UPPER_SNAKE` encounter id of the pre-rolled act boss
     /// (`RunState::pinned_act_boss`), resolvable by
     /// `sts2_rs.build_scenario_state(encounter=…)`, or `None` when no

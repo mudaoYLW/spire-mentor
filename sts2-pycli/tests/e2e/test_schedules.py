@@ -597,3 +597,41 @@ def test_floor_settings_round_trip_through_the_schedule_dict() -> None:
     d = cfg.to_dict()
     assert d["floor_types"] == ["SHOP", "CARD_REWARD"]
     assert S.ScheduleCfg.from_dict(d) == cfg
+
+
+def test_entropy_collapse_hysteresis_decay_and_clamp() -> None:
+    cfg = S.ScheduleCfg(
+        collapse_nats=0.04,
+        collapse_iters=3,
+        collapse_boost=1.5,
+        collapse_max=2,
+        collapse_decay_nats=0.14,
+        collapse_decay_iters=3,
+    )
+    sched = S.schedule_for(
+        S.Clocks(it=50, decisions=100_000_000), 0.0, 1.0, S.EntropyCollapse(), cfg
+    )
+    col = S.EntropyCollapse(n_types=4)
+    # Old checkpoint state without "high" key and with boosts > collapse_max clamps immediately.
+    old = {"low": [0, 0, 0, 0], "boosts": [3, 1, 0, 0], "lifted": [True, True, False, False]}
+    col = S.EntropyCollapse.from_dict(old)
+    assert col.gain(cfg)[0] == pytest.approx(1.5**2)
+    assert col.gain(cfg)[1] == pytest.approx(1.5**1)
+    # Sustained high entropy decays boosts step-by-step after collapse_decay_iters iterations.
+    ent = np.array([0.20, 0.10, 0.20, np.nan])
+    for _ in range(2):
+        col.update(ent, sched, cfg)
+    assert col.boosts[0] == 2 and col.high[0] == 2
+    assert col.boosts[1] == 1 and col.high[1] == 0  # below decay threshold
+    col.update(ent, sched, cfg)
+    assert col.boosts[0] == 1 and col.high[0] == 0
+    # Interrupted recovery resets high counter.
+    col.update(np.array([0.20, 0.20, 0.20, np.nan]), sched, cfg)
+    assert col.high[0] == 1
+    col.update(np.array([0.12, 0.20, 0.20, np.nan]), sched, cfg)
+    assert col.high[0] == 0
+    # Round-trip preserves high counter.
+    col.update(np.array([0.20, 0.20, 0.20, np.nan]), sched, cfg)
+    col2 = S.EntropyCollapse.from_dict(col.to_dict())
+    assert np.array_equal(col2.high, col.high)
+    assert np.array_equal(col2.boosts, col.boosts)

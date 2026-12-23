@@ -717,6 +717,12 @@ pub fn relic_states(rm: &RunManager) -> Value {
             set(&mut d, "id", id.to_python_name());
             set(&mut d, "status", shown.status.as_str());
             set(&mut d, "counter", shown.counter);
+            if rm.run_state.wax_relics.contains(&id) {
+                set(&mut d, "is_wax", true);
+            }
+            if rm.run_state.melted_relics.contains(&id) {
+                set(&mut d, "is_melted", true);
+            }
             Value::Object(d)
         })
         .collect();

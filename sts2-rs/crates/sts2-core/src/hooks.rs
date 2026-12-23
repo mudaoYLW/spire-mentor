@@ -961,6 +961,17 @@ pub(crate) fn power_hook_live(state: &CombatState, hook: PowerHook) -> bool {
     state.powers.hook_live() & hook.bit() != 0
 }
 
+/// Whether any power listener in `BeforeTurnEnd`, `AfterTurnEnd`, or
+/// `AfterTurnEndLate` is live on `state` (O(1) bitmask check for
+/// `end_turn_live`'s 0-clone fast path).
+#[inline]
+#[must_use]
+pub fn has_turn_end_power_hook(state: &CombatState) -> bool {
+    power_hook_live(state, PowerHook::BeforeTurnEnd)
+        || power_hook_live(state, PowerHook::AfterTurnEnd)
+        || kinds_live(state, KindGate::AfterTurnEndLate)
+}
+
 /// Run `body`, a `&mut` dispatcher body, when `hook` is live; skipping it is
 /// the identity. Debug builds shadow the skip ([`shadow_dead_power_hook`]).
 #[allow(clippy::inline_always)]

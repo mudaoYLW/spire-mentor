@@ -286,6 +286,21 @@ pub enum RoomType {
 /// `None` — `enter_room` then skips the visit-registration branch
 /// and preserves the original "set current_room + fire
 /// `after_room_entered`" behaviour.
+/// Honest, player-observable run history for the current act & run
+/// (already-entered encounters, visited events, and live `?`-room pity odds).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunHistory {
+    pub monster_combats_this_act: u32,
+    pub elite_combats_this_act: u32,
+    pub events_visited_this_act: u32,
+    pub unk_monster_prob: f32,
+    pub unk_shop_prob: f32,
+    pub unk_treasure_prob: f32,
+    pub act_normal_encounters: Vec<&'static str>,
+    pub act_elite_encounters: Vec<&'static str>,
+    pub visited_events: Vec<&'static str>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Room {
     /// Category of this room.
@@ -3119,6 +3134,45 @@ impl RunState {
                 None => true,
             })
             .count()
+    }
+
+    /// Honest, player-observable run history for the current run & act:
+    /// encounters already entered in this act (`normal_encounters[..monster_combats_this_act]`
+    /// and `elite_encounters[..elite_combats_this_act]`), events already visited in the run,
+    /// and live `?`-room pity odds. Strictly never reads beyond the visited cursors.
+    #[must_use]
+    pub fn run_history(&self) -> RunHistory {
+        let act_idx0 = usize::from(self.act_index.saturating_sub(1));
+        let events_visited_this_act = self.acts.get(act_idx0).map_or(0, |a| a.events_visited);
+        let (act_normal_encounters, act_elite_encounters) = if let Some(gen) =
+            self.generated_rooms.get(act_idx0)
+        {
+            let n_norm = (self.monster_combats_this_act as usize).min(gen.normal_encounters.len());
+            let n_elite = (self.elite_combats_this_act as usize).min(gen.elite_encounters.len());
+            (
+                gen.normal_encounters[..n_norm].to_vec(),
+                gen.elite_encounters[..n_elite].to_vec(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let visited_events = self
+            .visited_event_ids
+            .iter()
+            .map(|e| e.python_name())
+            .collect();
+        let odds = &self.unknown_map_point_odds.current;
+        RunHistory {
+            monster_combats_this_act: self.monster_combats_this_act,
+            elite_combats_this_act: self.elite_combats_this_act,
+            events_visited_this_act,
+            unk_monster_prob: odds.get(&RoomType::Monster).copied().unwrap_or(0.0),
+            unk_shop_prob: odds.get(&RoomType::Shop).copied().unwrap_or(0.0),
+            unk_treasure_prob: odds.get(&RoomType::Treasure).copied().unwrap_or(0.0),
+            act_normal_encounters,
+            act_elite_encounters,
+            visited_events,
+        }
     }
 
     /// Push `count` [`RelicReward`]s onto [`Self::relic_rewards`] for the

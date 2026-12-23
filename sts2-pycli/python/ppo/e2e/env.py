@@ -1,83 +1,75 @@
-"""The campaign environment (WP2): one Ironclad A10 v0.111.0 run, every stored decision in order.
+"""战役环境（WP2）：单局 Ironclad A10 v0.111.0 对局，按顺序产出每个已存储决策。
 
-Plan `docs/plans/2026-11-02-ironclad-e2e-ppo-v0111.md`: §3.2 (decisions), §3.3 (practice
-segments, see `practice.py`), §6 (reward, and what a stored row means), §7 (teacher-acting
-units). PREREG-0 (`docs/experiments/2026-11-03-ironclad-e2e-v111/PREREG.md`) fixes the
-reward and the caps.
+参见计划文档 `docs/plans/2026-11-02-ironclad-e2e-ppo-v0111.md`：§3.2（决策）、§3.3（练习片段，
+见 `practice.py`）、§6（奖励，以及单条存储行的含义）、§7（Teacher-acting 单元）。
+PREREG-0（`docs/experiments/2026-11-03-ironclad-e2e-v111/PREREG.md`）固定了奖励与上限配置。
 
-`E2EEnv` walks one segment: a whole run from Neow, or a practice segment that starts at a
-captured map decision. It yields every *stored* decision, combat and out-of-combat (OOC),
-in order, and returns an `E2ETerminal` at the end::
+`E2EEnv` 遍历单个片段（segment）：既可以是自 Neow 开始的完整对局，也可以是从某个已捕获地图决策
+开始的练习片段。它会按顺序产出每个 *已存储* 决策（包括战斗内和战斗外 OOC），并在结束时返回
+一个 `E2ETerminal`::
 
     env = E2EEnv(seed)
     d = env.reset()
     while isinstance(d, E2EDecision):
-        d = env.step(actor.choose(d))  # a merged-class index, see `E2EDecision.members`
+        d = env.step(actor.choose(d))  # 合并类索引，见 `E2EDecision.members`
 
-**Stored decisions.** A step is stored iff it has at least two merged classes (Appendix A of
-the plan). A step with one legal action or one merged class is applied here with no forward
-pass and no row (auto-advance), but the fight's `IntentLog` still sees every step that can
-change it (encode.py:59-66): the log only records on the first step of a round, so a forced
-step later in a round skips the snapshot, which nothing would read (`FAST_PATHS`).
+**已存储决策（Stored decisions）。** 当且仅当某一步具有至少两个合并类时才会被存储（计划文档
+Appendix A）。仅有一个合法动作或一个合并类的步骤会在此直接执行，不经过前向传播也不产生数据行
+（自动推进 auto-advance），但战斗的 `IntentLog` 仍会观察每一个可能改变它的步骤
+（encode.py:59-66）：该日志仅在每回合第一步记录，因此同一回合后续的强制步骤会跳过无人读取的
+快照生成（`FAST_PATHS`）。
 
-**Classification and dedupe are the schema's** (`ppo.e2e.contracts`, SCHEMA.md §5-§6):
-`classify_combat` / `classify_ooc` give the decision type (`E2EDecision.dtype`, a
-`contracts.DT` id) and an action kind per member, from the action set, never from
-`phase()` (pending deck operations and potion swaps preempt the phase). A kind outside its
-type raises `contracts.SchemaError`, which ends the segment as an error and counts
-`unknown`. The event is bound (`materialize_event`) before its options are read
-(#300/#302). Members merge by `contracts.combat_class_keys` (from the belief view) and
-`contracts.ooc_class_keys`; the representative is a class's first member. Never by
-`play_edge_key` (snapshot.py:487-503).
+**分类与去重遵循 Schema 规范**（`ppo.e2e.contracts`，SCHEMA.md §5-§6）：
+`classify_combat` / `classify_ooc` 根据动作集合（而非 `phase()`，因为待处理的牌组操作和药水
+替换会抢占阶段）给出决策类型（`E2EDecision.dtype`，即 `contracts.DT` id）以及每个成员的动作
+种类。若动作种类超出所属决策类型范围，会抛出 `contracts.SchemaError`，以错误终止当前片段并
+计入 `unknown`。在读取事件选项之前会先绑定事件（`materialize_event`，#300/#302）。成员按
+`contracts.combat_class_keys`（基于 belief view）和 `contracts.ooc_class_keys` 合并；每个类
+的代表为其第一个成员。绝不使用 `play_edge_key`（snapshot.py:487-503）。
 
-Deviation, recorded: SCHEMA.md §5 rule T6 says a played Rampage and a fresh one stay
-apart because the played one has a higher `base_damage`. On W1 both read
-`base_damage` 10; the played copy's +5 is only in `combat_vars.rampage_damage`, which
-`_card()` drops, and `card_damage_preview()` shows 10 for both (the played one deals 15).
-So `contracts.card_key` merges them. The env refines each play key by the per-copy face
-variables in `FACE_VARS`, which keeps T6. The refinement only splits classes, so every
-schema invariant on members (byte-identical tokens) still holds.
+已记录的偏差：SCHEMA.md §5 规则 T6 规定已打出过的 Rampage 与全新副本保持分离，因为前者具有
+更高的 `base_damage`。但在 W1 上两者的 `base_damage` 均读作 10；已打出副本的 +5 仅存于
+`combat_vars.rampage_damage`（`_card()` 会丢弃它），且 `card_damage_preview()` 对两者均显
+示 10（已打出副本实际造成 15 点伤害）。因此 `contracts.card_key` 会将两者合并。环境通过
+`FACE_VARS` 中的单卡牌面变量细化每个出牌键，从而维持 T6。该细化只会拆分合并类，因此关于成员的
+所有 Schema 不变量（字节完全相同的 Token）依然成立。
 
-**Rows and reward** (plan §6, PREREG-0): win +1.0; +0.05 per boss beaten (act 1, act 2,
-act-3 boss 1; the boss whose win ends the run earns only the win); +0.002 per new floor;
-death or a cap 0; no HP shaping. `rewards[t]` is all reward on the transition from stored
-row t to the next stored row (or the end), auto-advanced steps included, which is the
-`rew[t]` of `review/scripts/gae_two_chain.py`. Each decision also carries `reward`, the
-amount just assigned to the previous row, for streaming consumers. Reward that accrues
-before a segment's first stored row (a practice segment's entry floor) belongs to no row
-and is counted in `unassigned_reward`. So `sum(rewards) == total_reward` (T4).
+**数据行与奖励**（plan §6，PREREG-0）：胜利 +1.0；每击败一个 Boss +0.05（Act 1、Act 2、
+Act 3 第一个 Boss；击败后直接结束整局的最终 Boss 仅获得胜利奖励）；每到达新楼层 +0.002；
+死亡或触及上限为 0；无 HP shaping。`rewards[t]` 表示从第 t 条存储行到下一条存储行（或终局）
+之间转移过程累积的全部奖励（包含自动推进步骤），即 `review/scripts/gae_two_chain.py` 中的
+`rew[t]`。每个决策还携带 `reward`（刚分配给上一条行的奖励值），供流式消费者使用。在片段第一条
+存储行之前累积的奖励（如练习片段的入口楼层）不属于任何行，计入 `unassigned_reward`。由此满足
+`sum(rewards) == total_reward`（T4）。
 
-On v0.111.0 the act-3 bosses are not back to back in one combat phase: boss 1 (floor 45)
-routes to `MapChoice` with one forced Move, then boss 2 (floor 46). A fight therefore ends
-when the phase leaves combat; runslot.py's round-reset check (:287-292) is kept as a
-fallback and counted in `counts["round_reset"]` (expected 0).
+在 v0.111.0 中，Act 3 的两个 Boss 并非在同一战斗阶段背靠背连续进行：Boss 1（第 45 层）会先
+回到含单个强制 Move 的 `MapChoice`，再进入 Boss 2（第 46 层）。因此当阶段离开 combat 时战斗
+即结束；仍保留 runslot.py 的回合重置检查（:287-292）作为兜底，并计入 `counts["round_reset"]`
+（预期为 0）。
 
-**Caps** (plan §3.2): 100 turns or 1,000 stored decisions per fight, 6,000 stored
-decisions per run; a capped segment ends as a loss (`E2ETerminal.cap`), counted for the
->0.1% alarm. A safety cap on all steps (forced ones included) backs them up. The
-per-decision caps (255 members, 64 merged classes) are asserts in SCHEMA.md §7, so a
-breach ends the segment as an error and counts `assert/members` or `assert/classes`
-(`check_caps`).
+**上限（Caps）**（plan §3.2）：单场战斗最多 100 回合或 1,000 个已存储决策，单局最多 6,000 个
+已存储决策；触及上限的片段按失败结束（`E2ETerminal.cap`），计入 >0.1% 告警统计。另设覆盖所有
+步骤（含强制步骤）的总步数安全上限作为兜底。单决策上限（255 个成员、64 个合并类）在 SCHEMA.md
+§7 中属于断言约束，违背时以错误终止片段并计入 `assert/members` 或 `assert/classes`
+（`check_caps`）。
 
-**Teacher-acting units** (plan §7, U0): every decision names its `unit`, `("fight", k)`
-for combat rows and `("act", a)` for OOC rows, and `unit_start` marks the unit's first
-stored row, so the actor draws beta_act once per fight and once per act.
+**Teacher-acting 单元**（plan §7，U0）：每个决策标注其所属 `unit`——战斗行为 `("fight", k)`，
+OOC 行为 `("act", a)`——并用 `unit_start` 标记该单元的第一条存储行，以便 Actor 对每场战斗和
+每一幕各采样一次 beta_act。
 
-**The schema's env decision** (SCHEMA.md §8.1): `E2EDecision.decision` is the stored decision
-as a `contracts.EnvDecision`, which `contracts.validate_decision` accepts and the tokenizer
-encodes. `E2EDecision` itself keeps `actions` as the live `cs.legal_actions()` in combat,
-which the teachers read (wp/4b-net); the `EnvDecision`'s `actions` are the members in the
-belief view's index space. Either way the actor acts with `E2EEnv.step(c)`, which applies
-the live representative of class `c`. A `contracts.Tokenizer` passed in `EnvConfig` is
-driven as §8.2 says: `reset_fight()` at every fight start and `observe(policy)` at every
-combat step, forced ones included, before the action; the actor calls `encode`.
+**Schema 环境决策对象**（SCHEMA.md §8.1）：`E2EDecision.decision` 是与该存储决策对应的
+`contracts.EnvDecision`，可被 `contracts.validate_decision` 校验并交由 Tokenizer 编码。
+`E2EDecision` 自身在战斗中保留 `actions` 为实时 `cs.legal_actions()`，供各 Teacher 读取
+（wp/4b-net）；而 `EnvDecision` 中的 `actions` 是 belief view 索引空间中的成员。无论哪种方式，
+Actor 均通过 `E2EEnv.step(c)` 执行动作，环境会应用类 `c` 的实时代表动作。通过 `EnvConfig` 传入
+的 `contracts.Tokenizer` 按 §8.2 驱动：每场战斗开始时调用 `reset_fight()`，每个战斗步骤（含
+强制步骤）在执行动作前调用 `observe(policy)`；由 Actor 调用 `encode`。
 
-**F9** (plan §3.5): every step, forced ones included, goes through
-`InvariantChecker.maybe_check` (`ppo.e2e.invariants`), which checks 1% of them from its own
-RNG. Violations are counted (`f9/violations`, `f9/<code>`) and the first few kept in
-`E2EEnv.f9_violations`, which the actor sends with the segment's end record; one is a
-lane stop (plan §8) unless the segment ended at the step cap (a hang: PREREG Amendment 9,
-`learner._f9_hung`), so the caller reads the counts.
+**F9 不变量检查**（plan §3.5）：每一步（含强制步骤）都会经过 `InvariantChecker.maybe_check`
+（`ppo.e2e.invariants`），由其独立 RNG 按 1% 概率抽检。违规项会计入计数（`f9/violations`、
+`f9/<code>`），且前若干条会保存在 `E2EEnv.f9_violations` 中随片段结束记录一并由 Actor 上报；
+只要片段不是在步数上限处终止（挂死情形：PREREG Amendment 9，`learner._f9_hung`），任意一条
+违规都会触发 lane stop（plan §8），因此调用方需读取这些计数。
 """
 
 from __future__ import annotations
@@ -106,35 +98,35 @@ from ppo.env import (
 )
 from ppo.env import Decision as RunDecision
 
-# ── the campaign run (plan §3.1) ─────────────────────────────────────────────
+# ── 战役对局配置（plan §3.1） ────────────────────────────────────────────────
 
 GAME_VERSION = factory.GAME_VERSION
 CHARACTER = factory.CHARACTER
 ASCENSION = factory.ASCENSION
 
-# ── reward (PREREG-0 "Reward") ───────────────────────────────────────────────
+# ── 奖励配置（PREREG-0 "Reward"） ────────────────────────────────────────────
 
 R_WIN = 1.0
 R_BOSS = 0.05
 R_FLOOR = 0.002
 
-# ── caps (plan §3.2) ─────────────────────────────────────────────────────────
+# ── 上限配置（plan §3.2） ────────────────────────────────────────────────────
 
 MAX_FIGHT_TURNS = C.MAX_FIGHT_TURNS  # 100
 MAX_FIGHT_DECISIONS = C.MAX_FIGHT_DECISIONS  # 1,000
 MAX_RUN_DECISIONS = C.MAX_RUN_DECISIONS  # 6,000
-# All steps, forced ones included. Not a plan cap: a backstop for a forced-step loop the
-# stored-decision caps cannot see. Invincible random play takes ~8,000 steps per run.
+# 覆盖所有步骤（含强制步骤）。不属于计划上限，仅用于防止已存储决策上限无法察觉的
+# 强制步骤死循环。无敌随机策略每局约需 8,000 步。
 MAX_RUN_STEPS = 200_000
 
 F9_P = SAMPLE_RATE
 
-# ── decision types and action kinds (contracts.py §6, §8) ────────────────────
+# ── 决策类型与动作种类（contracts.py §6, §8） ────────────────────────────────
 
-COMBAT = "combat"  # E2EDecision.kind of a combat row
+COMBAT = "combat"  # 战斗数据行的 E2EDecision.kind
 OOC = "ooc"
 
-# The run-level forms of combat actions (`RunManager.available_actions()` in a fight).
+# 战斗动作的 run 级表现形式（战斗中 `RunManager.available_actions()` 返回的动作名）。
 COMBAT_RUN_KINDS = frozenset(
     {
         "play_card",
@@ -142,48 +134,48 @@ COMBAT_RUN_KINDS = frozenset(
         "drink_potion",
         "combat_resolve_choice",
         "combat_resolve_choice_take_first",
-        # A fight's potion discard, on a run with the potion popup ("ooc-potion",
-        # GH #1606). The env plays combat from `cs.legal_actions()`, which has none.
+        # 启用药水弹窗（"ooc-potion"，GH #1606）的对局中战斗内的弃置药水动作。
+        # 环境在战斗中从 `cs.legal_actions()` 决策，其中不包含该动作。
         "discard_potion",
     }
 )
-# The potion popup's run actions (the "ooc-potion" fill event, GH #1606). They ride
-# on every out-of-combat screen of a run that declares it, after the screen's own.
+# 药水弹窗对应的 run 动作（"ooc-potion" fill event，GH #1606）。在声明启用该特性的对局中，
+# 它们会附加在每个战斗外界面的固有动作之后。
 OOC_POTION_ACTIONS = frozenset({"use_potion_ooc", "discard_potion"})
-# The reward screen's run actions (the "#1069" fill event, GH #1620): the run
-# encoder has no surface for them; the e2e tokens carry the reward each names.
+# 奖励界面的 run 动作（"#1069" fill event，GH #1620）：run 编码器对其无对应 surface，
+# e2e Token 会直接携带每个动作指定的奖励信息。
 REWARD_SCREEN_ACTIONS = frozenset({"take_reward", "skip_reward", "proceed_rewards"})
-# Run actions the run encoder need not encode (the fill events' own).
+# run 编码器无需编码的 run 动作（fill event 专属动作）。
 FILL_RUN_ACTIONS = OOC_POTION_ACTIONS | REWARD_SCREEN_ACTIONS
 
-# One key per segment for the F9 floor watermark (unique within the process).
+# 用于 F9 楼层水位线的片段唯一键（进程内唯一）。
 _SEGMENT_SERIAL = itertools.count()
 
 
 def dtype_name(dtype: int) -> str:
-    """`contracts.DECISION_TYPES[dtype].name`, e.g. `COMBAT_TURN`, `NEOW`."""
+    """返回 `contracts.DECISION_TYPES[dtype].name`，例如 `COMBAT_TURN`、`NEOW`。"""
     return C.DECISION_TYPES[int(dtype)].name
 
 
 def decision_type(actions: list[dict[str, Any]], rm: Any, obs: dict[str, Any] | None = None) -> int:
-    """The `contracts.DT` id of a run-level candidate list: `COMBAT_TURN` for a fight's
-    run-level actions, else `classify_ooc` (raises `contracts.SchemaError`). Kept for
-    callers of the earlier string form; `E2EDecision.dtype` is the same id."""
+    """返回 run 级候选动作列表的 `contracts.DT` id：战斗 run 级动作返回 `COMBAT_TURN`，
+    否则调用 `classify_ooc`（非法时抛出 `contracts.SchemaError`）。为兼容早期字符串形式
+    调用方保留；`E2EDecision.dtype` 使用同一 id。"""
     if is_combat(actions):
         return C.DT["COMBAT_TURN"]
     return classify_ooc(actions, rm, obs or {})[0]
 
 
 def is_combat(actions: list[dict[str, Any]]) -> bool:
-    """Whether a run-level candidate list is a fight's (by kind, never by phase)."""
+    """判断 run 级候选动作列表是否属于战斗（仅依据动作种类，绝不依赖 phase）。"""
     return bool(actions) and all(a.get("action") in COMBAT_RUN_KINDS for a in actions)
 
 
 def classify_ooc(
     actions: list[dict[str, Any]], rm: Any, obs: dict[str, Any]
 ) -> tuple[int, list[int]]:
-    """`contracts.classify_ooc` with the run's context, called as the schema's live walk
-    calls it (tests/e2e/test_contracts.py `_walk`). Raises `contracts.SchemaError`."""
+    """结合对局上下文调用 `contracts.classify_ooc`，调用方式与 Schema 实测遍历一致
+    （tests/e2e/test_contracts.py `_walk`）。异常时抛出 `contracts.SchemaError`。"""
     names = {a.get("action") for a in actions}
     event = rm.current_event_name() if "event_choice" in names else None
     grant_n = len(rm.card_grant_options()) if "grant_deck_card" in names else None
@@ -192,21 +184,20 @@ def classify_ooc(
 
 
 def ooc_keys(actions: list[dict[str, Any]], kinds: list[int], obs: dict[str, Any]) -> list[str]:
-    """`contracts.ooc_class_keys` over `contracts.ooc_payloads` (`obs` = the decision's
-    `PpoRunEnv.observe()`)."""
+    """在 `contracts.ooc_payloads` 上调用 `contracts.ooc_class_keys`（其中 `obs` 为该决策的
+    `PpoRunEnv.observe()` 输出）。"""
     return C.ooc_class_keys(kinds, C.ooc_payloads(obs, actions, kinds))
 
 
-# ── construction (plan §3.1: `ppo.e2e.factory` is the only construction site) ──
+# ── 对局构建（plan §3.1：`ppo.e2e.factory` 是唯一构建入口） ──────────────────
 
 
 def make_run_manager(
     seed: int, *, character: str | None = None, forced_card: str | None = None
 ) -> Any:
-    """The campaign `RunManager` for `seed`: `factory.new_run`, which builds and reads back
-    `character` (None: the process's) A10 on v0.111.0 in agent mode with the interactive
-    potion swap; with `forced_card` (GH #1541, `ppo.e2e.forced`) that card is appended to
-    the starting deck."""
+    """为 `seed` 构建战役 `RunManager`：调用 `factory.new_run` 构建并回读校验 `character`
+    （None 表示进程默认角色）在 v0.111.0、agent 模式且启用交互式药水替换下的 A10 对局；
+    若指定 `forced_card`（GH #1541，`ppo.e2e.forced`），则将该卡牌加入初始牌组。"""
     rm = factory.new_run(int(seed), character=character)
     if forced_card is not None:
         rm.force_add_card(str(forced_card))
@@ -214,9 +205,8 @@ def make_run_manager(
 
 
 def _build_run(seed: int, rm: Any, cfg: EnvConfig) -> tuple[Any, str | None]:
-    """The env's run and its forced card: `rm` as given, or a new one for `seed` (with
-    `cfg.forced_card`, or turned into `cfg.human_start`). A forced card or a human start
-    needs a run the env builds itself."""
+    """获取环境的对局实例及其强制卡牌：直接使用传入的 `rm`，或按 `seed` 新建对局（附带
+    `cfg.forced_card`，或转换为 `cfg.human_start`）。强制卡牌与人类开局均要求由环境自行构建对局。"""
     if rm is not None:
         if cfg.forced_card is not None or cfg.human_start is not None:
             raise ValueError(
@@ -239,61 +229,58 @@ def _build_run(seed: int, rm: Any, cfg: EnvConfig) -> tuple[Any, str | None]:
 
 
 def check_campaign_run(rm: Any, *, characters: Collection[str] | None = None) -> Any:
-    """`factory.check_run`: raise unless `rm` reads back as a campaign run (build, mode,
-    swap flag, one of `characters` (None: the process's), ascension). Called on every run
-    the env did not build."""
+    """调用 `factory.check_run`：除非 `rm` 回读满足战役对局要求（构建版本、模式、药水替换开关、
+    属于 `characters`（None 表示进程默认角色）且匹配 Ascension 等级），否则抛出异常。对每个非本环境
+    自行构建的对局均会调用。"""
     return factory.check_run(rm, characters=characters)
 
 
 def run_characters(cfg: EnvConfig) -> tuple[str, ...] | None:
-    """The characters an env with `cfg` accepts: the lane's (`cfg.characters`), else the
-    one it builds (`cfg.character`), else None (the process's)."""
+    """返回采用 `cfg` 的环境所接受的角色集合：优先取 lane 的 `cfg.characters`，否则取其自行构建的
+    `cfg.character`，再否则为 None（进程默认角色）。"""
     if cfg.characters is not None:
         return tuple(cfg.characters)
     return None if cfg.character is None else (str(cfg.character),)
 
 
-# ── what ends a segment, and what ends the process ───────────────────────────
+# ── 片段终止与进程终止边界 ───────────────────────────────────────────────────
 
 
 class NoActions(RuntimeError):
-    """The engine offers no legal action in a run that is not over (`E2EEnv._stall`)."""
+    """引擎在未结束的对局中未提供任何合法动作（`E2EEnv._stall`）。"""
 
 
 def is_rust_panic(ex: BaseException) -> bool:
-    """Whether `ex` is a panic inside the PyO3 engine: `pyo3_runtime.PanicException`, a
-    `BaseException` that no importable module exports, so it is matched by name (GH #335)."""
+    """判断 `ex` 是否为 PyO3 引擎内部的 panic：`pyo3_runtime.PanicException` 是一个未被任何
+    可导入模块导出的 `BaseException`，因此按名称匹配（GH #335）。"""
     return any(
         c.__module__ == "pyo3_runtime" and c.__name__ == "PanicException" for c in type(ex).__mro__
     )
 
 
 def ends_segment(ex: BaseException) -> bool:
-    """Whether `ex`, raised while the env drives a segment, ends that segment as an error
-    terminal (`E2EEnv._error`, counted `error/<type>`) rather than propagating.
+    """判断环境驱动片段期间抛出的 `ex` 是应作为错误终局结束当前片段（`E2EEnv._error`，计入
+    `error/<type>`），还是继续向外传播。
 
-    G-schema: an engine error or an assert, the tokenizer's and the schema's included, is
-    an errored run, not a dead worker; so is a Rust panic, although it is a
-    `BaseException`. A build mismatch is not: a `sts2_client.GameVersionMismatch` (an
-    `AssertionError`) from the factory's fight-start or run check means the process or the
-    engine is on the wrong build, so every later segment would fail the same way; it
-    propagates. So does every other `BaseException` (`KeyboardInterrupt`, `SystemExit`,
-    `GeneratorExit`). The learner's `GuardStop` and `NanStop` are raised in the learner
-    process, which runs no env.
+    G-schema 约定：引擎错误或断言失败（包括 Tokenizer 与 Schema 的断言）均视为单局错误而非
+    Worker 崩溃；Rust panic 虽属 `BaseException`，同理处理。构建版本不匹配除外：来自 factory
+    的战斗开始检查或对局检查的 `sts2_client.GameVersionMismatch`（一种 `AssertionError`）说明
+    当前进程或引擎处于错误构建版本，后续所有片段都会以相同方式失败，因此必须向外传播。其余
+    `BaseException`（`KeyboardInterrupt`、`SystemExit`、`GeneratorExit`）同样传播。Learner
+    的 `GuardStop` 与 `NanStop` 仅在 Learner 进程中抛出，该进程不运行环境。
     """
     if isinstance(ex, sts2_client.GameVersionMismatch):
         return False
     return isinstance(ex, Exception) or is_rust_panic(ex)
 
 
-# ── dedupe (plan §3.2) ───────────────────────────────────────────────────────
+# ── 去重（plan §3.2） ────────────────────────────────────────────────────────
 
-# Per-copy card variables that change the card face: the per-copy damage or block a played
-# copy carries (Rampage +5 per play, Claw, Genetic Algorithm, Ritual Dagger, momentum), a
-# combat-long Ethereal, and a spent one-shot enchantment (`enchantment_used`: Vigorous adds
-# its amount until the card's first play, C# `Vigorous.AfterCardPlayed`; an Anger clone,
-# made in `OnPlay` before that, keeps it, so a hand can hold a spent and a fresh copy that
-# preview different damage, #1097). Cost variables are already in the effective `cost`.
+# 会改变卡牌牌面的单卡副本变量：已打出副本累积的伤害或格挡（Rampage 每次打出 +5、Claw、
+# Genetic Algorithm、Ritual Dagger、momentum）、本场战斗持续的 Ethereal，以及已消耗的一次性附魔
+# （`enchantment_used`：Vigorous 会在卡牌首次打出前附加其数值，见 C# `Vigorous.AfterCardPlayed`；
+# 在此之前于 `OnPlay` 生成的 Anger 复制体会保留该状态，导致手牌中可能同时存在已消耗与未消耗副本
+# 并预览出不同伤害，#1097）。费用类变量已体现在有效 `cost` 中。
 FACE_VARS = (
     "rampage_damage",
     "claw_buff",
@@ -304,34 +291,31 @@ FACE_VARS = (
     "enchantment_used",
 )
 
-# Cards whose `generic` combat var is part of their face (GH #1854). Mad Science keeps its
-# TinkerTime mode (Attack / Skill / Power) and rider there, run-persistent
-# (`mad_science.rs`); `generic` is a scratch counter on every other card, so it refines
-# only these. Two Mad Sciences of different modes are different cards: the RL2 action
-# features read the copy's card type, so merging them broke `check_members_identical`.
+# `generic` 战斗变量属于其牌面一部分的卡牌（GH #1854）。Mad Science 将其 TinkerTime 模式
+# （Attack / Skill / Power）及附加效果存于此变量中且跨战斗持久保存（`mad_science.rs`）；对其他
+# 所有卡牌而言 `generic` 仅作临时计数器，因此仅对这些卡牌做细化。两种不同模式的 Mad Science 属于
+# 不同卡牌：RL2 动作特征会读取该副本的卡牌类型，将它们合并会破坏 `check_members_identical`。
 GENERIC_FACE_CARDS = frozenset({"MAD_SCIENCE"})
 
 
-# Two shortcuts that change no stored row, class or trajectory (tests/e2e/test_env.py plays
-# whole segments both ways): a forced combat step inside a round that the fight's
-# `IntentLog` has already logged skips the honest snapshot, and a choose whose selected
-# content no other choose shares skips its outcome snapshot. Together they cut the env's
-# time per stored row by 27% on HP-pinned random play (450 to 329 us). False restores the
-# plain path.
+# 两项不改变任何存储行、合并类或轨迹的加速捷径（tests/e2e/test_env.py 会用两种路径完整回放对比）：
+# 1）若战斗 `IntentLog` 已记录当前回合，则回合内的强制战斗步骤跳过诚实快照生成；
+# 2）若某个 choose 动作所选内容未与其他任何 choose 动作重复，则跳过其结果快照计算。
+# 在锁定 HP 的随机对局中，两者合计将每条存储行的环境耗时降低了 27%（从 450 us 降至 329 us）。
+# 设为 False 可恢复普通路径。
 FAST_PATHS = True
 
 
-# The wire's `player.class` of the launch character (`state_to_dict`). Its rows keep the
-# frozen schema's play classes; another character's also split on the star cost (GH #1407).
+# 首发角色在传输层（`state_to_dict`）中的 `player.class` 值。其数据行保持冻结 Schema 的出牌分类；
+# 其他角色的出牌键还会按星级费用（star cost）进一步拆分（GH #1407）。
 _BASE_CLASS = "ironclad"
 
 
 def _face_vars(raw_card: dict[str, Any], *, stars: bool = False) -> dict[str, Any]:
-    """What refines a play key: the card's `FACE_VARS` (and `generic` on a
-    `GENERIC_FACE_CARDS` card), and with `stars` its star cost now
-    (`star_cost_live`) where that is not the printed one (free this turn or this combat,
-    Void Form, Brilliant Scarf). A copy at its printed cost adds nothing, so its key is
-    the schema's."""
+    """返回用于细化出牌键的变量：卡牌的 `FACE_VARS`（以及属于 `GENERIC_FACE_CARDS` 的卡牌的
+    `generic`）；若启用 `stars`，还会包含与牌面印刷值不同的当前星级费用（`star_cost_live`，
+    如本回合或本场战斗免费、Void Form、Brilliant Scarf）。仍处于印刷费用的副本不附加任何项，
+    因此其键保持 Schema 原始形式。"""
     cv = raw_card.get("combat_vars") or {}
     fv = {k: cv[k] for k in FACE_VARS if cv.get(k)}
     if cv.get("generic") and raw_card.get("id") in GENERIC_FACE_CARDS:
@@ -344,8 +328,8 @@ def _face_vars(raw_card: dict[str, Any], *, stars: bool = False) -> dict[str, An
 
 
 def _shared_selections(choice: Any, acts: Any, piles: dict[str, Any]) -> set[int]:
-    """The choose actions whose selected content (as `contracts.combat_class_keys` keys
-    it) another choose action shares. Only these can merge, so only their outcome counts."""
+    """返回其所选内容（按 `contracts.combat_class_keys` 的方式构造键）与至少另一个 choose 动作
+    相同的 choose 动作下标集合。只有这些动作才可能合并，因此只有它们的结果快照有意义。"""
     sel = {
         i: tuple(
             sorted(C.choice_option_key(choice, int(x), piles) for x in a.get("selection") or [])
@@ -360,22 +344,20 @@ def _shared_selections(choice: Any, acts: Any, piles: dict[str, Any]) -> set[int
 def combat_keys(
     bv: Any, d_bv: dict[str, Any], acts: Any, legacy_acts: list[dict[str, Any]] | None = None
 ) -> list[str]:
-    """One merge key per action: `contracts.combat_class_keys`, with each play key refined
-    by the card's per-copy face variables (`FACE_VARS`; the T6 deviation in the module
-    docstring). `acts` must be in `bv`'s index space (`snapshot.obs_actions`).
+    """为每个动作生成一个合并键：基于 `contracts.combat_class_keys`，并用卡牌的单副本牌面变量
+    （`FACE_VARS`；参见模块文档中的 T6 偏差说明）细化每个出牌键。`acts` 必须位于 `bv` 的
+    索引空间内（`snapshot.obs_actions`）。
 
-    On another character's fight (`d_bv`'s `player.class` is not Ironclad's) a play key is
-    also refined by a star cost that differs from the printed one, so a copy that is free
-    this turn and a paid copy are two classes (GH #1407). An Ironclad fight keeps the
-    schema's classes, with or without the "chars" event.
+    在其他角色的战斗中（`d_bv` 的 `player.class` 不是 Ironclad），出牌键还会按与牌面印刷值
+    不同的星级费用进行细化，以便将本回合免费副本与付费副本拆分为两个类（GH #1407）。无论是否
+    启用 "chars" 事件，Ironclad 的战斗始终保持 Schema 原始分类。
 
-    A choose keys on its outcome and its selected content, so its outcome only matters
-    when another choose selects the same content. With `FAST_PATHS` the env computes it
-    only then: the classes are the schema's, and the key of a choose that is a class of its
-    own carries an empty outcome.
+    choose 动作同时以结果和所选内容作为键，因此其结果仅在存在另一个 choose 选择相同内容时才
+    影响分类。启用 `FAST_PATHS` 时，环境仅在该情形下计算结果：最终合并类与 Schema 完全一致，
+    而独立成类的 choose 动作其键中的结果部分为空字符串。
 
-    The earlier form `combat_keys(bv, d_bv, snap, acts)` still works (the snapshot is
-    unused: the schema's keys read the belief view's raw hand).
+    旧签名 `combat_keys(bv, d_bv, snap, acts)` 仍受兼容（忽略快照参数：Schema 键直接读取
+    belief view 的原始手牌）。
     """
     from ppo.combat_ctx.snapshot import choose_outcome_key
 
@@ -390,7 +372,7 @@ def combat_keys(
 
     def outcome(i: int) -> str:
         if shared is not None and i not in shared:
-            return ""  # no other choose selects this content: a class of its own
+            return ""  # 无其他 choose 选择相同内容：必然独立成类
         c = bv.clone()
         c.apply(acts[i])
         return choose_outcome_key(c)
@@ -409,7 +391,7 @@ def combat_keys(
 
 
 def classes_from_keys(keys: list[Any]) -> tuple[list[int], list[list[int]]]:
-    """Dense class ids in first-occurrence order, and each class's members in action order."""
+    """按首次出现顺序分配紧凑类 id，并按动作顺序收集每个类的成员下标列表。"""
     ids: dict[Any, int] = {}
     cls = [ids.setdefault(k, len(ids)) for k in keys]
     members: list[list[int]] = [[] for _ in ids]
@@ -419,18 +401,17 @@ def classes_from_keys(keys: list[Any]) -> tuple[list[int], list[list[int]]]:
 
 
 def combat_view(cs: Any, room: str) -> tuple[Any, dict[str, Any], dict[str, Any]]:
-    """What a combat row is built from: `(bv, sts2_rs.state_to_dict(bv), snapshot)`.
+    """构建单条战斗行所需的视图三元组：`(bv, sts2_rs.state_to_dict(bv), snapshot)`。
 
-    `bv` is `cs.belief_view(0)` and the snapshot is `snapshot_from_parts` over it (the
-    honest hand with its damage and block previews, the pending choice), before the
-    fight's `IntentLog` adds `ehist`.
+    其中 `bv` 为 `cs.belief_view(0)`，快照是在其上调用 `snapshot_from_parts` 得到的诚实快照
+    （含手牌伤害与格挡预览及待处理选择），尚未由战斗 `IntentLog` 写入 `ehist`。
     """
     bv, d_bv = _belief(cs)
     return bv, d_bv, _snapshot(bv, d_bv, room)
 
 
 def _belief(cs: Any) -> tuple[Any, dict[str, Any]]:
-    """`(cs.belief_view(0), state_to_dict(bv))`. The view leaves `cs` as it was."""
+    """返回 `(cs.belief_view(0), state_to_dict(bv))`。构造视图不会修改 `cs`。"""
     import sts2_rs
 
     bv = cs.belief_view(0)
@@ -438,11 +419,11 @@ def _belief(cs: Any) -> tuple[Any, dict[str, Any]]:
 
 
 def _snapshot(bv: Any, d_bv: dict[str, Any], room: str) -> dict[str, Any]:
-    """The honest snapshot. A "chars" row's live keys are the tokenizer's
-    (`tactical.live_snapshot`, GH #1197): a row without the event pays for none."""
+    """生成诚实快照。"chars" 数据行的实时键由 Tokenizer 负责填充（`tactical.live_snapshot`，
+    GH #1197）：未启用该事件的行无需为此付出开销。"""
     from ppo.combat_ctx.snapshot import snapshot_from_parts
 
-    # A corpse's telegraph without the powers C# drops at death (GH #1835).
+    # 去除 C# 在敌人死亡时会清除的 Buff 后的尸体意图预报（GH #1835）。
     d_bv = bv.corpse_intents(d_bv) or d_bv
     return snapshot_from_parts(
         d_bv, bv.card_damage_preview(), bv.card_block_preview(), bv.pending_choice(), room
@@ -451,14 +432,14 @@ def _snapshot(bv: Any, d_bv: dict[str, Any], room: str) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class CombatClasses:
-    """One combat state classified and deduped as the env does (`merged_classes`)."""
+    """与环境一致地完成分类与去重后的单步战斗状态（由 `merged_classes` 返回）。"""
 
-    dtype: int  # contracts.DT: COMBAT_TURN or COMBAT_CHOICE
-    kinds: list[int]  # contracts action kind per member
-    obs_actions: list[dict[str, Any]]  # the members in the belief view's index space
-    classes: list[int]  # merged class per member
-    members: list[list[int]]  # member indices per class, in order
-    keys: list[str] = field(default_factory=list)  # dedupe key per member (`combat_keys`)
+    dtype: int  # contracts.DT：COMBAT_TURN 或 COMBAT_CHOICE
+    kinds: list[int]  # 每个成员对应的 contracts 动作种类
+    obs_actions: list[dict[str, Any]]  # 位于 belief view 索引空间中的成员动作
+    classes: list[int]  # 每个成员对应的合并类 id
+    members: list[list[int]]  # 按顺序排列的各合并类成员下标列表
+    keys: list[str] = field(default_factory=list)  # 每个成员的去重键（`combat_keys`）
 
 
 def merged_classes(
@@ -468,11 +449,11 @@ def merged_classes(
     room: str = "monster",
     view: tuple[Any, dict[str, Any], dict[str, Any]] | None = None,
 ) -> CombatClasses:
-    """Classify and dedupe one combat state exactly as the env does.
+    """完全按环境逻辑对单个战斗状态进行分类与去重。
 
-    `legal` defaults to `cs.legal_actions()`; `obs_actions[i]` is `legal[i]` in the belief
-    view's index space. `view` reuses a `combat_view(cs, room)`. Raises
-    `contracts.SchemaError` on an action kind the schema does not know.
+    `legal` 默认为 `cs.legal_actions()`；`obs_actions[i]` 是 `legal[i]` 在 belief view 索引
+    空间中的对应项。传入 `view` 可复用已有的 `combat_view(cs, room)`。若遇到 Schema 未知的
+    动作种类，则抛出 `contracts.SchemaError`。
     """
     from ppo.combat_ctx.snapshot import obs_actions
 
@@ -486,9 +467,9 @@ def merged_classes(
 
 
 def combat_selection(choice: dict[str, Any] | None, kinds: list[int]) -> C.Selection:
-    """The open selection of a combat choice (SCHEMA.md §2.4), from `bv.pending_choice()`
-    and the members' kinds: the engine offers one CHOOSE per still-unpicked option, so the
-    options without one are the picks made."""
+    """根据 `bv.pending_choice()` 与各成员动作种类构造战斗选择中的未完成选择状态
+    （SCHEMA.md §2.4）：引擎为每个尚未选中的选项提供一个 CHOOSE，因此缺少 CHOOSE 的选项数即
+    已选数量。"""
     if choice is None:
         return C.NO_SELECTION
     opts = choice.get("cards") or choice.get("options") or []
@@ -503,13 +484,12 @@ def combat_selection(choice: dict[str, Any] | None, kinds: list[int]) -> C.Selec
 def check_caps(
     n_members: int, n_classes: int, what: str, counts: collections.Counter | None = None
 ) -> None:
-    """The schema's per-decision caps (SCHEMA.md §7): 255 members, 64 merged options.
+    """校验 Schema 规定的单决策上限（SCHEMA.md §7）：最多 255 个成员、64 个合并选项。
 
-    SCHEMA.md asserts on a breach, so the segment ends as an error. `counts` gets
-    `assert/members` or `assert/classes` first, so that the pre-flight can name the cause.
-    The member cap is reachable: an HP-pinned random run (seed 1300100278) reached round
-    88 of a fight with 256 Anger copies in the discard pile, and a put-back choice then
-    offered 266 cards in 12 classes.
+    SCHEMA.md 对越界采取断言语义，因此超限时片段会以错误终止。此处会先在 `counts` 中递增
+    `assert/members` 或 `assert/classes`，便于预检报告指明原因。成员数上限在实践中可达：
+    一次锁定 HP 的随机对局（seed 1300100278）在战斗第 88 回合于弃牌堆积累了 256 张 Anger，
+    随后一次放回牌堆选择提供了 266 张牌共 12 个合并类。
     """
     over = [
         name
@@ -529,27 +509,26 @@ def check_caps(
         )
 
 
-# ── the run stepper ──────────────────────────────────────────────────────────
+# ── 对局步进器 ───────────────────────────────────────────────────────────────
 
 
 class _RunEnv(PpoRunEnv):
-    """`PpoRunEnv(combat="yield")` over a factory-built run, with one change of behaviour.
+    """封装 factory 构建对局的 `PpoRunEnv(combat="yield")`，并在若干行为上做出调整。
 
-    `_advance` is the parent's (ppo/env.py:568-690), except that:
+    `_advance` 沿用父类逻辑（ppo/env.py:568-690），但有以下差异：
 
-    * a fight is recognised by its action kinds (`is_combat`), not by `phase()`, so a
-      deck operation or potion swap that preempts a fight is an OOC decision;
-    * a full-belt potion swap is always a decision: the campaign student decides it
-      (D4), so the rule-side branch (#479, env.py:220-232) is refused at construction;
-    * every Move goes through `_take`, which hands the pre-move clone to `move_hook`
-      (practice capture, plan §3.3), forced moves included, and every action then calls
-      `step_hook` (F9);
-    * no per-step resolution log (a run has ~10^4 steps).
+    * 通过动作种类（`is_combat`）而非 `phase()` 识别战斗，从而使抢占战斗的牌组操作或药水替换
+      被视为 OOC 决策；
+    * 满药水栏时的药水替换始终作为决策交由学生模型处理（D4），因此在构造时拒绝启用规则侧分支
+      （#479，env.py:220-232）；
+    * 每一次 Move（含强制移动）都会经过 `_take`，将移动前克隆的状态传给 `move_hook`（练习
+      快照捕获，plan §3.3），随后每个动作执行后都会调用 `step_hook`（F9）；
+    * 不记录逐步结算日志（单局约有 10^4 步）。
     """
 
     move_hook: Callable[[Any, dict[str, Any]], None] | None
     step_hook: Callable[[], None] | None
-    grant_picked: int  # card-grant picks applied since the grant opened
+    grant_picked: int  # 自当前卡牌授予（grant）打开以来已执行的选取次数
 
     @classmethod
     def wrap(cls, rm: Any, seed: int, *, max_steps: int) -> _RunEnv:
@@ -563,7 +542,7 @@ class _RunEnv(PpoRunEnv):
         env = object.__new__(cls)
         env.seed = int(seed)
         env.ascension = int(rm.ascension_level)
-        env.character = str(rm.character)  # the run's own (a mix lane's runs differ)
+        env.character = str(rm.character)  # 取对局自身角色（混训 lane 各局角色不同）
         env.sims = 0
         env.boss_sims = 0
         env.max_steps = int(max_steps)
@@ -590,11 +569,11 @@ class _RunEnv(PpoRunEnv):
 
     def _take(self, action: dict[str, Any]) -> Any:
         if action.get("action") == "grant_deck_card":
-            # A pick, not Sea Glass's confirm (`idx == len(options)`): `Selection.picked`.
+            # 属于选取动作而非 Sea Glass 的确认动作（`idx == len(options)`）：计入 `Selection.picked`。
             if int(action.get("idx") or 0) < len(self.rm.card_grant_options()):
                 self.grant_picked += 1
         else:
-            self.grant_picked = 0  # any other action ends the grant
+            self.grant_picked = 0  # 任何其他动作都会结束当前卡牌授予流程
         hook = self.move_hook
         if hook is not None and action.get("action") == "move":
             before = self.rm.clone()
@@ -607,7 +586,7 @@ class _RunEnv(PpoRunEnv):
         return res
 
     def combat_step(self) -> None:
-        """Count one combat action the caller applied (the parent's, minus its log)."""
+        """为调用方已执行的单个战斗动作计数（与父类相同，但不写日志）。"""
         self.steps += 1
 
     def _advance(self, mode: str) -> RunDecision | CombatTurn | Terminal:
@@ -619,8 +598,8 @@ class _RunEnv(PpoRunEnv):
                 return self._terminal("max_steps")
             phase = rm.phase()
             if phase == "event":
-                rm.materialize_event()  # #302: bind before the options are counted
-                phase = rm.phase()  # the Fake Merchant opens as a shop (GH #1607)
+                rm.materialize_event()  # #302：在统计选项前先绑定事件
+                phase = rm.phase()  # Fake Merchant 事件会作为商店打开（GH #1607）
             actions = rm.available_actions()
             if not actions:
                 return self._terminal("no_actions")
@@ -632,8 +611,7 @@ class _RunEnv(PpoRunEnv):
                 self._take(_claws_auto_pick(actions))
                 self.steps += 1
                 continue
-            # The run encoder has no surface for the potion popup or the reward
-            # screen; every other screen's own actions must still have one.
+            # run 编码器对药水弹窗和奖励界面无对应 surface；其余界面的固有动作仍须可编码。
             assert_encodable(
                 [a for a in actions if a.get("action") not in FILL_RUN_ACTIONS], phase=phase
             )
@@ -671,49 +649,48 @@ class _RunEnv(PpoRunEnv):
 
 
 def _claws_auto_pick(actions: list[dict[str, Any]]) -> dict[str, Any]:
-    """The forced step that resolves Claws' optional "up to 6 into Maul" select.
+    """用于结算 Claws 可选“最多选 6 张变为 Maul”选择的强制步骤。
 
-    GH #1353: the first offered card until the cap, then the confirm, which is
-    always last. That is the first six candidates in deck order, the pick the
-    engine made before the select surfaced. The schema has no kind for the
-    confirm, so the select stays out of the policy until a schema revision adds
-    one. Mirrors `claws_auto_pick` in `sts2-e2e/src/env.rs`.
+    GH #1353：在达到上限前依次选取第一张候选牌，随后选择始终位于末尾的确认动作。
+    这等价于按牌组顺序选取前 6 张候选牌，与该选择暴露之前引擎的内置行为一致。
+    当前 Schema 中没有对应确认动作的种类，因此在 Schema 修订新增前该选择不交由策略决策。
+    与 `sts2-e2e/src/env.rs` 中的 `claws_auto_pick` 保持镜像一致。
     """
     return actions[0]
 
 
 def _forced_name(actions: list[dict[str, Any]], rm: Any) -> str:
-    """The decision type of a single-option step, for the `forced/<type>` counters."""
+    """获取单选项步骤对应的决策类型名，用于 `forced/<type>` 计数器。"""
     try:
         return dtype_name(classify_ooc(actions, rm, {})[0])
     except C.SchemaError:
         return f"unknown_kind:{actions[0].get('action')}"
 
 
-# ── yielded objects ──────────────────────────────────────────────────────────
+# ── 产出对象 ─────────────────────────────────────────────────────────────────
 
 
 @dataclass(frozen=True)
 class Segment:
-    """What an `E2EEnv` walks: a whole run, or a practice segment (plan §3.3).
+    """`E2EEnv` 所遍历的片段：完整对局或练习片段（plan §3.3）。
 
-    `end` is `terminal` (play to the run's end: full runs and double-boss segments) or
-    `first_ooc` (stop at the first OOC decision, a value-only bootstrap row).
+    `end` 为 `terminal`（执行至对局终局：完整对局及双 Boss 片段）或 `first_ooc`（在首个 OOC
+    决策处停止，生成仅用于价值估计的 bootstrap 行）。
     """
 
     kind: str = "run"
-    cell: str | None = None  # a `contracts.CELLS` name for practice
+    cell: str | None = None  # 练习片段对应的 `contracts.CELLS` 名称
     end: str = "terminal"
     parent_seed: int | None = None
     parent_idx: tuple[int, ...] = ()
     capture_steps: int | None = None
     move: tuple[tuple[str, Any], ...] | None = None
     reseed: int | None = None
-    uid: int | None = None  # the row batch's `run_uid`; None: the run seed
+    uid: int | None = None  # 行批次中的 `run_uid`；None 表示使用对局 seed
 
     @property
     def cell_id(self) -> int:
-        """The row batch's `cell`: the index into `contracts.CELLS`, 255 outside practice."""
+        """行批次中的 `cell`：在 `contracts.CELLS` 中的索引，非练习片段为 255。"""
         return C.CELLS.index(self.cell) if self.cell is not None else C.CELL_NONE
 
     def header(self) -> dict[str, Any]:
@@ -735,53 +712,51 @@ RUN = Segment()
 
 @dataclass(eq=False)
 class E2EDecision:
-    """One stored decision: SCHEMA.md §1 "one row per decision".
+    """单条已存储决策：SCHEMA.md §1“每个决策占一行”。
 
-    The actor answers with a class index into `members` (the row batch's `action`); the
-    env applies the class's representative, its first member. Members of a class
-    tokenize byte-identically (the tokenizer asserts it). `classes` is the row batch's
-    `mem_class` and `cls_kind` its `cls_kind`.
+    Actor 返回指向 `members` 的合并类索引（行批次中的 `action`）；环境会执行该类的代表动作，
+    即其第一个成员。同一类中的成员经 Tokenizer 编码后逐字节完全相同（Tokenizer 会对此断言）。
+    `classes` 对应行批次中的 `mem_class`，`cls_kind` 对应 `cls_kind`。
 
-    `decision` is the same decision as the schema's `contracts.EnvDecision` (SCHEMA.md
-    §8.1), the tokenizer's input. The tokenizer reads `policy()` (a
-    `contracts.PolicySource`), the value path also `priv()` (a `contracts.PrivSource`).
-    Live references (`rm`, `cs`, `bv`) are valid only until the next `step`; consumers
-    read them and never mutate them.
+    `decision` 是与本决策对应的 Schema 对象 `contracts.EnvDecision`（SCHEMA.md §8.1），
+    作为 Tokenizer 的输入。Tokenizer 读取 `policy()`（`contracts.PolicySource`），价值通路
+    额外读取 `priv()`（`contracts.PrivSource`）。实时引用（`rm`、`cs`、`bv`）仅在下一次
+    `step` 之前有效；调用方只能读取，不得修改。
     """
 
-    row: int  # index of this stored row in the segment: the row batch's `t`
+    row: int  # 当前存储行在片段中的下标：行批次中的 `t`
     kind: str  # COMBAT | OOC
     dtype: int  # contracts.DT id
-    kinds: list[int]  # contracts action kind per member
-    actions: list[dict[str, Any]]  # combat: cs.legal_actions() (true state); OOC: run actions
-    obs_actions: list[dict[str, Any]]  # combat: in bv's option order (obs_actions); OOC: actions
-    classes: list[int]  # merged-class id per member
-    members: list[list[int]]  # member indices per class, in member order
-    keys: list[str]  # dedupe key per member (`combat_keys`, `ooc_keys`)
-    reward: float  # reward just assigned to the previous stored row
-    unit: tuple[str, int]  # ("fight", k) or ("act", a): the teacher-acting unit
-    unit_start: bool  # first stored row of `unit`
+    kinds: list[int]  # 每个成员对应的 contracts 动作种类
+    actions: list[dict[str, Any]]  # 战斗中为 cs.legal_actions()（真实状态）；OOC 为 run 动作
+    obs_actions: list[dict[str, Any]]  # 战斗中位于 bv 选项顺序空间（obs_actions）；OOC 同 actions
+    classes: list[int]  # 每个成员所属的合并类 id
+    members: list[list[int]]  # 按成员顺序排列的各合并类成员下标列表
+    keys: list[str]  # 每个成员的去重键（`combat_keys`、`ooc_keys`）
+    reward: float  # 刚刚分配给上一条存储行的奖励
+    unit: tuple[str, int]  # ("fight", k) 或 ("act", a)：Teacher-acting 单元
+    unit_start: bool  # 是否为 `unit` 的第一条存储行
     act: int
     floor: int
     rm: Any
     seed: int
     segment: Segment
-    bootstrap: bool = False  # value-only row: no action is taken, the segment ends
-    sel: C.Selection = C.NO_SELECTION  # the open selection (COMBAT_CHOICE, CARD_GRANT)
-    event_name: str | None = None  # rm.current_event_name() on EVENT and NEOW
-    # combat only
+    bootstrap: bool = False  # 仅用于价值估计的行：不执行动作，片段到此结束
+    sel: C.Selection = C.NO_SELECTION  # 未完成的选择状态（COMBAT_CHOICE、CARD_GRANT）
+    event_name: str | None = None  # EVENT 与 NEOW 下的 rm.current_event_name()
+    # 仅战斗有效
     cs: Any = None
     bv: Any = None
     d_bv: dict[str, Any] | None = None  # sts2_rs.state_to_dict(bv)
-    snap: dict[str, Any] | None = None  # honest snapshot with this fight's `ehist`
+    snap: dict[str, Any] | None = None  # 附加本场战斗 `ehist` 的诚实快照
     room: str | None = None  # monster / elite / boss
-    fight: int | None = None  # fight sequence number in the segment
-    turn: int | None = None  # the fight's round counter
-    fight_row: int | None = None  # stored rows of this fight before this one
-    # OOC only
-    run_obs: dict[str, Any] | None = None  # ppo.env.observe(...): the run teacher's input
+    fight: int | None = None  # 片段内的战斗序号
+    turn: int | None = None  # 战斗的回合计数器
+    fight_row: int | None = None  # 本场战斗中在此之前已存储的行数
+    # 仅 OOC 有效
+    run_obs: dict[str, Any] | None = None  # ppo.env.observe(...)：run Teacher 的输入
     metrics: dict[str, Any] | None = None
-    surface: str | None = None  # ppo.env.classify_surface (coarse)
+    surface: str | None = None  # ppo.env.classify_surface（粗粒度）
     fine_surface: str | None = None  # ppo.encoder.fine_surface
 
     @property
@@ -798,7 +773,7 @@ class E2EDecision:
 
     @property
     def cls_kind(self) -> list[int]:
-        """The action kind of each class (its representative's)."""
+        """每个合并类的动作种类（取其代表成员的动作种类）。"""
         return [self.kinds[m[0]] for m in self.members]
 
     @property
@@ -810,15 +785,15 @@ class E2EDecision:
         return self.segment.cell_id
 
     def policy(self) -> PolicySource:
-        """What the policy tokenizer may read (SCHEMA.md §8)."""
+        """策略 Tokenizer 允许读取的视图（SCHEMA.md §8）。"""
         return PolicySource(self.bv, self.obs_actions, self.rm)
 
     def priv(self) -> PrivSource:
-        """What only the value path may read (SCHEMA.md §8)."""
+        """仅价值通路允许读取的特权视图（SCHEMA.md §8）。"""
         return PrivSource(self.cs, self.rm)
 
     def meta(self) -> RowMeta:
-        """The fields `segment_rows` reads, without the live references."""
+        """提取 `segment_rows` 所需字段，不含实时对象引用。"""
         return RowMeta(
             run_uid=self.run_uid,
             t=self.row,
@@ -834,12 +809,11 @@ class E2EDecision:
 
     @functools.cached_property
     def decision(self) -> C.EnvDecision:
-        """This decision as the schema's `contracts.EnvDecision` (SCHEMA.md §8.1).
+        """将该决策转换为 Schema 的 `contracts.EnvDecision`（SCHEMA.md §8.1）。
 
-        Its `actions` are the members as the policy sees them: the belief view's index
-        space in combat (`obs_actions`), the run actions out of combat. So
-        `member_action(c)` is not a live action in combat: act with `E2EEnv.step(c)`.
-        Built on first use; valid, like the live references, until the next `step`.
+        其中的 `actions` 是策略视角下的成员：战斗中位于 belief view 索引空间（`obs_actions`），
+        战斗外为 run 动作。因此战斗中 `member_action(c)` 并非实时动作，执行动作须调用
+        `E2EEnv.step(c)`。首次访问时惰性构造；与实时引用一样，仅在下一次 `step` 前有效。
         """
         cls, rep = C.merge_classes(self.keys)
         combat = self.is_combat
@@ -866,10 +840,10 @@ class E2EDecision:
 
 @dataclass(frozen=True)
 class RowMeta:
-    """What `segment_rows` reads from one stored decision. The env keeps one per row
-    (`E2EEnv.row_meta`), so the actor can drop each decision once it has tokenized it: a
-    kept `E2EDecision` holds about 75 KB of Python objects and two combat states (on an
-    HP-pinned random run, 854 kept decisions took 62 MB of heap and 177 MB of RSS)."""
+    """`segment_rows` 从单条已存储决策中读取的元数据。环境为每行保留一份（`E2EEnv.row_meta`），
+    以便 Actor 在完成 Tokenize 后即可释放决策对象：保留一条 `E2EDecision` 约占用 75 KB Python
+    对象及两个战斗状态（在一次锁定 HP 的随机对局中，保留 854 个决策占用了 62 MB 堆内存和
+    177 MB RSS）。"""
 
     run_uid: int
     t: int
@@ -883,9 +857,9 @@ class RowMeta:
     cls_kind: tuple[int, ...]
 
 
-# The run-level reads the policy may make: `contracts.POLICY_CALLS`' `rm.*` names, and
-# the ones whose raw value carries hidden information (`contracts.POLICY_FILTERS`).
-# A fill event adds its own (`contracts.FILL_POLICY_CALLS`: "chars" reads `rm.character`).
+# 策略允许执行的 run 级读取：`contracts.POLICY_CALLS` 中的 `rm.*` 名称，以及原始值含隐藏信息的
+# 读取过滤器（`contracts.POLICY_FILTERS`）。fill event 会追加自身项（`contracts.FILL_POLICY_CALLS`：
+# 例如 "chars" 会读取 `rm.character`）。
 _POLICY_RM = frozenset(
     c.split(".", 1)[1]
     for c in (*C.POLICY_CALLS, *(c for cs in C.FILL_POLICY_CALLS.values() for c in cs))
@@ -897,11 +871,11 @@ _POLICY_RM_FILTERS = {
 
 
 class RunFacade:
-    """A read-only view of the run: only the `rm.*` reads in `contracts.POLICY_CALLS`
-    (`materialize_event` included: it binds an event already bound). A read in
-    `contracts.POLICY_FILTERS` returns its filter's output, never the raw value:
-    `event_option_infos()` gives `honest_event_options(...)` (SCHEMA.md §8). A read the
-    wheel lacks raises `AttributeError`, so callers can use `hasattr`."""
+    """对局的只读外观（Facade）：仅暴露 `contracts.POLICY_CALLS` 中的 `rm.*` 读取接口
+    （包含 `materialize_event`：它只会绑定已绑定的事件）。列入 `contracts.POLICY_FILTERS` 的
+    读取会返回过滤器处理后的结果，绝不返回原始值：如 `event_option_infos()` 返回
+    `honest_event_options(...)`（SCHEMA.md §8）。若底层 wheel 缺少某属性则抛出 `AttributeError`，
+    因此调用方可使用 `hasattr` 检测。"""
 
     __slots__ = ("_rm",)
 
@@ -924,27 +898,27 @@ class RunFacade:
 
 
 class PolicySource:
-    """`contracts.PolicySource` for one decision or combat step.
+    """单个决策或战斗步骤的 `contracts.PolicySource`。
 
-    `PolicySource(bv, legal, rm)`. The earlier one-argument form `PolicySource(d)` still
-    works for any object with `bv`, `obs_actions` and `rm` (an `E2EDecision`, or the
-    tokenizer's `RecordedDecision`)."""
+    标准签名 `PolicySource(bv, legal, rm)`。早期单参数形式 `PolicySource(d)` 仍受兼容，
+    适用于任何具有 `bv`、`obs_actions` 和 `rm` 属性的对象（如 `E2EDecision` 或 Tokenizer 的
+    `RecordedDecision`）。"""
 
     __slots__ = ("_bv", "_legal", "_rm")
 
     def __init__(self, bv: Any, legal: list[dict[str, Any]] | None = None, rm: Any = None) -> None:
-        if legal is None and rm is None:  # the earlier form: one decision
+        if legal is None and rm is None:  # 兼容早期单参数形式：传入单个决策对象
             bv, legal, rm = bv.bv, bv.obs_actions, bv.rm
         self._bv = bv
         self._legal = legal
         self._rm = rm
 
     def belief(self) -> Any:
-        """`cs.belief_view(0)` in combat, else None."""
+        """战斗中返回 `cs.belief_view(0)`，战斗外返回 None。"""
         return self._bv
 
     def legal(self) -> list[dict[str, Any]]:
-        """The members, in the belief view's index space in combat."""
+        """返回成员动作列表（战斗中位于 belief view 的索引空间）。"""
         return self._legal
 
     def run(self) -> RunFacade:
@@ -952,45 +926,44 @@ class PolicySource:
 
 
 class PrivSource:
-    """`contracts.PrivSource` for one decision: privileged reads for the value path.
+    """单个决策的 `contracts.PrivSource`：仅供价值通路使用的特权读取接口。
 
-    `PrivSource(cs, rm)`. The earlier one-argument form `PrivSource(d)` still works for
-    any object with `cs` and `rm`."""
+    标准签名 `PrivSource(cs, rm)`。早期单参数形式 `PrivSource(d)` 仍受兼容，适用于任何具有
+    `cs` 和 `rm` 属性的对象。"""
 
     __slots__ = ("_cs", "_rm")
 
     def __init__(self, cs: Any, rm: Any = None) -> None:
-        if rm is None:  # the earlier form: one decision
+        if rm is None:  # 兼容早期单参数形式：传入单个决策对象
             cs, rm = cs.cs, cs.rm
         self._cs = cs
         self._rm = rm
 
     def true_state(self) -> Any:
-        """The true combat state (`cs`), or None out of combat."""
+        """返回真实战斗状态（`cs`），战斗外返回 None。"""
         return self._cs
 
     def act_rooms(self) -> Mapping[str, Any]:
-        """This act's `generated_rooms()` record (`generated_rooms()[act_index - 1]`, keys
-        `normal`, `elite`, `events_shuffled`, `boss`, `second_boss`), or `{}` past the
-        last act. The record itself, as `tokens.RunPriv` returns it: PRIV_RUN counts its
-        queues and pools its encounters."""
+        """返回当前幕的 `generated_rooms()` 记录（`generated_rooms()[act_index - 1]`，包含键
+        `normal`、`elite`、`events_shuffled`、`boss`、`second_boss`）；若超过最后一幕则返回
+        `{}`。直接返回原始记录（与 `tokens.RunPriv` 一致）：PRIV_RUN 会统计其队列并池化遭遇战。"""
         rooms = self._rm.generated_rooms()
         a = int(self._rm.act_index) - 1
         return rooms[a] if 0 <= a < len(rooms) else {}
 
     def future(self) -> list[Mapping[str, Any]]:
-        """The later acts' `generated_rooms()` records (`generated_rooms()[act_index:]`),
-        whose bosses PRIV_RUN reads.
+        """返回后续各幕的 `generated_rooms()` 记录（`generated_rooms()[act_index:]`），
+        供 PRIV_RUN 读取后续 Boss 信息。
 
-        No future maps: schema revision 2 lists `rm.act_map_for` as a PRIV call that no
-        PRIV token reads at launch (SCHEMA.md §2.10, open question 17)."""
+        不含未来地图：Schema 第 2 版虽将 `rm.act_map_for` 列为 PRIV 调用，但首发版本没有任何
+        PRIV Token 读取它（SCHEMA.md §2.10，open question 17）。"""
         rm = self._rm
         return list(rm.generated_rooms()[int(rm.act_index) :])
 
 
 @dataclass(eq=False)
 class E2ETerminal:
-    """The end of a segment. `reward` is the last stored row's final increment."""
+    """片段终局记录。`reward` 为最后一条存储行的最终奖励增量。"""
 
     outcome: str  # won | lost | capped | bootstrap | error
     won: bool
@@ -1013,7 +986,7 @@ class E2ETerminal:
     error: str | None = None
 
 
-# ── fights ───────────────────────────────────────────────────────────────────
+# ── 战斗辅助 ─────────────────────────────────────────────────────────────────
 
 ROOMS = ("monster", "elite", "boss")
 
@@ -1037,7 +1010,7 @@ class _Fight:
 
 
 def run_fingerprint(rm: Any) -> str:
-    """A digest of the run's observable and RNG state (replay checks, DEVBOSS storage)."""
+    """计算对局可观测状态与 RNG 状态的摘要指纹（用于回放校验、DEVBOSS 存储）。"""
     d: dict[str, Any] = {
         "phase": rm.phase(),
         "over": bool(rm.is_over()),
@@ -1056,14 +1029,14 @@ def run_fingerprint(rm: Any) -> str:
     }
     cs = rm.combat_state() if not rm.is_over() else None
     if cs is not None:
-        # The full ordered combat state (piles in order). Not `rng_fingerprint`, which
-        # raises on a raw state with a hidden draw pile of two or more cards.
+        # 完整的有序战斗状态（保留各牌堆顺序）。不使用 `rng_fingerprint`，因为它在原始状态下
+        # 抽牌堆有 2 张及以上隐藏牌时会抛出异常。
         d["combat"] = int(cs.ordered_hash())
     blob = json.dumps(d, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()[:24]
 
 
-# ── the env ──────────────────────────────────────────────────────────────────
+# ── 环境主体 ─────────────────────────────────────────────────────────────────
 
 
 @dataclass
@@ -1073,61 +1046,60 @@ class EnvConfig:
     max_run_decisions: int = MAX_RUN_DECISIONS
     max_run_steps: int = MAX_RUN_STEPS
     f9_p: float = F9_P
-    # One checker per worker, shared by its envs, so its counters cover the worker
-    # (`InvariantChecker.stats()`). None: each env makes its own at `f9_p`.
+    # 每个 Worker 共享一个检查器实例，使其计数覆盖整个 Worker（`InvariantChecker.stats()`）。
+    # 为 None 时，每个环境实例以 `f9_p` 创建各自的检查器。
     f9: InvariantChecker | None = None
-    # `invariants.KNOWN_ISSUES` keys the env's own checker counts as tolerated instead of
-    # as violations (`f9/tolerated/known_<key>`). Empty, the default, is strict.
+    # 环境自身检查器将此处列出的 `invariants.KNOWN_ISSUES` 键记为容忍项而非违规项
+    # （`f9/tolerated/known_<key>`）。默认为空元组，表示严格模式。
     f9_tolerate: tuple[str, ...] = ()
-    # Feed practice: called with a `Capture` before every Move into an elite or boss
-    # node of a full run (plan §3.3). None turns capture off (eval runs, practice).
+    # 练习快照采集回调：完整对局中每次 Move 进入精英或 Boss 节点前以 `Capture` 调用（plan §3.3）。
+    # None 表示关闭采集（评估对局、练习片段）。
     on_capture: Callable[[Capture], None] | None = None
-    # A `contracts.Tokenizer` (WP3b) the env drives: `reset_fight()` at every fight
-    # start, `observe(policy)` at every combat step before the action (SCHEMA.md §8.2).
+    # 由环境驱动的 `contracts.Tokenizer`（WP3b）：每场战斗开始时调用 `reset_fight()`，
+    # 每个战斗步骤在执行动作前调用 `observe(policy)`（SCHEMA.md §8.2）。
     tokenizer: Any = None
-    # Exposed for tests only: skip the factory's version guard.
+    # 仅供测试暴露：跳过 factory 的版本守卫检查。
     allow_any_run: bool = False
-    # `new_env` builds an `rsenv.RsE2EEnv` (the Rust training env) instead of an
-    # `E2EEnv`, its rows tokenized with this `sts2_rs.E2eRareMap` (None: no RareMap).
+    # 设为 True 时 `new_env` 构建 `rsenv.RsE2EEnv`（Rust 训练环境）而非 `E2EEnv`，
+    # 并使用此 `sts2_rs.E2eRareMap` 对数据行做 Tokenize（None 表示不使用 RareMap）。
     rust: bool = False
     rust_rare: Any = None
-    # The character a new run (`rm=None`) is built for; None: the process's
-    # (`factory.CHARACTER`). A mix lane's worker sets it per run (`ppo.e2e.mix`).
+    # 新建对局（`rm=None`）时使用的角色；None 表示进程默认角色（`factory.CHARACTER`）。
+    # 混训 lane 的 Worker 会按局设置该字段（`ppo.e2e.mix`）。
     character: str | None = None
-    # The characters the run check accepts (a mix lane's set: its practice starts come
-    # from any of its runs); None: `character`'s, or the process's.
+    # 对局校验所接受的角色集合（混训 lane 的角色集合：其练习起点可来自任一角色的对局）；
+    # None 表示沿用 `character` 或进程默认角色。
     characters: tuple[str, ...] | None = None
-    # GH #1197 distillation (`ScheduleCfg.distill_source` "acting"): a segment of one of
-    # these characters runs a chars-off shadow env beside it (`rsenv.RsE2EEnv`), whose
-    # rows the learner's teacher scores. Rust env only.
+    # GH #1197 蒸馏（`ScheduleCfg.distill_source` 为 "acting"）：当片段属于这些角色之一时，
+    # 在其旁同步运行一个关闭 chars 的影子环境（`rsenv.RsE2EEnv`），由 Learner 的 Teacher 对其
+    # 数据行打分。仅支持 Rust 环境。
     distill_shadow: tuple[str, ...] = ()
-    # The `sts2_rs.E2eRareMap` the shadow's combat rows apply to their S_ctx content
-    # slots: the RareMap the distill teacher's own training rows carried
-    # (`ScheduleCfg.distill_rare`); None leaves them universe rows.
+    # 影子环境的战斗数据行应用于其 S_ctx 内容槽位的 `sts2_rs.E2eRareMap`：与蒸馏 Teacher 自身
+    # 训练数据行所携带的 RareMap 一致（`ScheduleCfg.distill_rare`）；None 表示保持 universe 行。
     distill_rare: Any = None
-    # GH #1541: the card id a new run (`rm=None`) adds to its starting deck
-    # (`ppo.e2e.forced`); None: an ordinary run. A worker sets it per run.
+    # GH #1541：新建对局（`rm=None`）时强制加入初始牌组的卡牌 id（`ppo.e2e.forced`）；
+    # None 表示普通对局。由 Worker 按局设置。
     forced_card: str | None = None
-    # A human start (`ppo.e2e.human`, a bank record) a new run (`rm=None`) is turned
-    # into before its first decision; None: an ordinary run. A worker sets it per run.
+    # 人类开局快照（`ppo.e2e.human`，来自样本库记录）：新建对局（`rm=None`）在首个决策前会转换为
+    # 该状态；None 表示普通对局。由 Worker 按局设置。
     human_start: dict[str, Any] | None = None
 
 
 @dataclass
 class Capture:
-    """A practice snapshot: the run just before the Move into an elite or boss room."""
+    """练习快照：Move 进入精英或 Boss 房间前一刻的对局状态。"""
 
-    cell: str  # a contracts.CELLS name
-    snap: Any  # rm.clone() before the Move
+    cell: str  # `contracts.CELLS` 中的名称
+    snap: Any  # 执行 Move 前的 rm.clone()
     move: dict[str, Any]
     seed: int
-    steps: int  # the run env's step count at the Move (replay key)
-    rows: int  # stored rows before the Move
-    idx: tuple[int, ...]  # the action log so far (replay prefix)
+    steps: int  # 执行 Move 时 run 环境的步数（回放键）
+    rows: int  # 执行 Move 前已存储的行数
+    idx: tuple[int, ...]  # 截至目前的动作日志（回放前缀）
 
 
 class E2EEnv:
-    """One segment (a run, or a practice segment) as a stream of stored decisions."""
+    """将单个片段（完整对局或练习片段）封装为已存储决策流。"""
 
     def __init__(
         self,
@@ -1149,7 +1121,7 @@ class E2EEnv:
         self.character = str(rm.character)
         if self.cfg.on_capture is not None and segment.kind == "run":
             self.run.move_hook = self._on_move
-        # rows and reward
+        # 数据行与奖励
         self.rows = 0
         self.rewards: list[float] = []
         self.total_reward = 0.0
@@ -1158,12 +1130,12 @@ class E2EEnv:
         self.max_floor = int(rm.total_floor())
         self.bosses = 0
         self.reached_boss2 = False
-        # fights and units
+        # 战斗与单元
         self.fight: _Fight | None = None
         self.fights = 0
         self._units: set[tuple[str, int]] = set()
-        # bookkeeping
-        self.row_meta: list[RowMeta] = []  # one per stored row: `segment_rows` input
+        # 账簿与统计
+        self.row_meta: list[RowMeta] = []  # 每条存储行对应一项：`segment_rows` 的输入
         self.log_idx: list[int] = []
         self.counts: collections.Counter = collections.Counter()
         self._pending: E2EDecision | None = None
@@ -1176,24 +1148,24 @@ class E2EEnv:
                 seed=(self.seed << 32) ^ (int(segment.reseed or 0) & 0xFFFFFFFF),
                 tolerate_known=self.cfg.f9_tolerate,
             )
-        self._f9_key = ("e2e", next(_SEGMENT_SERIAL))  # floor watermark key: one per segment
+        self._f9_key = ("e2e", next(_SEGMENT_SERIAL))  # 楼层水位线键：每个片段唯一
         self.f9_violations: list[str] = []
         self.run.step_hook = self._f9_step
 
-    # ── public ──────────────────────────────────────────────────────────────
+    # ── 公开接口 ────────────────────────────────────────────────────────────
 
     def reset(self) -> E2EDecision | E2ETerminal:
         return self._drive(self.run.reset())
 
     def step(self, choice: int) -> E2EDecision | E2ETerminal:
-        """Apply merged class `choice` of the pending decision (its first member)."""
+        """执行当前待处理决策中合并类 `choice` 的动作（取其第一个成员）。"""
         d = self._pending
         if d is None:
             raise RuntimeError("step() without a pending decision")
         return self.step_action(d.members[int(choice)][0])
 
     def step_action(self, ai: int) -> E2EDecision | E2ETerminal:
-        """Apply action `ai` (an index into the pending decision's `actions`)."""
+        """执行动作 `ai`（当前待处理决策的 `actions` 下标）。"""
         from ppo.combat_bench.oracle import combat_to_rm
 
         d = self._pending
@@ -1212,7 +1184,7 @@ class E2EEnv:
                 out: Any = CombatTurn(step_index=self.run.steps)
             else:
                 out = self.run.step(ai)
-        except BaseException as ex:  # a Rust panic is a BaseException: `ends_segment`
+        except BaseException as ex:  # Rust panic 属于 BaseException：交由 `ends_segment` 判定
             if not ends_segment(ex):
                 raise
             return self._error(ex)
@@ -1223,13 +1195,13 @@ class E2EEnv:
         return self._done
 
     def segment_rows(self) -> dict[str, np.ndarray]:
-        """The env's row-batch fields of the finished segment (`segment_rows`), from
-        `row_meta`: the actor need not keep the decisions."""
+        """根据 `row_meta` 生成已完成片段中属于环境侧的行批次字段（`segment_rows`）：
+        Actor 无需长期保留决策对象。"""
         if not self._done:
             raise RuntimeError("segment_rows() before the segment ended")
         return segment_rows(self.row_meta, self.terminal)
 
-    # ── the drive loop ──────────────────────────────────────────────────────
+    # ── 主驱动循环 ──────────────────────────────────────────────────────────
 
     def _drive(self, out: Any) -> E2EDecision | E2ETerminal:
         try:
@@ -1240,21 +1212,21 @@ class E2EEnv:
                     res = self._ooc(out)
                     if isinstance(res, (E2EDecision, E2ETerminal)):
                         return res
-                    out = res  # one merged class: the run stepper's next output
+                    out = res  # 仅有单个合并类：继续处理 run 步进器的下一输出
                     continue
                 res = self._combat()
                 if res is not None:
                     return res
                 out = self.run.resume()
-        except BaseException as ex:  # a Rust panic is a BaseException: `ends_segment`
+        except BaseException as ex:  # Rust panic 属于 BaseException：交由 `ends_segment` 判定
             if not ends_segment(ex):
                 raise
             return self._error(ex)
 
     def _error(self, ex: BaseException) -> E2ETerminal:
-        """End the segment as an error with a counted reason (G-schema: an assert, the
-        tokenizer's included, is an errored run, not a dead worker): `error/<type>`, for
-        example `error/SchemaError` or `error/PanicException`."""
+        """以错误终局结束当前片段并记录原因计数（G-schema：包括 Tokenizer 在内的断言失败均按单局
+        错误处理，而非令 Worker 崩溃）：计数键为 `error/<type>`，例如 `error/SchemaError` 或
+        `error/PanicException`。"""
         import traceback
 
         self.counts["error"] += 1
@@ -1263,8 +1235,8 @@ class E2EEnv:
         return self._terminal("error", won=False, error=traceback.format_exc(limit=6))
 
     def _combat(self) -> E2EDecision | E2ETerminal | None:
-        """Play forced combat steps until a stored decision (returned), or until the run
-        leaves the fight (None: resume the run stepper)."""
+        """自动推进强制战斗步骤，直至产出下一个已存储决策（返回之），或直到对局离开战斗
+        （返回 None 以恢复 run 步进器）。"""
         rm = self.rm
         cfg = self.cfg
         while True:
@@ -1276,7 +1248,7 @@ class E2EEnv:
             if not is_combat(run_acts):
                 if self.fight is not None and rm.phase() != "combat":
                     self._end_fight(True)
-                return None  # an OOC decision preempts, or the fight is over
+                return None  # 被 OOC 决策抢占，或战斗已结束
             if self.run.steps >= cfg.max_run_steps:
                 return self._cap("steps")
             cs = rm.combat_state()
@@ -1294,9 +1266,9 @@ class E2EEnv:
                 f = self.fight
                 assert f is not None
             bv, d_bv = _belief(cs)
-            rnd = int(d_bv.get("round") or 0)  # the snapshot's `round`
+            rnd = int(d_bv.get("round") or 0)  # 快照中的 `round`
             if rnd < f.round:
-                # A new fight in the same combat phase (runslot.py:287-292).
+                # 同一 combat 阶段内的新战斗（runslot.py:287-292）。
                 self.counts["round_reset"] += 1
                 self._end_fight(True)
                 self._start_fight(cs)
@@ -1311,8 +1283,7 @@ class E2EEnv:
                 acts = obs_actions(legal, cs.pending_choice(), bv.pending_choice())
                 cfg.tokenizer.observe(PolicySource(bv, acts, rm))
             if len(legal) == 1 and FAST_PATHS and f.ilog.last_round == rnd:
-                # Forced, and the log has this round: `observe` would only attach `ehist`
-                # to a snapshot that no row keeps.
+                # 强制步骤且日志已记录本回合：`observe` 只会给不会被任何行保留的快照附加 `ehist`。
                 self.counts["forced/combat"] += 1
                 self._combat_apply(_combat_to_rm(legal[0]))
                 continue
@@ -1379,8 +1350,7 @@ class E2EEnv:
             self._end_fight(True)
 
     def _ooc(self, out: RunDecision) -> E2EDecision | E2ETerminal | Any:
-        """A stored OOC row, or (one merged class) the run stepper's next output after
-        applying the class."""
+        """产出一条已存储的 OOC 行，或（当仅有单个合并类时）执行该类后返回 run 步进器的下一输出。"""
         from ppo.encoder import fine_surface
 
         rm = self.rm
@@ -1436,7 +1406,7 @@ class E2EEnv:
             self.counts["merged_actions"] += len(out.actions) - len(members)
         return self._emit(**kw)
 
-    # ── rows and reward ─────────────────────────────────────────────────────
+    # ── 数据行与奖励 ────────────────────────────────────────────────────────
 
     def _accrue_floors(self) -> None:
         f = int(self.rm.total_floor())
@@ -1485,7 +1455,7 @@ class E2EEnv:
         return d
 
     def _emit_bootstrap(self, kw: dict[str, Any]) -> E2EDecision:
-        """The segment's last row: value-only, no action, counted as `rows/bootstrap`."""
+        """片段的最后一行：仅用于价值估计，不执行动作，计入 `rows/bootstrap`。"""
         d = self._emit(bootstrap=True, count=False, **kw)
         self._done = True
         self.terminal = self._make_terminal("bootstrap", won=False, cap=None, reward=0.0)
@@ -1498,11 +1468,11 @@ class E2EEnv:
         if outcome == "error":
             try:
                 fp = run_fingerprint(rm)
-            except BaseException as ex:  # a broken state still ends the segment
+            except BaseException as ex:  # 即使状态已损坏仍正常结束片段
                 if not ends_segment(ex):
                     raise
                 fp = "unavailable"
-        else:  # a failure here is a bug: `_drive` turns it into an error terminal
+        else:  # 此处失败说明存在 bug：`_drive` 会将其转为错误终局
             fp = run_fingerprint(rm)
         return E2ETerminal(
             outcome=outcome,
@@ -1549,10 +1519,9 @@ class E2EEnv:
         return self.terminal
 
     def _stall(self) -> E2ETerminal:
-        """The run stepper found no legal action in a run that is not over: an engine
-        stall, not a death (plan §3 and §6: only deaths and caps are losses). The
-        segment ends as an error, `error/NoActions`, which the learner drops and counts,
-        like the combat-side stall (GH #1097 ENVR-2)."""
+        """run 步进器在未结束的对局中找不到任何合法动作：这属于引擎卡死而非玩家死亡
+        （plan §3 与 §6：仅死亡和触及上限算失败）。片段以 `error/NoActions` 错误结束，
+        由 Learner 丢弃并计数，与战斗侧卡死一致（GH #1097 ENVR-2）。"""
         rm = self.rm
         try:
             raise NoActions(
@@ -1564,7 +1533,7 @@ class E2EEnv:
 
     def _cap(self, reason: str) -> E2ETerminal:
         if self.fight is not None:
-            self.fight = None  # capped: lost, no boss reward
+            self.fight = None  # 触及上限：按失败处理，无 Boss 奖励
         r = self._assign_pending()
         self._done = True
         self.counts[f"cap/{reason}"] += 1
@@ -1572,12 +1541,12 @@ class E2EEnv:
         self.terminal = self._make_terminal("capped", won=False, cap=reason, reward=r)
         return self.terminal
 
-    # ── fights ──────────────────────────────────────────────────────────────
+    # ── 战斗生命周期 ────────────────────────────────────────────────────────
 
     def _start_fight(self, cs: Any) -> None:
         from ppo.combat_ctx.intent_log import IntentLog
 
-        factory.check_fight(cs)  # plan §3.1: the fight-start build check
+        factory.check_fight(cs)  # plan §3.1：战斗开始时的构建版本校验
         if self.cfg.tokenizer is not None:
             self.cfg.tokenizer.reset_fight()
         rm = self.rm
@@ -1609,7 +1578,7 @@ class E2EEnv:
             self._pending_r += R_BOSS
             self.bosses += 1
 
-    # ── practice capture (plan §3.3) ────────────────────────────────────────
+    # ── 练习快照采集（plan §3.3） ───────────────────────────────────────────
 
     def _on_move(self, before: Any, move: dict[str, Any]) -> None:
         rm = self.rm
@@ -1627,7 +1596,7 @@ class E2EEnv:
                 cur = m.get("current_coord")
                 if sb and cur and (cur["col"], cur["row"]) == (sb["col"], sb["row"]):
                     self.counts["capture/boss2_skipped"] += 1
-                    return  # boss 2 has no cell: a double-boss start trains it
+                    return  # Boss 2 无独立 cell：由双 Boss 起点负责训练
             cell = "BOSS_ACT3_DOUBLE" if act == 3 else f"BOSS_ACT{act}"
         else:
             return
@@ -1647,11 +1616,11 @@ class E2EEnv:
             )
         )
 
-    # ── F9 ──────────────────────────────────────────────────────────────────
+    # ── F9 不变量检查 ───────────────────────────────────────────────────────
 
     def _f9_step(self) -> None:
-        """Once per applied step: the checker samples it (`maybe_check`). Legal states the
-        checker tolerates (`InvariantChecker.tolerated`) count as `f9/tolerated/<reason>`."""
+        """每执行一步调用一次：检查器按采样率抽检（`maybe_check`）。检查器所容忍的合法状态
+        （`InvariantChecker.tolerated`）计入 `f9/tolerated/<reason>`。"""
         chk = self.f9
         calls = chk.calls
         tol = getattr(chk, "tolerated", None)
@@ -1675,41 +1644,40 @@ class E2EEnv:
 def new_env(
     seed: int, *, rm: Any = None, cfg: EnvConfig | None = None, segment: Segment = RUN
 ) -> Any:
-    """`E2EEnv(seed, rm=rm, cfg=cfg, segment=segment)`, or with `cfg.rust` its Rust twin
-    (`rsenv.RsE2EEnv`)."""
+    """构建 `E2EEnv(seed, rm=rm, cfg=cfg, segment=segment)`；若启用 `cfg.rust`，则构建其
+    Rust 孪生实现（`rsenv.RsE2EEnv`）。"""
     if cfg is not None and cfg.rust:
         from .rsenv import RsE2EEnv
 
         return RsE2EEnv(seed, rm=rm, cfg=cfg, segment=segment, rare=cfg.rust_rare)
     if cfg is not None and cfg.distill_shadow:
-        # The Python tokenizer reads the process's "chars" flag at encode time, so one
-        # process cannot tokenize a run both ways.
+        # Python Tokenizer 在编码时读取进程级的 "chars" 标志，因此单个进程无法同时以两种方式
+        # 对同一局对局做 Tokenize。
         raise ValueError("EnvConfig.distill_shadow needs the Rust env (EnvConfig.rust)")
     return E2EEnv(seed, rm=rm, cfg=cfg, segment=segment)
 
 
-# ── the env's part of the row batch (contracts.ROW_FIELDS) ───────────────────
+# ── 环境侧的行批次字段（contracts.ROW_FIELDS） ────────────────────────────────
 
 
 def segment_rows(
     rows: list[E2EDecision] | list[RowMeta], term: E2ETerminal
 ) -> dict[str, np.ndarray]:
-    """The env's fields of the row batch for one finished segment, in contracts dtypes.
+    """按 contracts 规定的 dtype 组装单个已完成片段中属于环境侧的行批次字段。
 
-    `rows` are the segment's decisions or their `RowMeta` (`E2EEnv.row_meta`; or call
-    `E2EEnv.segment_rows()`), all of them, in order.
+    `rows` 为该片段的全部决策或其 `RowMeta`（`E2EEnv.row_meta`，或直接调用
+    `E2EEnv.segment_rows()`），须完整且按顺序排列。
 
-    Per row: `run_uid`, `t`, `is_combat`, `dtype`, `reward` (all reward after the
-    decision, auto-advanced steps included: `term.rewards`), `done` (the segment ended
-    after it: the last row of every finished segment), `bootstrap`, `n_classes`, `n_mem`
-    and `cell`; ragged by `n_mem`, `mem_class`; by `n_classes`, `cls_kind`. The actor adds
-    the rest (actor, logp_behav, action, iter, v_behav, tokens, teacher probabilities).
+    逐行字段包括：`run_uid`、`t`、`is_combat`、`dtype`、`reward`（该决策之后的全部奖励，
+    含自动推进步骤：`term.rewards`）、`done`（片段在此行后结束：每个已完成片段的最后一行）、
+    `bootstrap`、`n_classes`、`n_mem` 与 `cell`；按 `n_mem` 拼接的变长字段为 `mem_class`；
+    按 `n_classes` 拼接的变长字段为 `cls_kind`。其余字段由 Actor 补全（actor、logp_behav、
+    action、iter、v_behav、tokens、Teacher 概率分布）。
 
-    The last row ends the segment one of two ways (SCHEMA.md §9.1): a terminal (won, lost
-    or capped; `done`, not `bootstrap`; its `reward` includes the outcome) or a practice
-    end (the first OOC decision of a practice segment; `done` and `bootstrap`, reward 0).
-    An iteration cut (`bootstrap`, not `done`) is the learner's, never the env's. An
-    `error` segment also ends `done`; the actor should drop it.
+    最后一行以两种方式之一结束片段（SCHEMA.md §9.1）：终局（won、lost 或 capped；`done` 为真、
+    `bootstrap` 为假；其 `reward` 包含终局奖励）或练习截断（练习片段的首个 OOC 决策；`done` 与
+    `bootstrap` 均为真，reward 为 0）。迭代切分（`bootstrap` 为真、`done` 为假）属于 Learner，
+    绝不由环境产出。`error` 片段同样以 `done` 结束；Actor 应将其丢弃。
     """
     rows = [r.meta() if isinstance(r, E2EDecision) else r for r in rows]
     if len(rows) != term.rows or [r.t for r in rows] != list(range(term.rows)):

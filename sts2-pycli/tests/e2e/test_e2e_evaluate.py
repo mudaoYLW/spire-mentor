@@ -391,6 +391,59 @@ def test_boss_tracker():
     assert got[0]["entry_potions"] == 1 and "_where" not in got[0]
 
 
+def test_boss_tracker_reconciles_zero_decision_second_boss():
+    rm, t = FakeRun(), E.BossTracker()
+    rm.act_index = 3
+    rm.room, rm.ph = {"map_coord": (3, 16), "room_type": "boss"}, "combat"
+    rm.boss = {"col": 3, "row": 16, "id": "QUEEN_BOSS"}
+    t.observe(rm)
+    # Boss #1 is won and engine auto-steps into Boss #2, which ends before any stored decision.
+    rm.room, rm.ph = {"map_coord": (3, 17), "room_type": "boss"}, "combat"
+    rm.boss = {"col": 3, "row": 17, "id": "TEST_SUBJECT_BOSS"}
+    rm.current_hp = 12
+    rm.over = True
+    got = t.finish(False, rm=rm)
+    assert [(b["act"], b["boss"], b["won"]) for b in got] == [
+        (3, "QUEEN_BOSS", True),
+        (3, "TEST_SUBJECT_BOSS", False),
+    ]
+    assert got[1]["entry_hp"] == 12
+
+
+def test_check_serving_enforces_deck_select_and_eval_runner_forwards_run_history(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from ppo.e2e import contracts as C
+    from ppo.e2e import eval_runner as R
+    from ppo.e2e import factory, net
+
+    monkeypatch.delenv(factory.DECK_SELECT_ENV, raising=False)
+    stamps = {"game_version": C.GAME_VERSION, "filled": [C.FILL_DECK_SELECT]}
+    with pytest.raises(net.SchemaMismatch, match=factory.DECK_SELECT_ENV):
+        net.check_serving(stamps)
+    monkeypatch.setenv(factory.DECK_SELECT_ENV, "1")
+    net.check_serving(stamps)
+
+    got = R.fill_set_env(
+        {
+            factory.RUN_HISTORY_ENV: "1",
+            factory.DECK_SELECT_ENV: "1",
+            factory.ASCENSION_ENV: "10",
+            "STS2_E2E_EVAL_LOOPS": "3",
+        }
+    )
+    assert got == [
+        "--set-env",
+        "STS2_E2E_DECK_SELECT=1",
+        "--set-env",
+        "STS2_E2E_RUN_HISTORY=1",
+        "--set-env",
+        "STS2_E2E_ASCENSION=10",
+        "--set-env",
+        "STS2_E2E_EVAL_LOOPS=3",
+    ]
+
+
 def test_report_numbers():
     rows = [
         {"seed": 1, "outcome": "won", "won": True, "n_decisions": 10, "end": {"act": 3}},
@@ -597,3 +650,205 @@ def test_a_bad_decision_costs_only_its_own_run_in_a_batch(monkeypatch):
     assert done[0][1]["outcome"] == "error" and "tokenize differently" in done[0][1]["error"]
     assert sorted(g.seed for g in pl._games) == [1, 3]
     assert all(g.decisions == 1 for g in pl._games)
+
+
+def test_batched_player_uses_per_run_end_run_eviction(monkeypatch):
+    """When policy implements end_run(rm_id), opening additional concurrent games
+    must NOT call begin_run() to wipe other live games' caches, and ending/erroring
+    a game must evict only its own id(rm)."""
+    monkeypatch.setattr(E, "eval_stamps", lambda: {})
+
+    class Env:
+        def __init__(self, seed):
+            self.seed = seed
+            self.rm = SimpleNamespace(seed=seed)
+
+        def reset(self):
+            return SimpleNamespace(members=[[0], [1]], seed=self.seed)
+
+        def step(self, choice):
+            if self.seed == 2:
+                raise RuntimeError("boom")
+            return self.reset()
+
+    begins: list[int] = []
+    evicted: list[int] = []
+
+    class Policy:
+        def begin_run(self, seed):
+            begins.append(seed)
+
+        def end_run(self, key):
+            evicted.append(key)
+
+        def act_decisions(self, decisions):
+            return [0] * len(decisions)
+
+    pl = E.Player.__new__(E.Player)
+    pl.policy_spec, pl.make_env, pl.policy, pl.sink = "fake", Env, Policy(), None
+    pl._games, pl._done = [], []
+    monkeypatch.setattr(E, "BossTracker", lambda: SimpleNamespace(observe=lambda rm: None))
+    for s in (1, 2, 3):
+        pl.start(s)
+    rm2_id = id(pl._games[1].env.rm)
+    # begin_run called ONLY on the first game (empty pool), never wiping concurrent games
+    assert begins == [1]
+    done = pl.advance()
+    assert [seed for seed, _ in done] == [2]
+    assert evicted == [rm2_id]
+
+
+def test_eval_runner_stack_id_tracks_ascension_and_loops(monkeypatch):
+    from ppo.e2e import eval_runner as R
+
+    monkeypatch.delenv("STS2_E2E_ASCENSION", raising=False)
+    monkeypatch.delenv("STS2_E2E_EVAL_LOOPS", raising=False)
+    base = R.stack_id("/pin", "cpu", R.DEFAULT_POLICY)
+    monkeypatch.setenv("STS2_E2E_ASCENSION", "10")
+    s_a10 = R.stack_id("/pin", "cpu", R.DEFAULT_POLICY)
+    monkeypatch.setenv("STS2_E2E_EVAL_LOOPS", "4")
+    s_a10_r4 = R.stack_id("/pin", "cpu", R.DEFAULT_POLICY)
+    assert len({base, s_a10, s_a10_r4}) == 3
+
+
+def test_parse_shards_and_sealed_refusal():
+    assert E._parse_shards(None, 4) is None
+    assert E._parse_shards("0", 4) == [0]
+    assert E._parse_shards("2, 0, 2", 4) == [2, 0]
+    for bad in ("", " ", "4", "-1", "abc"):
+        with pytest.raises(E.EvalError):
+            E._parse_shards(bad, 4)
+    # Sealed panels refuse --shards
+    r = evaluate(
+        "run",
+        "S",
+        "SMOKE_SEALED",
+        2,
+        SMOKE0,
+        "--policy",
+        "first",
+        "--procs",
+        1,
+        "--sealed",
+        "--shards",
+        "0",
+    )
+    assert r.returncode == 2 and "--shards" in r.stderr
+
+
+def test_pool_workers_respect_torch_threads_option(monkeypatch, tmp_path):
+    """Default Pool keeps 1 thread (B3); explicit torch_threads=2 propagates both
+    BLAS env vars and torch.set_num_threads(2) to spawned workers."""
+    import torch
+
+    (tmp_path / "probe_t.py").write_text(
+        "import os, torch\n"
+        "class H:\n"
+        "    def play(self, x):\n"
+        "        return (os.environ.get('OMP_NUM_THREADS'), torch.get_num_threads())\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    got: list[tuple[str | None, int]] = []
+    pool = E.Pool(
+        {"handler": "probe_t:H", "handler_args": {}, "torch_threads": 2},
+        procs=1,
+        hang_timeout_s=30,
+        on_row=lambda _t, r: got.append(r),
+        make_error=lambda _t, w: (_t, w),
+    )
+    pool.run([1])
+    assert got[0][0] == "2"
+    assert got[0][1] == min(2, max(1, os.cpu_count() or 1))
+    assert torch.get_num_threads() >= 1
+
+
+@needs_tree_wheel
+def test_shards_partial_and_finalize_matches_full(tmp_path, monkeypatch):
+    """Running disjoint --shards slices (e.g. Shard-0 screening or dual-host split)
+    must not emit a premature .sha256 manifest, and completing the remaining shards
+    produces the exact same shards and .sha256 manifest as a single full run."""
+    a, b = tmp_path / "full", tmp_path / "split"
+    # Use a 2-shard SMOKE run by monkeypatching SHARD_SIZE=2 inside the subprocess via a helper?
+    # Better: use DEV 500? Too slow; instead test 1-shard SMOKE with --shards 0 plus unit check
+    # on a 2-shard run via in-process SHARD_SIZE=2 + direct run_cmd after clean marker.
+    common = ["SMOKE", 4, SMOKE0, "--policy", "first", "--env", "raw", *LOOSE]
+    # Full 1-shard run
+    r_full = evaluate("run", "SH", *common, "--procs", 1, "--evals", a)
+    assert r_full.returncode == 0, r_full.stderr
+    # Single shard index 0 covers all 4 seeds and produces identical manifest
+    r_s0 = evaluate("run", "SH", *common, "--procs", 1, "--shards", "0", "--evals", b)
+    assert r_s0.returncode == 0, r_s0.stderr
+    assert (a / "SMOKE" / "SH.sha256").read_bytes() == (b / "SMOKE" / "SH.sha256").read_bytes()
+
+    # True 2-shard partial -> complete test in-process with SHARD_SIZE=2
+    c, d = tmp_path / "full2", tmp_path / "split2"
+    monkeypatch.setattr(P, "SHARD_SIZE", 2)
+    monkeypatch.setenv(E.CLEAN_MARKER, "1")
+    rc = E.main(["run", "SH2", *map(str, common), "--procs", "1", "--evals", str(c)])
+    assert rc == 0
+    rc0 = E.main(
+        ["run", "SH2", *map(str, common), "--procs", "1", "--shards", "0", "--evals", str(d)]
+    )
+    assert rc0 == 0
+    assert not (d / "SMOKE" / "SH2.sha256").exists()
+    assert (d / "SMOKE" / "SH2" / "shards" / f"s{SMOKE0}_{SMOKE0 + 2}.jsonl").is_file()
+    assert not (d / "SMOKE" / "SH2" / "shards" / f"s{SMOKE0 + 2}_{SMOKE0 + 4}.jsonl").exists()
+    rc1 = E.main(
+        ["run", "SH2", *map(str, common), "--procs", "1", "--shards", "1", "--evals", str(d)]
+    )
+    assert rc1 == 0
+    assert (d / "SMOKE" / "SH2.sha256").is_file()
+    assert arm_files(c, "SMOKE", "SH2") == arm_files(d, "SMOKE", "SH2")
+    assert (c / "SMOKE" / "SH2.sha256").read_bytes() == (d / "SMOKE" / "SH2.sha256").read_bytes()
+
+
+@needs_tree_wheel
+def test_rs_eval_env_matches_python_env_and_boss_tracker(tmp_path):
+    """`ppo.e2e.rsenv:eval_env` + `StudentPolicy` must produce identical gameplay outcomes,
+    decision counts, steps, bosses, and end state as `ppo.e2e.env:E2EEnv`."""
+    from ppo.e2e import net as N
+
+    ckpt = tmp_path / "tiny.pt"
+    net = N.E2ENet(N.NetConfig(dim=32, n_layers=1, n_heads=2, ffn=64), seed=3).eval()
+    N.save_checkpoint(ckpt, net)
+    a, b = tmp_path / "py", tmp_path / "rs"
+    base = [
+        "run",
+        "CMP",
+        "SMOKE",
+        2,
+        SMOKE0,
+        "--policy",
+        "ppo.e2e.net:make_student",
+        "--ckpt",
+        str(ckpt),
+        "--procs",
+        1,
+        "--games",
+        2,
+        *LOOSE,
+    ]
+    r_py = evaluate(*base, "--env", "ppo.e2e.env:E2EEnv", "--evals", a)
+    assert r_py.returncode == 0, r_py.stderr
+    r_rs = evaluate(*base, "--env", "ppo.e2e.rsenv:eval_env", "--evals", b)
+    assert r_rs.returncode == 0, r_rs.stderr
+    rows_py = [
+        json.loads(x) for x in next(iter(arm_files(a, "SMOKE", "CMP").values())).splitlines()
+    ]
+    rows_rs = [
+        json.loads(x) for x in next(iter(arm_files(b, "SMOKE", "CMP").values())).splitlines()
+    ]
+    for rp, rr in zip(rows_py, rows_rs, strict=True):
+        for k in (
+            "seed",
+            "outcome",
+            "won",
+            "cap",
+            "steps",
+            "n_decisions",
+            "bosses",
+            "end",
+            "final",
+        ):
+            assert rr[k] == rp[k], f"seed {rp['seed']} mismatch on {k}: {rr[k]} != {rp[k]}"

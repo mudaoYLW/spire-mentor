@@ -175,7 +175,8 @@ pub mod potion_effects;
 pub mod runstate;
 pub use runstate::{
     CardReward, PendingClawsSelection, PendingDeckEnchant, PendingDeckTransform,
-    PendingEffectCounts, PotionReward, RelicRarity, RelicReward, Reward, Room, RoomType, RunState,
+    PendingEffectCounts, PotionReward, RelicRarity, RelicReward, Reward, Room, RoomType,
+    RunHistory, RunState,
 };
 
 // Bead sts2-rs-6ynt.4.1 (P7 events framework): Run-side events POD
