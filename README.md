@@ -1,5 +1,32 @@
 # spire-mentor
 
+[![Fork CI](https://github.com/mudaoYLW/spire-mentor/actions/workflows/ci.yml/badge.svg)](https://github.com/mudaoYLW/spire-mentor/actions/workflows/ci.yml)
+[![Upstream](https://img.shields.io/badge/upstream-tfriedel%2Fspire--mentor-lightgrey)](https://github.com/tfriedel/spire-mentor)
+
+> **Research Fork 说明（`mudaoYLW/spire-mentor`）**  
+> 本仓库基于 **Thomas Friedel** 的开源项目 [`tfriedel/spire-mentor`](https://github.com/tfriedel/spire-mentor)（分叉基线 `bdaa111` / `spire-mentor-private@4aa2f65b5`）建立。**高精度 Rust 规则引擎、Instinct 端到端单网络零搜索架构、浏览器 WASM Workbench、C# 游戏 Mod，以及下文所述的 `83.8%` / `81.4%` A10 标杆胜率均归功于原作者 Thomas Friedel 及上游社区。**  
+>
+> 本 Fork 记录了 2026-12-13 ～ 2026-12-23 在单卡 Colab 环境下进行的 **零教师（from-scratch）自博弈强化学习实验、架构与算法探索及系统性能优化**（累计净决策约 `3.13B`，目前训练已暂停）。由于改动范围较广（涵盖实验性网络架构、RL 算法、Colab/PGO 工程与 12 个核心模块中文化注释），本 Fork 独立维护，**不向上游提交 PR**。
+
+### 本 Fork 阶段性进展与核心改动速览
+
+| 维度 | 客观事实与实测数据 |
+|---|---|
+| **训练范围与成果** | 纯零教师阶梯课程 `A0 → A4 → A7 → A8 → A9 → A10`（`v0.111.0`，Ironclad）：A0 达 **`90.40%`**（`300M`）、A9 达 **`61.40%`**（`950M`）、A10 零搜索贪心 DEV-1000 峰值 **`52.50%`**（`1.05B ema0996` & `1.20B ema0990`，系谱累计 `2.44B`；`A9-est 71.70%`、`B2Conv 74.08%`、三幕死亡最低 `254` 场）。*(注：算力与起始条件与上游不同，尚低于上游 `9.0B–11.0B` 决策 + 教师热启的 `81.4%–83.8%`，详见报告公平对比说明。)* |
+| **架构与观测扩展** | 实验性 Gated-Recurrent `E2ENet`（G1 Sigmoid 门控、Per-Head QK-Norm、Think Tokens、Prelude–Core–Coda 循环核，总参 `8.11M → 8.98M`，推理 `7.24M`，全部默认关闭、向后兼容上游权重）；新增两项严格非作弊 `fill_event`：**`run-history`**（本幕已战历史与问号房计数）与 **`route-relic`**（非地图界面前方路线摘要 + 局外遗物 4 维计数器）。 |
+| **RL 算法与稳定性** | 进阶课程开关 `STS2_E2E_ASCENSION`、5 桶中心化同种子 **RLOO**（局外优势方差缩减 `8.2%–13.0%`，Neow 桶 `28.7%–43.7%`）、零初始化 `a3` 局外辅助头（`critic_mc R² 0.50 → 0.68`）、`EntropyCollapse` 滞回衰减、冷启首轮 OOC 保护、优先练习上限控制，以及 **10 项上游边界 Bug 修复**（+35 项新单测）。*(双锚点局外 PPG 与循环深度测试时外推经实证性价比不足 / 不动点饱和，已如实记录。)* |
+| **零数值差系统提速** | L4 训练 `985 → 2,792–3,068 dec/s`（`2.85×–3.11×`）；单卡标准 A100-40GB 轻特征 `9,750–9,912 dec/s`（峰值 `10,966/s`）、开启三合一重特征 `9,151–9,594 dec/s`（`wait_s -69%` + True-PGO `x86-64-v3`）；双 8 核 CPU DEV-1000 盲测 `49–75 min → 17–26 min`（`1.8×–2.5×`，FP32 逐比特等价）。 |
+| **完全未动部分** | `spire-mentor-mod/`、`sts2-wiki/`、`sts2-pycli/web/`、10/15 个 Rust crate 与全部游戏规则逻辑均未改动（与上游 100% 规则一致）。 |
+
+📄 **完整研究文档与原始数据**：
+- **总报告（前人致谢 · 改动清单 · 全战役数据 · 系统优化 · 负面教训 · 瓶颈分析）**：[`docs/experiments/2026-12-ironclad-a0-to-a10/REPORT.md`](docs/experiments/2026-12-ironclad-a0-to-a10/REPORT.md)
+- **编年实验日志（全部实验迭代与里程碑实测细节）**：[`docs/experiments/2026-12-ironclad-a0-to-a10/CAMPAIGN_LOG.md`](docs/experiments/2026-12-ironclad-a0-to-a10/CAMPAIGN_LOG.md)
+- **铁甲 A10 `0M → 600M` 抓牌策略演化专项分析**：[`docs/experiments/2026-12-ironclad-a0-to-a10/card_draft_evolution_0m_to_600m.md`](docs/experiments/2026-12-ironclad-a0-to-a10/card_draft_evolution_0m_to_600m.md)
+
+---
+
+> Below is the original upstream README from [`tfriedel/spire-mentor`](https://github.com/tfriedel/spire-mentor) (preserved verbatim):
+
 [![CI](https://github.com/tfriedel/spire-mentor/actions/workflows/ci.yml/badge.svg)](https://github.com/tfriedel/spire-mentor/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-tfriedel.github.io%2Fspire--mentor-blue)](https://tfriedel.github.io/spire-mentor/)
 [![Steam Workshop](https://img.shields.io/badge/Steam_Workshop-Spire_Mentor-1b2838?logo=steam)](https://steamcommunity.com/sharedfiles/filedetails/?id=3821016481)
