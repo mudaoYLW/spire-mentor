@@ -2078,17 +2078,31 @@ class E2ENet(nn.Module):
         self._serve_kind_combat_lut: torch.Tensor | None = None
         self._serve_kind_ooc_lut: torch.Tensor | None = None
 
+    def _clear_serve_cache(self) -> None:
+        self._serve_num_w_noprior = None
+        self._serve_num_w_cont = None
+        self._serve_num_w_prior = None
+        self._serve_prior_lut = None
+        self._serve_core_s_w = None
+        self._serve_core_x0_w = None
+        self._serve_kind_combat_lut = None
+        self._serve_kind_ooc_lut = None
+        for m in self.modules():
+            if isinstance(m, Block):
+                m._serve_qg_w = None
+                m._serve_wv_w = None
+
     def train(self, mode: bool = True) -> E2ENet:
         if mode:
-            self._serve_num_w_noprior = None
-            self._serve_num_w_cont = None
-            self._serve_num_w_prior = None
-            self._serve_prior_lut = None
-            self._serve_core_s_w = None
-            self._serve_core_x0_w = None
-            self._serve_kind_combat_lut = None
-            self._serve_kind_ooc_lut = None
+            self._clear_serve_cache()
         return super().train(mode)
+
+    def load_state_dict(
+        self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False
+    ):
+        res = super().load_state_dict(state_dict, strict=strict, assign=assign)
+        self._clear_serve_cache()
+        return res
 
     # ── 阀门开关与先验表 ──
 

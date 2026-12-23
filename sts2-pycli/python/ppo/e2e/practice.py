@@ -154,8 +154,10 @@ PRACTICE_MIX_KEYS = (
     "fail_weight",
     "hp_loss_weight",
     "hp_loss_frac",
+    "priority_cap_frac",
 )
 DEFAULT_HP_LOSS_FRAC = 0.35
+DEFAULT_PRIORITY_CAP_FRAC = 0.5
 
 
 def _check_split(key: str, split: Any, cells: dict[str, float]) -> dict[str, float]:
@@ -188,6 +190,8 @@ def check_practice_mix(mix: dict[str, Any]) -> dict[str, Any]:
       默认 0.35）：失败/重伤优先重打权重；任一权重 > 1.0 时，对应战斗失败或掉血比例达到
       `hp_loss_frac` 的战前快照会提高抽样权重并在队列满时优先保留，直至用满 `max_uses`
       次或过期。
+    * "priority_cap_frac"（[0, 1]，默认 0.5）：队列满时最多保护的优先条目占比；设为 0.0
+      表示严格 FIFO 淘汰、仅在 `take()` 中按权重抽样，避免低败率格出现数十倍陈旧败局过采样。
     """
     bad = sorted(set(mix) - set(PRACTICE_MIX_KEYS))
     if bad:
@@ -221,6 +225,11 @@ def check_practice_mix(mix: dict[str, Any]) -> dict[str, Any]:
         if not math.isfinite(v) or not (0.0 < v <= 1.0):
             raise ValueError(f"hp_loss_frac {v} must be in (0, 1]")
         out["hp_loss_frac"] = v
+    if "priority_cap_frac" in mix:
+        v = float(mix["priority_cap_frac"])
+        if not math.isfinite(v) or not (0.0 <= v <= 1.0):
+            raise ValueError(f"priority_cap_frac {v} must be in [0, 1]")
+        out["priority_cap_frac"] = v
     return out
 
 
@@ -273,7 +282,20 @@ class PracticeQueues:
         self.fail_weight: float = float(m.get("fail_weight", 1.0))
         self.hp_loss_weight: float = float(m.get("hp_loss_weight", 1.0))
         self.hp_loss_frac: float = float(m.get("hp_loss_frac", DEFAULT_HP_LOSS_FRAC))
+        self.priority_cap_frac: float = float(m.get("priority_cap_frac", DEFAULT_PRIORITY_CAP_FRAC))
         self.prioritized: bool = self.fail_weight > 1.0 or self.hp_loss_weight > 1.0
+        direct: set[str] = set()
+        if self.share is None or self.share > 0.0:
+            if self.boss is None or self.boss > 0.0:
+                bmap = BOSS_MIX if self.boss_mix is None else self.boss_mix
+                direct.update(c for c, p in bmap.items() if p > 0.0)
+            if self.boss is None or self.boss < 1.0:
+                emap = ELITE_MIX if self.elite_mix is None else self.elite_mix
+                direct.update(c for c, p in emap.items() if p > 0.0)
+        reachable = set(direct)
+        for c in direct:
+            reachable.update(FALLBACK.get(c, ()))
+        self.reachable_cells: frozenset[str] = frozenset(reachable)
         self.queue_len = int(queue_len)
         self.max_age = int(max_age)
         self.max_uses = int(max_uses)
@@ -291,14 +313,18 @@ class PracticeQueues:
         if cap.cell not in self.q:
             self.stats["capture/unknown_cell"] += 1
             return None
+        if cap.cell not in self.reachable_cells:
+            self.stats[f"capture/skipped_unreachable/{cap.cell}"] += 1
+            return None
         q = self.q[cap.cell]
         if len(q) >= self.queue_len:
             self.stats[f"evict_full/{cap.cell}"] += 1
             # 绝不提前淘汰仍在战斗中的 pending 快照（否则赛后 mark_outcome 会修改已游离对象）。
             cands = [i for i, e in enumerate(q) if not e.pending] or list(range(len(q)))
-            if self.prioritized and sum(1 for e in q if e.weight > 1.0) < self.queue_len // 2:
-                # 失败/重伤快照稀少（<50% 队列）时保护优先条目不被简单胜局冲走；
-                # 一旦高权条目已占满半数以上队列，切回 FIFO 淘汰，避免与 take() 加权双重叠加。
+            prio_cap = int(self.queue_len * self.priority_cap_frac)
+            if self.prioritized and prio_cap > 0 and sum(1 for e in q if e.weight > 1.0) < prio_cap:
+                # 失败/重伤快照稀少（< priority_cap_frac 队列）时保护优先条目不被简单胜局冲走；
+                # 当 priority_cap_frac == 0 或高权条目达到上限时，切回 FIFO 淘汰，避免双重过采样。
                 evict_idx = min(cands, key=lambda i: (q[i].weight, i))
             else:
                 evict_idx = cands[0]

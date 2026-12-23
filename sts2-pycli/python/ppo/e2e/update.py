@@ -518,12 +518,13 @@ class Rank:
                 want_decays = tuple(float(x) for x in cfg.ema_decays)
                 missing = [d for d in want_decays if A.Ema.key(d) not in self.ema.shadows]
                 if missing:
-                    seed_src = (
-                        self.ema.shadows[A.Ema.key(min(self.ema.decays))]
-                        if self.ema.decays
-                        else state
-                    )
                     for d in missing:
+                        if self.ema.decays:
+                            faster = [x for x in self.ema.decays if x <= d]
+                            src_d = max(faster) if faster else min(self.ema.decays)
+                            seed_src = self.ema.shadows[A.Ema.key(src_d)]
+                        else:
+                            seed_src = state
                         self.ema.shadows[A.Ema.key(d)] = {
                             k: v.detach().clone() for k, v in seed_src.items()
                         }
@@ -1037,14 +1038,44 @@ class Rank:
                 run_seeds,
                 alpha=float(getattr(cfg, "seed_group_alpha", -1.0)),
             )
-        adv = a.normalize(table, ret, adv_override=adv_rloo)
+        cold_ooc_skip = False
+        if self._resumed_cold:
+            self._resumed_cold = False
+            ooc_tr = ret.trained & ~comb_all
+            n_ooc_tr = int(ooc_tr.sum())
+            age_col = np.asarray(table["age"], np.int64) if "age" in table else None
+            max_ooc_age = (
+                int(age_col[ooc_tr].max()) if (age_col is not None and n_ooc_tr > 0) else 0
+            )
+            # 冷启续训首轮仅捕获少量全早死一幕局（<5% 训练行且 age==0），跳过该轮 OOC
+            # AdvNorm/策略/V_run/aux_head 更新，避免早死选择偏差冲击 Critic 与优势矩
+            # （战斗 Critic 与策略仍照常更新）。
+            if (
+                n_ooc_tr > 0
+                and n_ooc_tr < max(1, int(0.05 * len(trained_idx)))
+                and max_ooc_age == 0
+            ):
+                cold_ooc_skip = True
+                if rank == 0:
+                    print(
+                        f"[e2e] cold-resume iter {it}: skipping OOC AdvNorm/pi/V_run/aux shock "
+                        f"({n_ooc_tr}/{len(trained_idx)} early-death OOC rows, age=0)",
+                        flush=True,
+                    )
+        base_pi = (ret.pi & comb_all) if cold_ooc_skip else ret.pi
+        adv = a.normalize(
+            table,
+            ret,
+            adv_override=adv_rloo,
+            mask_override=base_pi if cold_ooc_skip else None,
+        )
         # `adv_filter`（GH #1538），在更新矩之后执行：低于阈值的行将去掉策略项
         # （"pi"）或整个移出 minibatch（"pi+v"）。`ret` 本身保持完整，供 hold-back、
         # probe 与统计使用。
         flt = str(getattr(cfg, "adv_filter", "off"))
         if flt not in A.ADV_FILTER_MODES:
             raise ValueError(f"adv_filter {flt!r}: one of {A.ADV_FILTER_MODES}")
-        pi_rows, train_strata = ret.pi, strata
+        pi_rows, train_strata = base_pi, strata
         flt_stats: dict[str, Any] | None = None
         if flt != "off":
             keep, eta = a.filter_rows(ret, float(cfg.adv_filter_frac))
@@ -1062,7 +1093,7 @@ class Rank:
                 ),
             }
             if flt == "pi":
-                pi_rows = ret.pi & keep
+                pi_rows = base_pi & keep
             else:
                 kept = trained_idx[keep[trained_idx]]
                 n_mb_k = max(1, round(len(kept) / max(1, int(cfg.minibatch))))
@@ -1082,8 +1113,8 @@ class Rank:
         # arm C 损失了四分之一的战斗熵）。此处按决策类型将保留行的熵系数乘以
         # (策略行数 / 保留策略行数)，使每种类型的总熵系数与未过滤时保持一致。
         if flt_stats is not None and bool(getattr(cfg, "adv_filter_beta_rescale", False)):
-            n_pi_t = np.bincount(dt_all[ret.pi], minlength=n_types).astype(np.float64)
-            n_kept_t = np.bincount(dt_all[ret.pi & keep], minlength=n_types).astype(np.float64)
+            n_pi_t = np.bincount(dt_all[base_pi], minlength=n_types).astype(np.float64)
+            n_kept_t = np.bincount(dt_all[base_pi & keep], minlength=n_types).astype(np.float64)
             cap = max(1.0, float(getattr(cfg, "adv_filter_beta_cap", A.ADV_FILTER_BETA_CAP)))
             scale_t = np.minimum(n_pi_t / np.maximum(n_kept_t, 1.0), cap)
             scale_t[n_pi_t == 0] = 1.0
@@ -1124,29 +1155,6 @@ class Rank:
         d_lam = float(dcfg.distill_lambda)
         distill_s = 0.0
         distill_rows = 0
-        cold_ooc_skip = False
-        if self._resumed_cold:
-            self._resumed_cold = False
-            ooc_tr = ret.trained & ~comb_all
-            n_ooc_tr = int(ooc_tr.sum())
-            age_col = np.asarray(table["age"], np.int64) if "age" in table else None
-            max_ooc_age = (
-                int(age_col[ooc_tr].max()) if (age_col is not None and n_ooc_tr > 0) else 0
-            )
-            # 冷启续训首轮仅捕获少量全早死一幕局（<5% 训练行且 age==0），跳过该轮 OOC V_run 与
-            # aux_head 更新，避免早死选择偏差冲击 Critic（战斗 Critic 与策略仍照常更新）。
-            if (
-                n_ooc_tr > 0
-                and n_ooc_tr < max(1, int(0.05 * len(trained_idx)))
-                and max_ooc_age == 0
-            ):
-                cold_ooc_skip = True
-                if rank == 0:
-                    print(
-                        f"[e2e] cold-resume iter {it}: skipping OOC V_run/aux shock "
-                        f"({n_ooc_tr}/{len(trained_idx)} early-death OOC rows, age=0)",
-                        flush=True,
-                    )
         v_train_mask = (ret.trained & comb_all) if cold_ooc_skip else ret.trained
 
         def loss_rows(idx: np.ndarray, width: int) -> A.LossRows:

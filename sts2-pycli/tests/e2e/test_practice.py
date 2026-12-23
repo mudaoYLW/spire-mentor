@@ -535,3 +535,32 @@ def test_segment_source_fallback_seeds_do_not_consume_group_seeds() -> None:
     # Slot 1 is a full-run slot and still gets the first untouched group seed.
     env1 = src.next(slot=1, t=0)
     assert env1.seed == 1000
+
+
+def test_priority_cap_frac_zero_and_unreachable_cell_skip() -> None:
+    q = P.PracticeQueues(
+        worker=0,
+        seed=17,
+        mix={
+            "boss": 0.85,
+            "elite_mix": {"ELITE_ACT1": 0.4, "ELITE_ACT2": 0.6, "ELITE_ACT3": 0.0},
+            "fail_weight": 2.0,
+            "priority_cap_frac": 0.0,
+        },
+        queue_len=4,
+    )
+    # ELITE_ACT3 is neither directly sampled nor a fallback target -> skipped.
+    assert "ELITE_ACT3" not in q.reachable_cells
+    assert q.add(fake("ELITE_ACT3", 1), now=0) is None
+    assert q.stats["capture/skipped_unreachable/ELITE_ACT3"] == 1
+    # ELITE_ACT1 & ELITE_ACT2 remain reachable.
+    first = q.add(fake("ELITE_ACT1", 10), now=1)
+    assert first is not None
+    q.mark_outcome(first, lost=True)  # weight=2.0
+    for k in range(11, 15):
+        e = q.add(fake("ELITE_ACT1", k), now=k)
+        q.mark_outcome(e, lost=False)
+    # With priority_cap_frac=0.0, pure FIFO evicted the oldest entry despite weight=2.0.
+    assert first not in q.q["ELITE_ACT1"]
+    with pytest.raises(ValueError, match="priority_cap_frac"):
+        P.check_practice_mix({"priority_cap_frac": 1.5})

@@ -132,10 +132,14 @@ class ScheduleCfg:
     kl_m_max: float = 2.0
     # 熵坍缩（Entropy collapse）：若原始熵连续 collapse_iters 次迭代低于 collapse_nats，
     # 则打开该类型的门控并将其 β 乘以 collapse_boost，最多触发 collapse_max 次。
+    # 若设置 collapse_decay_nats > 0，则当原始熵连续 collapse_decay_iters 次迭代不低于该
+    # 恢复阈值时，逐级回落 boosts（滞回衰减），防止历史瞬态误触成为终身惩罚。
     collapse_nats: float = 0.1
     collapse_iters: int = 20
     collapse_boost: float = 1.5
     collapse_max: int = 2
+    collapse_decay_nats: float = 0.0
+    collapse_decay_iters: int = 20
     # GH #1541：对全局 β 容易放任坍缩的局外选择，为每个合法选项施加概率下界（例如某张牌
     # 被提供 1,700 次却从未拿过，导致完全没有梯度）。对于 `floor_types` 类型的策略行，每个
     # 概率 π 低于 p = min(floor_p, floor_share / n_classes) 的类别都会在损失中加上
@@ -574,16 +578,21 @@ class EntropyCollapse:
     若某决策类型的平均原始熵（单位 nats，仅统计 student 决策行）在连续
     ``collapse_iters`` 次*有数据*的迭代中均低于 ``collapse_nats``，则判定发生坍缩：
     打开其熵门控，并将其 β 增益乘以 ``collapse_boost``，最多触发 ``collapse_max`` 次。
-    若某次迭代不含该类型的行，则计数器保持不变；若达到或高于阈值，则计数器清零。
+    若设置 ``collapse_decay_nats > 0`` 且当前 ``boosts > 0``，当平均原始熵连续
+    ``collapse_decay_iters`` 次有数据的迭代不低于 ``collapse_decay_nats`` 时，
+    ``boosts`` 逐级回落 1（滞回衰减）。
+    若某次迭代不含该类型的行，则计数器保持不变。
     """
 
     def __init__(self, n_types: int = 256) -> None:
         self.low = np.zeros(n_types, np.int64)
+        self.high = np.zeros(n_types, np.int64)
         self.boosts = np.zeros(n_types, np.int64)
         self.lifted = np.zeros(n_types, bool)
 
     def gain(self, cfg: ScheduleCfg = DEFAULT) -> np.ndarray:
-        return cfg.collapse_boost ** self.boosts.astype(np.float64)
+        eff = np.minimum(self.boosts, int(cfg.collapse_max))
+        return cfg.collapse_boost ** eff.astype(np.float64)
 
     def update(
         self, ent_mean: np.ndarray | None, sched: IterSchedule, cfg: ScheduleCfg = DEFAULT
@@ -597,6 +606,8 @@ class EntropyCollapse:
         e = np.asarray(ent_mean, np.float64)
         if e.shape != self.low.shape:
             raise ValueError(f"entropy per type has shape {e.shape}, want {self.low.shape}")
+        # 若 resume 时下调了 collapse_max，立即钳制历史 boosts，避免后续需多次衰减才生效。
+        np.minimum(self.boosts, int(cfg.collapse_max), out=self.boosts)
         seen = np.isfinite(e)
         low = seen & (e < cfg.collapse_nats)
         self.low[seen & ~low] = 0
@@ -605,11 +616,21 @@ class EntropyCollapse:
         self.low[fire] = 0
         self.boosts[fire & (self.boosts < cfg.collapse_max)] += 1
         self.lifted[fire] = True
+        if cfg.collapse_decay_nats > 0.0 and cfg.collapse_decay_iters > 0:
+            self.high[fire] = 0
+            above = seen & ~fire & (self.boosts > 0) & (e >= cfg.collapse_decay_nats)
+            self.high[(seen & ~above) | (self.boosts <= 0)] = 0
+            self.high[above] += 1
+            decay = self.high >= cfg.collapse_decay_iters
+            if np.any(decay):
+                self.high[decay] = 0
+                self.boosts[decay] = np.maximum(self.boosts[decay] - 1, 0)
         return np.flatnonzero(fire)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "low": self.low.tolist(),
+            "high": self.high.tolist(),
             "boosts": self.boosts.tolist(),
             "lifted": self.lifted.tolist(),
         }
@@ -618,6 +639,8 @@ class EntropyCollapse:
     def from_dict(cls, d: Mapping[str, Any]) -> EntropyCollapse:
         c = cls(len(d["low"]))
         c.low[:] = d["low"]
+        if "high" in d:
+            c.high[:] = d["high"]
         c.boosts[:] = d["boosts"]
         c.lifted[:] = d["lifted"]
         return c

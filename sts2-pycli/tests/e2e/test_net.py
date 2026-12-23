@@ -1650,7 +1650,18 @@ def test_policy_packed_eval_fast_matches_padded_recurrent(monkeypatch):
         m_p = b_p.opt_mask[: b_p.n_real]
         torch.testing.assert_close(zp2[m_p], zp1[m_p], rtol=1e-4, atol=1e-4)
 
+        # load_state_dict in eval mode also clears stale serving caches
+        net.refresh_serve_cache()
+        assert net._serve_kind_combat_lut is not None
+        net.load_state_dict(net.state_dict())
+        assert net._serve_num_w_noprior is None
+        assert net._serve_core_s_w is None
+        assert net._serve_core_x0_w is None
+        assert net._serve_kind_combat_lut is None
+        assert net._serve_kind_ooc_lut is None
+
         # Returning to train mode clears all serving caches
+        net.refresh_serve_cache()
         net.train(True)
         assert net._serve_num_w_noprior is None
         assert net._serve_core_s_w is None

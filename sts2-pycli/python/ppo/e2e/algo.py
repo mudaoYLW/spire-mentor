@@ -1816,8 +1816,9 @@ class AlgoState:
         ret: Returns,
         *,
         adv_override: np.ndarray | None = None,
+        mask_override: np.ndarray | None = None,
     ) -> np.ndarray:
-        """计算 ``ret.pi`` 行的归一化 advantage（其余为 NaN），并更新一次矩统计。
+        """计算 ``ret.pi``（或 ``mask_override``）行的归一化 advantage（其余为 NaN），并更新一次矩统计。
 
         使用行的 ``is_combat`` 为尚在预热期的决策类型选择对应大类池（见 `AdvNorm`）。
         若传入 ``adv_override``（例如同种子 RLOO 减方差后的策略 advantage），则以其
@@ -1827,8 +1828,9 @@ class AlgoState:
             raise RuntimeError("normalize() runs once per iteration")
         self._normalized = True
         adv_in = ret.adv if adv_override is None else adv_override
+        mask_in = ret.pi if mask_override is None else np.asarray(mask_override, bool)
         return self.adv.update_normalize(
-            adv_in, _col(table, "dtype", np.int64), ret.pi, _col(table, "is_combat", bool)
+            adv_in, _col(table, "dtype", np.int64), mask_in, _col(table, "is_combat", bool)
         )
 
     def filter_rows(self, ret: Returns, frac: float) -> tuple[np.ndarray, float]:
